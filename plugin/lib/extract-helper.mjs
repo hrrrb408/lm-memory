@@ -83,7 +83,7 @@ async function llm(prompt) {
         method: "POST",
         signal: AbortSignal.timeout(45000),
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
-        body: JSON.stringify({ model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 2500, temperature: 0 }),
+        body: JSON.stringify({ model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 8000, temperature: 0 }),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
