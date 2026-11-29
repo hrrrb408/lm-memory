@@ -295,6 +295,22 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   t("审计含 extract_skipped_remote_disabled", logTxt.includes("extract_skipped_remote_disabled"));
 }
 
+// —— 场景 6h：M0-A 未禁远但无 key（credentials.yaml 兜底直读已关闭）→ job 保留、0 外呼 ——
+{
+  const nk2Job = mkJob("ej-nk2.json", ["无key未禁远甲", "无key未禁远乙"], { rev: "2026-11-17T04:05:00.000Z" });
+  const nk2Env = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0" };
+  delete nk2Env.LM_TEST_KEY; delete nk2Env.LM_REMOTE_DISABLED; // 未禁远 + 无 key（M0-A 起凭据仅 env 来源）
+  const hitsBefore = mockHits;
+  const rNK2 = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [helperPath, nk2Job], { env: nk2Env });
+    ch.on("exit", (code) => resolve({ code }));
+  });
+  t("无 key 未禁远：0 请求（credentials 兜底已关闭，不静默外发）", mockHits === hitsBefore, `hits=${mockHits - hitsBefore}`);
+  t("无 key 未禁远：非零退出且 job 保留（凭据恢复后可重跑）", rNK2.code !== 0 && fs.existsSync(nk2Job), `exit=${rNK2.code} job=${fs.existsSync(nk2Job)}`);
+  const logTxt = fs.readFileSync(path.join(MEM_DIR, "log.jsonl"), "utf8");
+  t("审计含 extract_skipped_no_key", logTxt.includes("extract_skipped_no_key"));
+}
+
 // —— 场景 7：viewer Origin 边界 ——
 {
   const { execFileSync } = await import("node:child_process");

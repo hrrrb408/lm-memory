@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
 		const SWITCHES = [
 			{ key: "projectMemory", label: "项目记忆", hint: "按 Git 仓库隔离；开启后不再启用旧 MCP、旧采集与完整管理页" },
 			{ key: "confirmedOutcomes", label: "确认结论入库", hint: "允许用「确认结论：/确认修复：」把上一轮助手原句存为项目事实或经验（需项目记忆）" },
-			{ key: "allowRemote", label: "允许外发提炼", hint: "关闭时完全不出网；开启后才会把复盘交给模型提炼" },
+			{ key: "allowRemote", label: "允许外发提炼", hint: "勾选＝明确授权外发（记录来源 user-settings）；不勾选或配置缺失/异常时一律默认禁止出网，旧版隐式允许不再继承" }, // M0-A: 显式授权语义提示
 		];
 
 		function Switch(props) {

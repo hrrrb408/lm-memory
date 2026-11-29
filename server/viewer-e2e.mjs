@@ -3,9 +3,11 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import apply from "../plugin/lib/index.js";
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "lm-viewer-e2e-"));
@@ -86,4 +88,41 @@ try {
   if (oldProc.exitCode === null && oldProc.signalCode === null) oldProc.kill("SIGTERM");
   for (const pid of observedPids) { try { process.kill(pid, "SIGTERM"); } catch {} }
   fs.rmSync(TMP, { recursive: true, force: true });
+}
+
+// ---- M0-A（E3/E4）：viewer 冲突复核/画像的显式授权门 ----
+// 未授权（无 settings.json allowRemote:true、无 LM_REMOTE_ALLOWED、未禁远的手动启动）→
+// GET /api/conflicts 只回规则候选（verdict 全 null），POST /api/profile/refresh 降级为空画像，零外呼。
+// 本块仅在 M0-A 之后安全：旧版 viewer 会用本机真实凭据直连外网模型。
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lm-viewer-gate-"));
+  const dbPath = path.join(dir, "memory.db");
+  const init = spawn(process.execPath, [fileURLToPath(new URL("./memory-server.mjs", import.meta.url))],
+    { env: { ...process.env, LM_MEMORY_DIR: dir, LM_EMBED: "0" }, stdio: "ignore" });
+  await sleep(1500); // 等真实 server 建好正式 schema（避免复制建表语句漂移）
+  init.kill("SIGTERM");
+  await Promise.race([once(init, "exit"), sleep(2000)]);
+  const dbw = new DatabaseSync(dbPath);
+  const vec = Buffer.from(new Float32Array([1, 0]).buffer); // 归一化向量 → cos=1 ≥ 0.85 阈值
+  for (const [at, content] of [["2026-11-01T00:00:00Z", "旧方案使用守则与注意事项"], ["2026-11-02T00:00:00Z", "旧方案已废弃，全面改用新方案"]])
+    dbw.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at, emb) VALUES (1,'fact',?,'','agent','active',?,?,?)").run(content, at, at, vec);
+  dbw.close();
+  const port = 19400 + (process.pid % 400);
+  const env = { ...process.env, LM_MEMORY_DIR: dir };
+  delete env.LM_REMOTE_DISABLED; delete env.LM_REMOTE_ALLOWED; // 证明门由授权文件决定，而非仅继承禁远 flag
+  const vch = spawn(process.execPath, [fileURLToPath(new URL("./viewer.mjs", import.meta.url)), String(port)], { env, stdio: "ignore" });
+  try {
+    await poll(async () => fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(1000) }), (r) => r.ok, 10000);
+    const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`)).json();
+    assert.ok(conflicts.total >= 1, JSON.stringify(conflicts));
+    assert.equal(conflicts.unreviewed, conflicts.total);
+    for (const p of conflicts.pairs) assert.equal(p.verdict, null); // 未授权 → 只回规则候选，无模型复核
+    const profile = await (await fetch(`http://127.0.0.1:${port}/api/profile/refresh`, { method: "POST" })).json();
+    assert.equal(profile.summary, ""); // 未授权 → 画像降级为空（无外呼）
+    console.log("✓ viewer conflicts/profile stay local without explicit remote authorization");
+  } finally {
+    try { process.kill(vch.pid, "SIGTERM"); } catch {}
+    await sleep(200);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }

@@ -98,6 +98,15 @@ test("the generated stdio shim advertises the manifest version and documented to
   } finally { await client.close(); }
 });
 
+test("the shim advertises the remote-disabled brake even without an explicit allowRemote grant", (t) => {
+  // M0-A 默认拒绝翻转：不传 allowRemote（settings 缺失/未配置）= 未显式授权 → shim 注入 LM_REMOTE_DISABLED。
+  const memoryDir = tempDir(t);
+  let startup;
+  apply({ on() {}, provide: (name, value) => { assert.equal(name, "lmMemoryStartup"); startup = value; } }, { memoryDir });
+  assert.ok(startup);
+  assert.match(fs.readFileSync(startup.shimPath, "utf8"), /LM_REMOTE_DISABLED = "1"/);
+});
+
 function renderClient(fetch, location) {
   let module, section, effect, state;
   const window = { location, __ModuleLoader__: { load: ({ factory }) => { module = factory(() => react); } } };

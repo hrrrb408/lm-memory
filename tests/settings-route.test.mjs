@@ -44,6 +44,7 @@ test('the settings page reads and writes switches through the owner-only bridge'
   const after = await saved.json();
   assert.equal(after.settings.projectMemory, true);
   assert.equal(after.settings.taskRecall.enabled, true);
+  assert.equal(after.settings.grantedBy, 'user-settings'); // M0-A: 设置页勾选 = 用户显式授权（来源标记回环）
   assert.equal(after.restartRequired, true);
 
   const bad = await route.fetch(new Request('http://host/api/lm-memory-settings', {
@@ -60,12 +61,13 @@ test('the settings page reads and writes switches through the owner-only bridge'
   }))).json();
   assert.equal(reset.settings.projectMemory, false);
   assert.deepEqual(reset.settings.taskRecall.sessionIds, []);
+  assert.equal('grantedBy' in reset.settings, false); // M0-A: 关闭授权即清除来源标记
 });
 
 test('a settings file already on disk is reported as applied after the next start', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'lm-settings-route2-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ projectMemory: false, confirmedOutcomes: true, allowRemote: false, taskRecall: { enabled: false, sessionIds: [] } }));
+  writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ version: 1, projectMemory: false, confirmedOutcomes: true, allowRemote: false, taskRecall: { enabled: false, sessionIds: [] } })); // M0-A: 预置文件补 version:1（缺版本现按损坏处理）
   const { route } = harness(dir);
   const state = await (await route.fetch(new Request('http://host/api/lm-memory-settings'))).json();
   assert.equal(state.settings.confirmedOutcomes, true);

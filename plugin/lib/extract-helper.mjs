@@ -25,28 +25,21 @@ const audit = (op, data = {}) => {
 };
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
-// key 解析：apiKeyEnv 环境变量 → ~/.dsh/.credentials.yaml 同名条目
-const PROVIDER_MAP = {
-  "zai-coding-cn": { baseURL: "https://open.bigmodel.cn/api/coding/paas/v4", apiKeyEnv: "ZAI_CODING_CN_API_KEY" },
-  "deepseek-official": { baseURL: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" },
-  "deepseek-api-key": { baseURL: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" },
-  "agnes": { baseURL: "https://apihub.agnes-ai.com/v1", apiKeyEnv: "AGNES_API_KEY" },
-};
+// M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）
+import { PROVIDER_MAP, resolveJobKeyEnv } from "../../server/llm-providers.mjs";
 const SESS = job.sessionModel && PROVIDER_MAP[job.sessionModel.provider] ? job.sessionModel : null;
-let BASE, MODEL, KEY_ENV, MODEL_SRC;
+let BASE, MODEL, MODEL_SRC;
 if (job.llm?.model) {
   MODEL = job.llm.model; MODEL_SRC = "config";
   BASE = job.llm.baseURL || process.env.LM_LLM_BASE || PROVIDER_MAP["zai-coding-cn"].baseURL;
-  KEY_ENV = job.llm.apiKeyEnv || "ZAI_CODING_CN_API_KEY";
 } else if (SESS) {
   MODEL = SESS.model; MODEL_SRC = `session(${SESS.provider})`;
   BASE = PROVIDER_MAP[SESS.provider].baseURL;
-  KEY_ENV = PROVIDER_MAP[SESS.provider].apiKeyEnv;
 } else {
   MODEL = process.env.LM_LLM_MODEL || "glm-5.3-flash"; MODEL_SRC = job.sessionModel ? `default(session provider ${job.sessionModel.provider} 不可映射)` : "default";
   BASE = process.env.LM_LLM_BASE || PROVIDER_MAP["zai-coding-cn"].baseURL;
-  KEY_ENV = "ZAI_CODING_CN_API_KEY";
 }
+const KEY_ENV = resolveJobKeyEnv(job); // M0-A: 单一事实源（job.llm.apiKeyEnv > 会话 provider 映射 > 默认 ZAI）
 console.error(`[extract] LLM: ${MODEL} @ ${BASE.replace(/^https?:\/\//, "").split("/")[0]} (来源: ${MODEL_SRC})`);
 // v0.16.4（第十一轮复核实锤：无 key 的提前返回在禁外发检查之前 → 禁外发+无 key 时 job 被删）：
 // 禁外发检查必须排在所有可能删除任务的提前返回之前——保留 job，恢复远程后可重跑。
@@ -55,17 +48,14 @@ if (process.env.LM_REMOTE_DISABLED === "1") {
   console.error(`[extract] ${job.sessionId}: LM_REMOTE_DISABLED=1，跳过外呼（job 保留）`);
   process.exit(0);
 }
+// M0-A (R2-1/2)：~/.dsh/.credentials.yaml 隐式兜底直读已关闭 —— 凭据默认仅 env 来源
+//（credentialSources 显式开启属后续里程碑）；env 无 key = 无凭据 → 走下方保留 job 分支，
+// 授权/凭据恢复后可重跑，绝不静默外发。
 let KEY = process.env[KEY_ENV];
 if (!KEY) {
-  try {
-    KEY = fs.readFileSync(path.join(os.homedir(), ".dsh/.credentials.yaml"), "utf8")
-      .match(new RegExp(KEY_ENV + ":\\s*(\\S+)"))?.[1];
-  } catch {}
-}
-if (!KEY) { // 无 key：优雅降级——跳过提炼（检索不受影响），不留死任务
   audit("extract_skipped_no_key", { sessionId: job.sessionId, model: MODEL, keyEnv: KEY_ENV });
   // Missing credentials are recoverable; retain the last durable input.
-  console.error(`[extract] ${job.sessionId}: 无 ${KEY_ENV}（env 或 ~/.dsh/.credentials.yaml），跳过 LLM 提炼，任务保留`);
+  console.error(`[extract] ${job.sessionId}: 无 ${KEY_ENV}（env；M0-A 起不再兜底读 credentials.yaml），跳过 LLM 提炼，任务保留`);
   process.exit(1);
 }
 // v0.16.3 网络入口防守（第十轮复核实锤：禁外发开关曾被通知入口绕过）：任何 spawn 路径拉起的 helper
@@ -198,7 +188,7 @@ if (!JOB_REV) {
   JOB_REV = new Date().toISOString();
   // v0.16（第六轮收尾验收边界收口）：写回失败不再降级内存身份——保留 job + 失败退出，
   // 下次运行重新尝试写回（复核实锤：内存身份重跑即换，不是安全恢复）。
-  try { fs.writeFileSync(jobPath, JSON.stringify({ ...job, rev: JOB_REV })); }
+  try { fs.writeFileSync(jobPath, JSON.stringify({ ...job, rev: JOB_REV }), { mode: 0o600 }); } // M0-A (R2-5)：job 重写保持 0600
   catch (e) { failJob("extract_rev_writeback_failed", { error: String(e.message || e).slice(0, 80) }); }
 }
 // A timed-out/reclaimed worker may not publish into a newer claim's task.

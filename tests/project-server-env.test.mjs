@@ -29,3 +29,15 @@ test('apiKeyEnv 仅在 allowRemote 时转发，且键名必须合法', () => {
   const noRemote = projectServerEnv(env, { allowRemote: false, keyEnv: 'MY_KEY', embed: false });
   assert.equal(noRemote.MY_KEY, undefined);
 });
+
+test('M0-A 白名单收窄：HOME/USERPROFILE 不再转发（credentials 兜底读已关，模型缓存由 LM_EMBED_CACHE/LM_MEMORY_DIR 锚定）', () => {
+  const stripped = projectServerEnv(
+    { HOME: '/Users/x', USERPROFILE: '/c/users/x', PATH: '/p', SystemRoot: '/win', DEEPSEEK_API_KEY: 'k' },
+    { allowRemote: true, keyEnv: 'DEEPSEEK_API_KEY', embed: false },
+  );
+  assert.equal(stripped.HOME, undefined);
+  assert.equal(stripped.USERPROFILE, undefined);
+  assert.equal(stripped.PATH, '/p'); // PATH/SystemRoot 仍必留（可执行解析 / Windows CRT）
+  assert.equal(stripped.SystemRoot, '/win');
+  assert.equal(stripped.DEEPSEEK_API_KEY, 'k'); // 显式授权路径仍可用（keyEnv 条件转发语义保留）
+});

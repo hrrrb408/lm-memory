@@ -8,7 +8,8 @@ import {fixture} from './helpers.mjs';
 test('capture retries failed dispatch and preserves message dates',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lm-capture-fault-'));
   const handlers={}, plugin=(await import('../plugin/lib/index.js')).default;
-  plugin({on:(n,f)=>handlers[n]=f},{memoryDir:dir});
+  // M0-A: 派发重试语义测试需显式授权（默认拒绝不继承旧版隐式允许，测试意图=故障重试链路不变）
+  plugin({on:(n,f)=>handlers[n]=f},{memoryDir:dir,allowRemote:true});
   const session={id:'retry-fault',ownEvents:()=>['第一条消息','第二条消息'].map(text=>({type:'user/message',ts:'2026-11-01T12:00:00Z',data:{source:{kind:'user'},content:[{type:'text',text}]}}))};
   handlers['session/created'](session);
   fs.writeFileSync(path.join(dir,'extraction-jobs'),'fault');

@@ -15,7 +15,7 @@ const plugin = (await import("file://" + path.join(INSTALL_DIR, "plugin/lib/inde
 // mock cordis ctx：捕获事件注册
 const handlers = {};
 const ctx = { on: (ev, fn) => { (handlers[ev] ??= []).push(fn); } };
-plugin(ctx, { memoryDir: TMP, refresh: true });
+plugin(ctx, { memoryDir: TMP, refresh: true, allowRemote: true }); // M0-A: 显式授权（默认拒绝不继承隐式允许；§14 派发断言复用本组 handlers）
 
 const preStep = handlers["agent/pre-step"][0];
 if (!preStep) { console.error("FAIL: agent/pre-step 未注册"); process.exit(1); }
@@ -141,7 +141,7 @@ ok(outB.messages.length === 1 && outB.messages[0].source.kind === "lm-memory-ref
 
 console.log("== 12. refresh=false 关闭 ==");
 const handlers2 = {};
-plugin({ on: (ev, fn) => { (handlers2[ev] ??= []).push(fn); } }, { memoryDir: TMP, refresh: false });
+plugin({ on: (ev, fn) => { (handlers2[ev] ??= []).push(fn); } }, { memoryDir: TMP, refresh: false, allowRemote: true }); // M0-A: 派发断言需显式授权（默认拒绝不继承隐式允许）
 fs.appendFileSync(path.join(TMP, "changes.jsonl"), JSON.stringify({ ts: new Date().toISOString(), op: "remember", id: 800, kind: "fact", content: "关闭开关测试" }) + "\n");
 const offDecision = { kind: "enter", messages: [] };
 const offOut = await handlers2["agent/pre-step"][0]({ agent: { session: { id: "sess-C" } }, signal: { aborted: false } }, async () => offDecision);

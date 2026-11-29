@@ -10,6 +10,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
+import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
+import { readSettings } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件
 
 const PORT = Number(process.argv[2] || 7640);
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
@@ -24,7 +26,9 @@ async function call(name, args) {
     mcp = new Client({ name: "viewer", version: "0.1" });
     await mcp.connect(new StdioClientTransport({
       command: process.execPath, args: [SERVER],
-      env: { ...process.env, LM_MEMORY_DIR: MEM_DIR },
+      // M0-A (R2-3)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
+      // viewer 已显式授权时按名转发 ZAI key（server 冲突复核仍需 env 凭据）；未授权 → server 子进程被禁远。
+      env: childEnv(process.env, { allowRemote: remoteAuthorized(), keyEnv: "ZAI_CODING_CN_API_KEY", set: { LM_MEMORY_DIR: MEM_DIR } }),
     }));
   }
   try {
@@ -35,9 +39,18 @@ async function call(name, args) {
 }
 const ro = () => new DatabaseSync(DB_PATH, { readOnly: true });
 const rw = () => { const d = new DatabaseSync(DB_PATH); d.exec("PRAGMA busy_timeout=5000;"); return d; };
-const ZAI_KEY = () => fs.readFileSync(path.join(os.homedir(), ".dsh/.credentials.yaml"), "utf8").match(/ZAI_CODING_CN_API_KEY:\s*(\S+)/)?.[1];
+// M0-A (R1-2/E3/E4, ADR-0001)：viewer 远程处理正向授权门 —— LM_REMOTE_DISABLED 仍是最外层刹车，
+// 但「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，旧版即恢复外发）：需显式授权，
+// 即 settings.json allowRemote:true（插件注入 LM_REMOTE_ALLOWED=1 时同样成立）。无授权 + 无 key 即不外呼。
+const remoteAuthorized = () => {
+  if (process.env.LM_REMOTE_DISABLED === "1") return false;
+  if (process.env.LM_REMOTE_ALLOWED === "1") return true;
+  try { return readSettings(MEM_DIR).settings.allowRemote === true; } catch { return false; }
+};
+// M0-A (R2-1/2)：ZAI_KEY 去 ~/.dsh/.credentials.yaml 直读 —— 凭据仅 env 来源（未声明来源 = 无凭据 = 不外呼）。
+const ZAI_KEY = () => process.env.ZAI_CODING_CN_API_KEY;
 async function llm(prompt) {
-  if (process.env.LM_REMOTE_DISABLED === "1") return ""; // v0.15.1 系统级禁外发：本地模式下画像/冲突复核降级为空结果，不外呼
+  if (!remoteAuthorized()) return ""; // M0-A：无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
   const key = ZAI_KEY(); if (!key) return "";
   for (let i = 0; i < 2; i++) {
     try {
@@ -123,7 +136,8 @@ async function conflictCandidates() {
     pairs,
   };
 }
-function llmAvailable() { try { return !!ZAI_KEY(); } catch { return false; } }
+// M0-A：授权门先行 —— 未显式授权时 GET /api/conflicts 只返回规则候选（verdict 全 null），绝不自动外呼复核。
+function llmAvailable() { if (!remoteAuthorized()) return false; try { return !!ZAI_KEY(); } catch { return false; } }
 
 const KIND_META = {
   preference: ["偏好", "#c8402e"], fact: ["事实", "#2563eb"], procedure: ["经验", "#0f766e"],
@@ -695,6 +709,8 @@ http.createServer(async (req, res) => {
       const rows = ro().prepare("SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' ORDER BY updated_at DESC LIMIT 200").all();
       return json({ items: rows, total: rows.length });
     }
+    // M0-A (E4)：此端点不再无条件自动外呼 —— conflictCandidates 内 llmAvailable() 已挂显式授权门，
+    // 未授权时只回规则候选（verdict=null），有缓存结论仍照常展示；授权开启后行为不变。
     if (req.method === "GET" && u.pathname === "/api/conflicts") { // v0.14.2 候选对 + 缓存化复核结果
       return json(await conflictCandidates());
     }

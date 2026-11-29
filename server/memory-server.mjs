@@ -28,6 +28,8 @@ import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { checkSecret } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
+import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
+import { resolveJobKeyEnv } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源
 
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".lm-memory");
 const contentHash = (s) => createHash("sha256").update(String(s).normalize("NFKC").replace(/\s+/g," ").trim()).digest("hex");
@@ -183,12 +185,20 @@ try {
 // v0.8 英文语义层：bge-small-en（与 zh 同家族；语言路由各管一列，互不干扰）
 const EMB_EN_MODEL = "Xenova/bge-small-en-v1.5";
 const EMB_EN_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "; // bge-en 官方查询前缀
+// M0-A：embed_remote_blocked 审计挂起标记 —— hfEnv 块早于 audit/now 定义（TDZ），延迟到审计函数就绪后发射。
+let pendingEmbedBlockedAudit = null;
 if (hfEnv) {
   hfEnv.cacheDir = process.env.LM_EMBED_CACHE || path.join(MEM_DIR, "models");
   // 双模型已在本地缓存时禁用远端访问：transformers.js 对缓存命中的模型仍可能发起远端清单请求，
   // 代理/网络抖动会卡住首次嵌入 60s+（recall-eval 曾间歇性 Request timed out）。首装无缓存时仍允许联网下载。
   const modelCached = (m) => { try { return fs.existsSync(path.join(hfEnv.cacheDir, ...m.split("/"))); } catch { return false; } };
-  hfEnv.allowRemoteModels = !(modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL));
+  // M0-A (R1-2/E5, ADR-0001)：远端模型下载同受系统级禁外发治理 —— 旧版只看缓存不看禁远开关。
+  // LM_REMOTE_DISABLED=1 时一律 allowRemoteModels=false；禁远且无本地缓存 → 嵌入降级纯词法 + 审计 embed_remote_blocked。
+  const bothCached = modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL);
+  const remoteBlocked = process.env.LM_REMOTE_DISABLED === "1";
+  hfEnv.allowRemoteModels = !bothCached && !remoteBlocked;
+  if (EMB_ENABLED && !bothCached && remoteBlocked)
+    pendingEmbedBlockedAudit = { reason: "LM_REMOTE_DISABLED=1 且本地无模型缓存，嵌入降级为纯词法（FTS/词面检索不受影响）" };
 }
 let embedderEn = null;
 let embedderEnLoading = null;
@@ -290,6 +300,7 @@ function audit(op, data = {}) {
   try { fs.appendFileSync(LOG_PATH, JSON.stringify(rec) + "\n"); } catch {}
   console.error(`[memory] ${op} ${JSON.stringify(data)}`);
 }
+if (pendingEmbedBlockedAudit) audit("embed_remote_blocked", pendingEmbedBlockedAudit); // M0-A：启动期降级审计（见上挂起标记）
 // v0.10 记忆变更热流：区别于 log.jsonl 审计流（无内容），changes.jsonl 带内容摘要，
 // 供 dsh-lm-refresh 插件向「已开会话」实时推送记忆 delta（人脑式持续记忆流）。
 // v0.15.1 持久 outbox：事件与内容变更写入同一 SQLite 事务（commitMemoryTx 内 INSERT outbox 行），
@@ -387,10 +398,21 @@ function findHelperPath() {
   const helper = path.join(path.dirname(fileURLToPath(import.meta.url)), "../plugin/lib/extract-helper.mjs");
   return fs.existsSync(helper) ? helper : undefined;
 }
-function spawnHelperJob(jobFile, owner) {
+function spawnHelperJob(jobFile, owner, job = null) {
   const helper = findHelperPath();
   if (!helper) return false;
-  const ch = spawn(process.execPath, [helper, jobFile], { detached: true, stdio: "ignore", env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_JOB_OWNER: owner } });
+  // M0-A (R2-3, ADR-0001 §3)：helper 环境最小白名单（单一事实源 server/child-env.mjs）——
+  // 不再全量透传宿主 env（含一切 *_KEY / HOME）；keyEnv 由 job 显式解析（llm.apiKeyEnv > 会话 provider 映射 > 默认 ZAI），
+  // 仅宿主自身未禁远时按名转发；宿主禁远 → helper 必被注入 LM_REMOTE_DISABLED=1。
+  let keyEnv;
+  try { keyEnv = resolveJobKeyEnv(job ?? JSON.parse(fs.readFileSync(jobFile, "utf8"))); } catch {}
+  const env = childEnv(process.env, {
+    allowRemote: process.env.LM_REMOTE_DISABLED !== "1",
+    keyEnv,
+    forward: ["LM_EMBED"],
+    set: { LM_MEMORY_DIR: MEM_DIR, LM_JOB_OWNER: owner },
+  });
+  const ch = spawn(process.execPath, [helper, jobFile], { detached: true, stdio: "ignore", env });
   ch.unref();
   return true;
 }
@@ -423,8 +445,8 @@ function dispatchJob(jobFile, sid, rev) {
   const job = JSON.parse(fs.readFileSync(jobFile,"utf8"));
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
   const staged = `${jobFile}.${process.pid}.tmp`;
-  fs.writeFileSync(staged,JSON.stringify(job)); fs.renameSync(staged,jobFile);
-  if (!spawnHelperJob(jobFile, claimOwner)) { // helper 缺失：归还领取待下次
+  fs.writeFileSync(staged,JSON.stringify(job),{ mode: 0o600 }); fs.renameSync(staged,jobFile); // M0-A (R2-5)：job 重写保持 0600
+  if (!spawnHelperJob(jobFile, claimOwner, job)) { // helper 缺失：归还领取待下次
     db.prepare("UPDATE extract_jobs SET status='pending', attempts=MAX(0, attempts-1), updated_at=? WHERE session_id=? AND revision=?").run(now(), sid, rev);
     return "no-helper";
   }
@@ -501,9 +523,10 @@ function sleepPassAnnounced() {
 // superseded 才二次播报（热流）；related/unrelated 只进审计。无 key 静默降级为候选对播报。
 const REVIEW_BASE = process.env.LM_LLM_BASE || "https://open.bigmodel.cn/api/coding/paas/v4";
 const REVIEW_MODEL = process.env.LM_LLM_MODEL || "glm-5.3-flash";
+// M0-A (R2-1/2, ADR-0001 §3)：凭据仅 env 来源 —— 移除 ~/.dsh/.credentials.yaml 隐式兜底直读
+//（未声明来源 = 无凭据 = 该路径必然 fail-closed，复核降级为候选对播报）。
 function resolveReviewKey() {
-  if (process.env.ZAI_CODING_CN_API_KEY) return process.env.ZAI_CODING_CN_API_KEY;
-  try { return fs.readFileSync(path.join(os.homedir(), ".dsh/.credentials.yaml"), "utf8").match(/ZAI_CODING_CN_API_KEY:\s*(\S+)/)?.[1]; } catch { return undefined; }
+  return process.env.ZAI_CODING_CN_API_KEY || undefined;
 }
 async function reviewConflictsAsync(pairs) {
   if (!pairs?.length || pairs.length > 20) return;
