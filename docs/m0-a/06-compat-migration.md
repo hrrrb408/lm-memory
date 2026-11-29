@@ -31,3 +31,11 @@
 - **viewer/server 授权改为实时判定**（resolveRuntimePolicy）：撤销 settings.json 授权即时生效，无需重启；重启链路同样不继承失效授权（`dispatch_blocked_remote_disabled` 拦截、job 保留）；
 - **`LM_REMOTE_ALLOWED` 正向凭证废除**：viewer/server 不再消费；插件改注入 `LM_REMOTE_PATHS`（按 settings 接管后合成）——历史 env 残留不构成放行；
 - **撤销边界**：授权生效期间已外发的内容（已发送到远程模型的消息、已完成的模型下载）不可撤回——撤销只阻断后续外呼；审计流保留已发生外呼的事件供事后核对。
+
+## R3 二审整改增量（配置事务 × env 通道降级 × 撤销强化）
+
+- **配置事务**：迁移/保存/撤销/设置页保存与重置全部收敛到 `mutateSettingsTx`（文件锁＋锁内重读＋revision 递增＋唯一 tmp＋陈旧 tmp 清扫）——修复「迁移 rename 边界插入的并发撤销被旧读覆盖」（R3 复现脚本 p0-03：旧代码迁移复活已撤销授权，新代码撤销胜且可重试）。settings.json 新增 `revision` 单调版本号（旧文件无该字段按 1 起算，读取兼容）；锁忙返回 `{ok:false}`/`lock-busy`（设置页失败可重试，迁移零写盘可重跑）。
+- **settings 缺损不翻转模式**：配置异常（degraded）时 mergeConfig 仅强制远程开关关闭、收回分路径授权；projectMemory/confirmedOutcomes/taskRecall 沿用 YAML 声明——避免「settings 损坏 → projectMemory 静默退回 legacy 全局模式 → 写入换库」。残余边界：settings 是唯一声明源且损坏时，模式开关退回默认（legacy），此时 `remote_policy_degraded` 审计事件提示修复配置。
+- **LM_REMOTE_PATHS 通道降级**：语义收窄为「插件代传的 YAML 快照」，仅 settings.json 正常不存在时生效（YAML 显式授权层）；settings 在场即当前配置独家裁决——撤销（含运行中撤销）后历史清单不复活授权（P0-01），撤销真相源=当前配置合并结果。
+- **GET /api/conflicts 永不触发远程复核**：列表只回显规则候选＋已缓存结论；远程复核唯一入口为显式 `POST /api/conflicts/review`（授权门＋凭据门＋每次外呼前实时重验）。升级差异：此前已授权 conflictReview 时打开冲突列表会自动外呼复核，现改为显式点击触发。
+- **凭据-端点绑定**：helper 复核凭据只发往绑定端点（PROVIDER_MAP 一一对应）或显式 loopback（测试 stub/本机网关例外）；自定义端点需 `llm.allowCustomEndpoint:true` 声明且凭据为自定义（非可信 provider 凭据）；不匹配组合一律拒绝（`extract_endpoint_binding_rejected` / `conflict_review_skipped_endpoint_binding`），job 保留。

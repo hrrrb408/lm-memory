@@ -18,7 +18,7 @@
 | LM_MEMORY_DIR | 恒留（由调用方注入目标库路径） |
 | LM_JOB_OWNER | helper 保留（租约断言） |
 | LM_REMOTE_DISABLED | 恒留（系统级禁外发刹车；未授权/宿主禁远时显式注入） |
-| LM_REMOTE_PATHS | 插件→子进程的显式授权正向通道（settings 接管语义合成；取代已废除的 LM_REMOTE_ALLOWED——历史 env 残留不构成放行，T5） |
+| LM_REMOTE_PATHS | 插件→子进程的 YAML 快照正向通道（settings 接管语义合成；取代已废除的 LM_REMOTE_ALLOWED）。**R3 语义降级：仅 settings.json 正常不存在时承载 YAML 显式授权（③层）；settings 在场/异常时绝不开启任何路径（仅收紧线索）——撤销后历史清单不复活授权（P0-01，M1）** |
 | LM_EMBED / LM_EMBED_CACHE | embed 路径需要时 |
 | SystemRoot / COMSPEC | win32 恒留 |
 | LM_LLM_BASE / LM_LLM_MODEL | 仅显式模型覆盖配置时 |
@@ -34,10 +34,10 @@
 
 | 出口 | 路径键 | 治理门 | 授权判定点 | 禁止时行为 |
 |---|---|---|---|---|
-| E1 提炼 LLM `BASE/chat/completions` | extract | resolveRemotePolicy（插件派发）+ LM_REMOTE_DISABLED（helper 兜底）+ keyEnv 白名单 | dispatchExtraction / spawnHelperJob / helper | 不写 job；已入队 job 保留（extract_skipped_remote_disabled） |
-| E2 server 冲突复核 | conflictReview | LM_REMOTE_DISABLED + resolveRuntimePolicy('conflictReview') | reviewConflictsAsync | conflict_review_blocked_unauthorized / skipped |
-| E3 viewer 画像 | profile | resolveRuntimePolicy('profile')（实时） | llm(prompt,'profile') | 降级空画像，零外呼 |
-| E4 viewer 冲突复核 | conflictReview | resolveRuntimePolicy('conflictReview')（实时） | llmAvailable('conflictReview') | verdict 全 null，零外呼 |
+| E1 提炼 LLM `BASE/chat/completions` | extract | resolveRemotePolicy（插件派发）+ **helper boot 门 + 每次外呼（含重试）前实时重验（R3）** + keyEnv 白名单 + **凭据-端点绑定（R3）** | dispatchExtraction / dispatchJob（R3 派发前复核）/ spawnHelperJob / helper（boot + 每次 attempt） | 不写 job / dispatch_blocked_unauthorized / extract_blocked_unauthorized / extract_revoked_mid_run / extract_endpoint_binding_rejected；job 一律保留 |
+| E2 server 冲突复核 | conflictReview | LM_REMOTE_DISABLED + resolveRuntimePolicy('conflictReview') + **每次外呼（含重试）前实时重验（R3）** + **凭据-端点绑定（R3）** | reviewConflictsAsync（policy → binding → key → 每次 attempt 复核） | conflict_review_blocked_unauthorized / skipped_endpoint_binding / skipped_no_key / revoked_mid_run |
+| E3 viewer 画像 | profile | resolveRuntimePolicy('profile')（实时，**每次外呼前重验（R3）**） | llm(prompt,'profile') 每次 attempt | 降级空画像，零外呼 |
+| E4 viewer 冲突复核 | conflictReview | **GET /api/conflicts 永不复核（R3，零外呼）**；显式 POST /api/conflicts/review：授权门+凭据门+每次 attempt 实时重验 | conflictCandidatesReviewed（唯一复核入口） | 列表只回显缓存结论；显式复核降级 verdict=null + conflict_review_manual 审计 |
 | E5 HF 模型下载 | embed | resolveRuntimePolicy('embed') → allowRemoteModels | memory-server hfEnv 块 | embed_remote_blocked / 加载失败审计，降级纯词法 |
 
 ### 本地回环（非外发，不受授权矩阵管辖）
@@ -64,3 +64,19 @@
 - 新增日志/错误文本经正则扫描（sk-/api_key=/token 模式）不得含凭据值；
 - job payload、审计流、changes.jsonl、错误响应均为凭据值禁区（既有 checkSecret 拦截语义不变）；
 - job/候选文件写盘权限收紧 0600（用户发言内容属敏感面，虽非凭据）。
+
+## R3 凭据-端点绑定（需求8；矩阵 M10）
+
+可信绑定表 = PROVIDER_MAP（provider → baseURL → apiKeyEnv 一一对应，server/llm-providers.mjs `resolveEndpointBinding`）。一个凭据值只允许发往：
+
+1. **其绑定的可信端点**（binding=trusted）；
+2. **显式声明的 loopback**（127.0.0.1 / localhost / [::1]，binding=loopback）——测试 stub 与本机网关例外；端点必须显式出现在 job.llm.baseURL 或 LM_LLM_BASE env 中才可能被解析，本身即显式声明；
+3. **显式声明的自定义端点 + 自定义凭据**（binding=declared-custom）——`llm.allowCustomEndpoint:true`（cordis config.llm 原样透传进 job.llm，声明即用户显式责任）。
+
+硬拒绝（声明与否均拒）：**可信 provider 凭据 → 非绑定端点的非 loopback 目标**（凭据-端点不匹配组合）。拒绝点在取凭据之后、任何外呼之前（凭据不附着、不发起 DNS/请求），审计 `extract_endpoint_binding_rejected` / `conflict_review_skipped_endpoint_binding`，job 保留。job 里的变量名与端点本身不构成凭据使用授权（远程授权仍由分路径 gate 独立判定）——本绑定只约束「哪个凭据可以去哪个端点」。
+
+## R3 配置事务与外呼前重验（出口统计口径更新）
+
+- 五大外网出口（E1-E5）授权判定点全部标注「每次外呼（含重试）前实时重验」（E5 为下载开关 boot 期判定＋审计留痕）；
+- E4 的 GET 列表从「授权后自动复核」改为「永不复核」，出口口径中该行外呼只可能由显式 POST 触发；
+- 配置事务（mutateSettingsTx：文件锁＋锁内重读＋revision＋唯一 tmp＋陈旧 tmp 清扫）覆盖迁移/保存/撤销/设置页保存与重置——撤销决策不再可能被迁移或旧读覆盖（P0-03，M4）。

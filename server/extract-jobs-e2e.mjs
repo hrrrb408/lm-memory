@@ -72,7 +72,9 @@ fs.mkdirSync(jobsDir, { recursive: true });
 const helperPath = fileURLToPath(new URL("../plugin/lib/extract-helper.mjs", import.meta.url));
 const queuePath = path.join(MEM_DIR, "pending-memories.jsonl");
 const runHelper = (jp) => new Promise((resolve) => {
-  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" } });
+  // M0-A-R3：直启 helper 同样过 resolveRuntimePolicy 门——测试显式带 LM_REMOTE_PATHS=extract
+  //（等价生产 shim/server 注入的正向通道，settings.json 缺失态生效），保持各场景聚焦自身命题。
+  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_REMOTE_PATHS: "extract" } });
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; ch.kill("SIGKILL"); resolve({ status: null }); } }, 60000);
   ch.on("exit", (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ status: code }); } });
@@ -241,7 +243,8 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   const oldT = new Date(Date.now() - 3 * 60 * 1000); fs.utimesSync(leaseJob, oldT, oldT);
   dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, updated_at) VALUES ('s-lease','2026-11-17T04:01:00.000Z','running',5,'srv-other',NULL,?)").run(new Date().toISOString());
   const startSecond = () => new Promise((resolve) => {
-    const ch = spawn(process.execPath, [fileURLToPath(new URL("./memory-server.mjs", import.meta.url))], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0" }, stdio: ["ignore", "ignore", "ignore"] });
+    // M0-A-R3：显式授权通道（等价生产 shim 注入；本场景聚焦租约耗尽语义，不测授权门——授权态见 6g/6h/M5）
+    const ch = spawn(process.execPath, [fileURLToPath(new URL("./memory-server.mjs", import.meta.url))], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0", LM_REMOTE_PATHS: "extract" }, stdio: ["ignore", "ignore", "ignore"] });
     setTimeout(() => { try { ch.kill("SIGTERM"); } catch {} resolve(); }, 2500); // 等 startup respawn 跑过
   });
   await startSecond();
@@ -300,7 +303,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
 // —— 场景 6h：M0-A 未禁远但无 key（credentials.yaml 兜底直读已关闭）→ job 保留、0 外呼 ——
 {
   const nk2Job = mkJob("ej-nk2.json", ["无key未禁远甲", "无key未禁远乙"], { rev: "2026-11-17T04:05:00.000Z" });
-  const nk2Env = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0" };
+  const nk2Env = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0", LM_REMOTE_PATHS: "extract" }; // M0-A-R3：显式授权通道（聚焦无 key 分支）
   delete nk2Env.LM_TEST_KEY; delete nk2Env.LM_REMOTE_DISABLED; // 未禁远 + 无 key（M0-A 起凭据仅 env 来源）
   const hitsBefore = mockHits;
   const rNK2 = await new Promise((resolve) => {

@@ -110,6 +110,8 @@ function writeServerShim(config) {
       // v0.15.1 系统级禁外发；M0-A 默认拒绝翻转（ADR-0001）：无任何显式授权路径即注入——
       // settings 缺失/损坏/degraded 的旧版隐式允许一律不继承，未显式授权 = 系统级禁外发。
       // M0-A (T1/T5)：正向通道 LM_REMOTE_PATHS —— 有授权路径时注入显式授权清单（子进程不得凭缺席/历史 env 放行）。
+      // M0-A-R3 (P0-01)：通道语义降级为「插件代传的 YAML 快照」——子进程侧仅在 settings.json 正常不存在时
+      // 承载 YAML 授权；settings 在场/异常时绝不开启任何路径（撤销真相源=当前配置，历史清单不复活撤销）。
       ...(authorizedRemotePaths(config, appliedSettingsState).length === 0
         ? ['process.env.LM_REMOTE_DISABLED = "1"; // M0-A: 未显式授权 → 系统级禁外发（默认拒绝）']
         : [`process.env.LM_REMOTE_PATHS = ${JSON.stringify(authorizedRemotePaths(config, appliedSettingsState).join(","))}; // M0-A: 显式授权的正向通道（settings/YAML 已按接管语义合成）`]),
@@ -497,8 +499,10 @@ function registerProjectLifecycle(ctx, router, config, signal) {
 // 项目 server 子进程环境：白名单转发 + 显式嵌入/外发开关（导出以便单测）。
 // M0-A (R2-3)：白名单收窄单一事实源（server/child-env.mjs）—— HOME/USERPROFILE 不再转发
 //（credentials.yaml 兜底读已关闭；模型缓存由 LM_EMBED_CACHE / LM_MEMORY_DIR 显式锚定，不依赖 HOME）。
-export function projectServerEnv(processEnv, { allowRemote, keyEnv, embed }) {
-  return childEnv(processEnv, { allowRemote, keyEnv, embed });
+// M0-A-R3：authorizedPaths —— 与 legacy shim 同一正向通道语义（插件按接管语义合成的 YAML 快照清单）；
+// 项目 server 侧仅在项目 settings.json 正常不存在时消费，settings 在场/异常绝不开启任何路径。
+export function projectServerEnv(processEnv, { allowRemote, keyEnv, embed, authorizedPaths = [] }) {
+  return childEnv(processEnv, { allowRemote, keyEnv, embed, set: authorizedPaths.length ? { LM_REMOTE_PATHS: authorizedPaths.join(",") } : {} });
 }
 
 function startProjectTools(ctx, config, signal) {
@@ -509,12 +513,15 @@ function startProjectTools(ctx, config, signal) {
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const router = createProjectRouter(base);
   // M0-A：项目模式默认禁止保持不变（黑名单式放行）；projectServerEnv 白名单收窄见上。
-  const allowRemote = config.allowRemote === true && process.env.LM_REMOTE_DISABLED !== '1';
+  // M0-A-R3（需求7）：project 与 legacy 同一授权解析契约 —— 派发/子进程授权统一走 resolveRemotePolicy
+  //（含 settings 接管、degraded fail-closed、分路径语义），不再各自手写 allowRemote 判定。
+  const allowRemote = resolveRemotePolicy(config, appliedSettingsState, 'extract').allowed;
+  const authorizedPaths = authorizedRemotePaths(config, appliedSettingsState); // 正向通道清单（与 legacy shim 同源）
   // 项目库默认关本地双语嵌入（省内存/CPU）。projectEmbed: true 才启用；
   // 关闭时语义召回、emb 相似度冲突发现与图谱 similar 边都不可用（FTS 字面检索仍在）。
   const embed = config.projectEmbed === true && process.env.LM_EMBED !== '0';
   const backends = createProjectBackends({ command, server: path.join(libDir(), '../../server/memory-server.mjs'),
-    env: projectServerEnv(process.env, { allowRemote, keyEnv: config.llm?.apiKeyEnv, embed }) });
+    env: projectServerEnv(process.env, { allowRemote, keyEnv: config.llm?.apiKeyEnv, embed, authorizedPaths }) });
   const close = () => { void backends.close(); };
   signal.addEventListener('abort', close, { once: true });
   try {

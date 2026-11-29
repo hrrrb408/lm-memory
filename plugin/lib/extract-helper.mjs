@@ -26,7 +26,8 @@ const audit = (op, data = {}) => {
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
 // M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）
-import { PROVIDER_MAP, resolveJobKeyEnv } from "../../server/llm-providers.mjs";
+import { PROVIDER_MAP, resolveJobKeyEnv, resolveEndpointBinding } from "../../server/llm-providers.mjs";
+import { resolveRuntimePolicy } from "./settings.mjs"; // M0-A-R3：helper 自身每次外呼前重验分路径授权（不再仅凭 LM_REMOTE_DISABLED）
 const SESS = job.sessionModel && PROVIDER_MAP[job.sessionModel.provider] ? job.sessionModel : null;
 let BASE, MODEL, MODEL_SRC;
 if (job.llm?.model) {
@@ -42,11 +43,24 @@ if (job.llm?.model) {
 const KEY_ENV = resolveJobKeyEnv(job); // M0-A: 单一事实源（job.llm.apiKeyEnv > 会话 provider 映射 > 默认 ZAI）
 console.error(`[extract] LLM: ${MODEL} @ ${BASE.replace(/^https?:\/\//, "").split("/")[0]} (来源: ${MODEL_SRC})`);
 // v0.16.4（第十一轮复核实锤：无 key 的提前返回在禁外发检查之前 → 禁外发+无 key 时 job 被删）：
-// 禁外发检查必须排在所有可能删除任务的提前返回之前——保留 job，恢复远程后可重跑。
-if (process.env.LM_REMOTE_DISABLED === "1") {
-  audit("extract_skipped_remote_disabled", { sessionId: job.sessionId, model: MODEL });
-  console.error(`[extract] ${job.sessionId}: LM_REMOTE_DISABLED=1，跳过外呼（job 保留）`);
+// 授权检查必须排在所有可能删除任务的提前返回之前——保留 job，恢复远程后可重跑。
+// M0-A-R3（需求5 + 矩阵 M5/M6）：helper 不再仅凭 LM_REMOTE_DISABLED 判定——统一走 resolveRuntimePolicy
+//（settings.json 实时读 × LM_REMOTE_PATHS 正向通道；全局禁远仍是最外层刹车）。旧 env 残留不放行。
+const EXTRACT_POLICY = resolveRuntimePolicy(MEM_DIR, "extract");
+if (!EXTRACT_POLICY.allowed) {
+  // reason=remote-disabled（系统级刹车）沿用既有审计名；其余拒绝（撤销/异常/无授权）用新审计名，job 一律保留。
+  const op = EXTRACT_POLICY.reason === "remote-disabled" ? "extract_skipped_remote_disabled" : "extract_blocked_unauthorized";
+  audit(op, { sessionId: job.sessionId, model: MODEL, reason: EXTRACT_POLICY.reason });
+  console.error(`[extract] ${job.sessionId}: extract 路径未获授权（${EXTRACT_POLICY.reason}），跳过外呼（job 保留）`);
   process.exit(0);
+}
+// M0-A-R3（需求8 + 矩阵 M10）：凭据-端点绑定 —— job 里的变量名与端点不构成凭据使用授权的组合约束；
+// 可信凭据只发往其绑定端点；loopback 为显式测试例外；自定义端点需 allowCustomEndpoint 声明且凭据为自定义。
+const BINDING = resolveEndpointBinding({ baseURL: BASE, apiKeyEnv: KEY_ENV, allowCustomEndpoint: job.llm?.allowCustomEndpoint === true });
+if (!BINDING.ok) {
+  audit("extract_endpoint_binding_rejected", { sessionId: job.sessionId, model: MODEL, keyEnv: KEY_ENV, reason: BINDING.reason, bindingBase: BASE.replace(/\/\/.*@/, "//") });
+  console.error(`[extract] ${job.sessionId}: 凭据-端点绑定被拒（${BINDING.reason}），不外呼（job 保留）`);
+  process.exit(1);
 }
 // M0-A (R2-1/2)：~/.dsh/.credentials.yaml 隐式兜底直读已关闭 —— 凭据默认仅 env 来源
 //（credentialSources 显式开启属后续里程碑）；env 无 key = 无凭据 → 走下方保留 job 分支，
@@ -68,6 +82,14 @@ async function llm(prompt) {
   // v0.16.1（第八轮复核实锤：HTTP 200 + finish_reason=length + 截断 JSON 被当成功）：
   // finish_reason=length 的输出对纯 JSON 提炼是坏输出 → 同样按失败处理（重试后仍坏 → null）。
   for (let i = 0; i < 3; i++) {
+    // M0-A-R3（需求5 + 矩阵 M6）：每次外呼（含重试）前实时重验 extract 授权——
+    // 第一次 fetch 失败后撤销 → 重试在出口处被拒（job 保留，恢复授权后可重跑）。
+    const attempt = resolveRuntimePolicy(MEM_DIR, "extract");
+    if (!attempt.allowed) {
+      audit("extract_revoked_mid_run", { sessionId: job.sessionId, stage: "llm-attempt", attempt: i + 1, reason: attempt.reason });
+      console.error(`[extract] ${job.sessionId}: 重试前授权复核被拒（${attempt.reason}），终止外呼（job 保留）`);
+      return null;
+    }
     try {
       const r = await fetch(`${BASE}/chat/completions`, {
         method: "POST",

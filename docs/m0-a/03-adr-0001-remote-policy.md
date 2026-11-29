@@ -26,3 +26,13 @@ v0.19.8 中远程授权语义不对称：legacy 模式未配置=默认允许外�
 - 行为变更（兼容性）：legacy 用户升级后，若从未写过 settings.json，提炼外发将**从默认允许变为默认禁止**，需显式开启——这是本决策的目的（任务书 4.2「不得将旧版隐式允许当作明确授权」），迁移说明与降级审计事件必须显著。
 - settings.json 新键向后兼容读取；旧键语义不变（allowRemote 继续作为 extract 授权）。
 - 测试：新增 12 情形矩阵 + 基线套件不回归。
+
+## R3 二审整改增量（P0-01/P0-02/P0-03：历史 env 不复活撤销 × 异常 fail-closed × 配置事务）
+
+**优先级契约（代码注释与本文档双写，实现：settings.mjs resolveRuntimePolicy/mergeConfig）**：
+
+> ① 全局紧急禁远 `LM_REMOTE_DISABLED=1`（只收紧）＞ ② 当前配置分路径状态（settings.json 在场且合法，声明即接管）＞ ③ YAML 显式授权（子进程经 LM_REMOTE_PATHS 正向通道获知，仅 settings 正常不存在时生效）＞ ④ 历史 env（仅收紧，绝不开启任何路径）＞ ⑤ 默认禁止。
+
+- **历史 env 不得覆盖当前撤销（P0-01）**：`LM_REMOTE_PATHS` 降级为「插件代传的 YAML 快照线索」——仅在 settings.json **正常不存在**时承载 YAML 显式授权；settings 在场（无论内容）即由当前配置独家裁决，env 绝不开启任何路径。撤销的真相源 = 当前配置（settings/YAML 合并结果），与插件侧 mergeConfig 逐字段对齐。
+- **配置异常 fail-closed（P0-02）**：非法 JSON / 未知 schema / 字段无效 / 读取失败 / 迁移冲突（未来版本）→ `readSettings` 一律返回 `degraded:true` → 全部远程路径拒绝，且不回退任何历史正向授权（env 快照一并失效）。**配置正常不存在 ≠ 配置异常**：前者允许可信 YAML 授予 extract。异常态下 mergeConfig 只强制远程开关关闭；模式开关（projectMemory 等）沿用 YAML 声明——异常≠用户全关，静默翻转模式会让写入换库。
+- **配置事务协议（P0-03）**：迁移（migrateLegacyGrant）、设置保存/撤销（saveSettings）、设置页重置共用同一跨进程配置事务 `mutateSettingsTx`：文件锁（复用 server/file-lock.mjs 的 SQLite BEGIN IMMEDIATE，锁持有者崩溃由 OS 释放）＋ 锁内重读（决策基于临界区内最新落盘状态）＋ revision 单调递增（乐观并发检查 `expectedRevision`）＋ 唯一 tmp 名＋陈旧 tmp 清扫（残留不复活为最新写入）。边界（如实声明）：文件锁只约束「取锁的写者」；库内全部写路径统一走本事务消解交错，不取锁的野蛮写者超出 POSIX rename 无 CAS 的防御边界。

@@ -131,7 +131,7 @@ fs.mkdirSync(jobsDir, { recursive: true });
 const jobPath = path.join(jobsDir, "s-helper-x.json");
 fs.writeFileSync(jobPath, JSON.stringify(job));
 const helperPath = fileURLToPath(new URL("../plugin/lib/extract-helper.mjs", import.meta.url));
-const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" };
+const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_REMOTE_PATHS: "extract" }; // M0-A-R3：显式授权通道（等价生产 shim 注入；settings 缺失态生效），聚焦候选/恢复语义
 // 注意：必须用异步 spawn——spawnSync 会阻塞本进程事件循环，mock server 无法应答 helper 的 fetch。
 // 故障面：候选队列是已存在文件，append 只需文件写权限——目录 chmod 挡不住，必须 chmod 文件本身。
 const runHelper = (jp = jobPath) => new Promise((resolve) => {

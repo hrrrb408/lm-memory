@@ -3,6 +3,7 @@
 // 外发出口（E1-E5）用静态断言 + 降级审计留痕验证（viewer 外呼 URL 硬编码外网，不可行为测试）。
 // 全部 import 用动态形式：新模块/新导出在旧代码上逐条红灯（而非整文件加载失败）。
 // 绑定：分支 m0-a，R2 一审整改批（基线 f35984b；本文件随整改 commit e43f0bc 入库，最终 hash 见 git log -- tests/remote-gate.test.mjs）。
+// 绑定：分支 m0-a，R3 二审整改批（基线 83f3a6a；M1-M11 强制验收矩阵随 R3 整改 commit 入库，hash 见文末头注回填）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -799,4 +800,493 @@ test('T5b 撤销即时生效：同一进程内授权→撤销→判定立即翻�
   assert.equal(resolveRuntimePolicy(dir, 'extract').allowed, true, 'extract 授权照常');
   saveSettings(dir, { allowRemote: false });
   assert.equal(resolveRuntimePolicy(dir, 'extract').allowed, false, 'extract 撤销同样即时生效');
+});
+
+// ==================== M0-A R3 二审整改（M1-M11）：强制验收矩阵 ====================
+// 语义红线：历史 env（LM_REMOTE_PATHS 残留）绝不覆盖当前撤销；配置异常 fail-closed；撤销真相源=当前配置。
+// 红线遵守：本块测试一律不加 LM_REMOTE_DISABLED 掩盖具体路径授权缺陷——结果由分路径语义本身驱动；
+// 外发目标全部 127.0.0.1 loopback stub，凭据全部合成随机值。
+
+// ---------- M1（P0-01）：当前拒绝 + 历史路径允许 → 拒绝 ----------
+
+test('M1 当前拒绝 + 历史 env 授权清单在场 → 拒绝（历史 env 不复活撤销）', async (t) => {
+  const { saveSettings, resolveRuntimePolicy } = await settings();
+  withGlobalRemote(t);
+  const stale = { LM_REMOTE_PATHS: 'extract,profile,conflictReview' }; // 撤销之前由插件注入的历史清单残留
+  // ① 显式撤销（分路径全部 enabled:false，无任何全局禁远标记参与——纯分路径语义驱动）
+  const dir = temp(t, 'lm-gate-m1-');
+  const s = saveSettings(dir, { allowRemote: false, remoteAuthorizations: Object.fromEntries(['extract', 'profile', 'conflictReview'].map((p) => [p, { enabled: false }])) });
+  assert.equal(s.ok, true, JSON.stringify(s.fields || s));
+  for (const p of ['extract', 'profile', 'conflictReview']) {
+    const r = resolveRuntimePolicy(dir, p, stale);
+    assert.equal(r.allowed, false, `已撤销配置下历史 env 不得复活 ${p}`);
+    assert.equal(r.grantedBy, null);
+  }
+  // ② settings 在场但未声明分路径 → allowRemote 由 settings 接管，历史 allowRemote 快照同样不穿透
+  const dir2 = temp(t, 'lm-gate-m1b-');
+  saveSettings(dir2, { allowRemote: false });
+  assert.equal(resolveRuntimePolicy(dir2, 'extract', stale).allowed, false, 'settings 在场接管 allowRemote：历史快照不放行');
+  // ③ 对照：settings 正常不存在时同一 env 才承载 YAML 显式授权（撤销真相源=当前配置，非历史复活）
+  const dirAbsent = temp(t, 'lm-gate-m1c-');
+  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', stale).allowed, true, '正常不存在：YAML 通道生效（对照）');
+  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', {}).allowed, false, '无通道无授权（默认禁止对照）');
+});
+
+// ---------- M2：当前分路径拒绝 + YAML 允许 → 按 YAML 但仅限该路径 ----------
+
+test('M2 settings 分路径拒绝态 + YAML 显式授权 → 按 YAML 放行且仅限该路径', async (t) => {
+  const { saveSettings, resolveRuntimePolicy } = await settings();
+  withGlobalRemote(t);
+  const dir = temp(t, 'lm-gate-m2-');
+  saveSettings(dir, { allowRemote: false }); // 在场、合法、未声明 remoteAuthorizations → 分路径拒绝态
+  const relay = { LM_REMOTE_PATHS: 'conflictReview' }; // YAML 显式授权 conflictReview（插件代传快照）
+  assert.deepEqual(resolveRuntimePolicy(dir, 'conflictReview', relay),
+    { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, 'YAML 授权按路径生效');
+  assert.equal(resolveRuntimePolicy(dir, 'extract', relay).allowed, false, 'settings 接管 allowRemote：YAML allowRemote 不穿透');
+  assert.equal(resolveRuntimePolicy(dir, 'profile', relay).allowed, false, 'YAML 未列路径不牵连');
+  assert.equal(resolveRuntimePolicy(dir, 'embed', relay).allowed, false);
+  assert.equal(resolveRuntimePolicy(dir, 'dream', relay).allowed, false);
+  // settings 显式声明 remoteAuthorizations（空对象=显式接管）→ YAML 通道彻底失效（声明即接管）
+  saveSettings(dir, { remoteAuthorizations: {} });
+  assert.equal(resolveRuntimePolicy(dir, 'conflictReview', relay).allowed, false, '分路径显式接管后 YAML 快照失效');
+});
+
+// ---------- M3（P0-02）：任意配置异常 + 历史路径允许 → 拒绝 ----------
+
+test('M3 配置异常（损坏/未知版本/字段无效/读取失败）+ 历史 env → 全拒，不回退历史正向授权', async (t) => {
+  const { readSettings, resolveRuntimePolicy, mergeConfig } = await settings();
+  withGlobalRemote(t);
+  const stale = { LM_REMOTE_PATHS: 'extract,embed,conflictReview' };
+  const anomalies = [
+    ['invalid-json', '{"version":1,"allowRemote":true'],
+    ['unknown-version', JSON.stringify({ version: 99, allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } })],
+    ['invalid-field', JSON.stringify({ version: 1, allowRemote: true, remoteAuthorizations: 'nope' })],
+  ];
+  for (const [name, body] of anomalies) {
+    const dir = temp(t, `lm-gate-m3-${name}-`);
+    fs.writeFileSync(path.join(dir, 'settings.json'), body);
+    const state = readSettings(dir);
+    assert.equal(state.degraded, true, `${name} 必须 degraded（fail-closed）`);
+    for (const p of ['extract', 'embed', 'conflictReview'])
+      assert.equal(resolveRuntimePolicy(dir, p, stale).allowed, false, `${name} 下历史 env 不得放行 ${p}`);
+  }
+  // 读取失败（EACCES）同态拒绝
+  if (process.getuid?.() !== 0) {
+    const dir = temp(t, 'lm-gate-m3-eacces-');
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ version: 1, allowRemote: true }));
+    fs.chmodSync(path.join(dir, 'settings.json'), 0o000);
+    assert.equal(readSettings(dir).degraded, true);
+    assert.equal(resolveRuntimePolicy(dir, 'extract', stale).allowed, false, '读取失败态历史 env 不得放行');
+  } else t.skip('root 下无法构造 EACCES');
+  // 配置异常不得翻转模式开关：settings 缺损时 projectMemory 不错误退回 legacy 全局模式（YAML 声明保留）
+  const dirMode = temp(t, 'lm-gate-m3-mode-');
+  fs.writeFileSync(path.join(dirMode, 'settings.json'), '{"version":1,"projectMemory":true');
+  const merged = mergeConfig({ projectMemory: true, allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } }, readSettings(dirMode));
+  assert.equal(merged.projectMemory, true, '异常态模式开关沿用 YAML 声明（写入不静默换库）');
+  assert.equal(merged.allowRemote, false, '远程开关 fail-closed');
+  assert.equal(merged.remoteAuthorizations, undefined, '分路径授权一并收回');
+});
+
+// ---------- M4（P0-03）：迁移读取后并发撤销 → 撤销胜（配置事务） ----------
+
+test('M4 迁移×撤销并发 → 撤销胜：文件锁互斥 + rename 边界序列化 + 并发循环终态 + 旧 tmp 清扫', async (t) => {
+  const { migrateLegacyGrant, saveSettings, readSettings, settingsPath } = await settings();
+  const { spawnSync } = await import('node:child_process');
+  const settingsUrl = new URL('../plugin/lib/settings.mjs', import.meta.url);
+  // (a) 互斥证明：手动持有配置锁 → 迁移/保存均被序列化拒绝（锁忙、零写盘）；释放后迁移正常
+  {
+    const dir = temp(t, 'lm-gate-m4a-');
+    fs.writeFileSync(settingsPath(dir), JSON.stringify({ version: 1, allowRemote: true }));
+    const { DatabaseSync } = await import('node:sqlite');
+    const lock = new DatabaseSync(path.join(dir, '.queue-lock.sqlite'));
+    lock.exec('PRAGMA busy_timeout=200');
+    lock.exec('CREATE TABLE IF NOT EXISTS guard (id INTEGER PRIMARY KEY)');
+    lock.exec('BEGIN IMMEDIATE');
+    const before = fs.readFileSync(settingsPath(dir), 'utf8');
+    assert.deepEqual(migrateLegacyGrant(dir, () => {}), { migrated: false, reason: 'lock-busy' }, '迁移必须在配置事务临界区内（持锁即被序列化拒绝）');
+    assert.equal(saveSettings(dir, { allowRemote: false }).ok, false, '撤销保存同样被序列化拒绝（不交错）');
+    assert.equal(fs.readFileSync(settingsPath(dir), 'utf8'), before, '持锁期间零写盘');
+    lock.exec('ROLLBACK'); lock.close();
+    assert.deepEqual(migrateLegacyGrant(dir, () => {}), { migrated: true }, '锁释放后迁移正常完成');
+    assert.equal(readSettings(dir).grantedBy, 'legacy-settings');
+  }
+  // (b) 确定性交错：rename 边界由另一独立进程执行撤销（saveSettings）→ 被事务序列化拒绝 → 撤销重试落盘 → 撤销胜
+  {
+    const dir = temp(t, 'lm-gate-m4b-');
+    fs.writeFileSync(settingsPath(dir), JSON.stringify({ version: 1, allowRemote: true }));
+    const childSrc = `const { saveSettings } = await import(${JSON.stringify(settingsUrl.href)});
+      console.log(JSON.stringify(saveSettings(${JSON.stringify(dir)}, { allowRemote: false })));`;
+    const origRename = fs.renameSync;
+    let childOut = '';
+    fs.renameSync = (a, b) => {
+      if (String(b) === settingsPath(dir) && !childOut) {
+        const r = spawnSync(process.execPath, ['--input-type=module', '-e', childSrc], { encoding: 'utf8', timeout: 15000 });
+        childOut = (r.stdout ?? '').trim().split('\n').pop() ?? '{}';
+      }
+      return origRename(a, b);
+    };
+    const mig = migrateLegacyGrant(dir, () => {});
+    fs.renameSync = origRename;
+    const childResult = JSON.parse(childOut || '{}');
+    assert.equal(childResult.ok, false, 'rename 边界的并发撤销必须被配置事务序列化拒绝（旧代码在此窗口内联完成并被迁移覆盖）');
+    assert.match(String(childResult.error), /配置事务失败/);
+    assert.equal(mig.migrated, true);
+    const retry = saveSettings(dir, { allowRemote: false }); // 设置页语义：序列化拒绝后重试落盘（撤销事件最终生效）
+    assert.equal(retry.ok, true);
+    const fin = JSON.parse(fs.readFileSync(settingsPath(dir), 'utf8'));
+    assert.equal(fin.allowRemote, false, '撤销胜：迁移不得复活已撤销授权');
+    assert.equal('grantedBy' in fin, false, '撤销态不得残留 legacy 标记');
+    assert.equal(Number.isSafeInteger(fin.revision), true, 'revision 单调落盘（乐观并发检查锚点）');
+  }
+  // (c) 真并发循环：迁移×15（子进程）× 撤销×15（本进程）→ 终态必为撤销（撤销永不丢失）
+  {
+    const dir = temp(t, 'lm-gate-m4c-');
+    fs.writeFileSync(settingsPath(dir), JSON.stringify({ version: 1, allowRemote: true }));
+    const childSrc = `const { migrateLegacyGrant } = await import(${JSON.stringify(settingsUrl.href)});
+      const reasons = {};
+      for (let i = 0; i < 15; i++) { const r = migrateLegacyGrant(${JSON.stringify(dir)}, () => {}); reasons[r.reason ?? 'migrated'] = (reasons[r.reason ?? 'migrated'] ?? 0) + 1; }
+      console.log(JSON.stringify(reasons));`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSrc], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let childErr = '';
+    child.stderr.on('data', (c) => { childErr += c; });
+    const childDone = new Promise((r) => child.once('exit', r)); // spawn 后立即挂 exit 监听（子进程 ~50ms 即可跑完，晚挂会错过 exit 事件）
+    const loopStart = Date.now();
+    for (let i = 0; i < 15; i++) {
+      const r = saveSettings(dir, { allowRemote: false });
+      assert.equal(r.ok, true, `并发撤销写失败：${JSON.stringify(r)}`);
+      await new Promise((r2) => setTimeout(r2, 3));
+    }
+    await Promise.race([childDone, new Promise((r) => setTimeout(r, 30000))]);
+    const fin = readSettings(dir);
+    assert.equal(fin.error, null, '并发后文件完整合法');
+    assert.equal(fin.settings.allowRemote, false, '终态必为撤销（迁移永不复活已撤销授权）');
+    assert.equal('grantedBy' in fin.settings, false);
+  }
+  // (d) 旧 tmp 残留：陈旧 tmp 在事务内被清扫；活跃写者的新鲜 tmp 不受影响
+  {
+    const dir = temp(t, 'lm-gate-m4d-');
+    fs.writeFileSync(settingsPath(dir), JSON.stringify({ version: 1, allowRemote: false }));
+    const stale = path.join(dir, 'settings.json.424242.stale.tmp');
+    fs.writeFileSync(stale, JSON.stringify({ version: 1, allowRemote: true })); // 伪装「撤销前的旧授权」残留
+    const oldT = new Date(Date.now() - 120_000);
+    fs.utimesSync(stale, oldT, oldT);
+    const live = path.join(dir, 'settings.json.424243.live.tmp');
+    fs.writeFileSync(live, '{}'); // 模拟另一写者正在写（新鲜 mtime）
+    assert.equal(saveSettings(dir, { allowRemote: false }).ok, true);
+    assert.equal(fs.existsSync(stale), false, '陈旧 tmp（>60s）被清扫（不复活为最新写入）');
+    assert.equal(fs.existsSync(live), true, '活跃 tmp 不被误扫');
+  }
+});
+
+// ---------- M5：Worker 启动后撤销 → 不外发（派发前实时复核；历史 env 残留在场也不派发） ----------
+
+test('M5 撤销后启动 worker：历史 env 残留在场也不派发不外发（纯分路径语义，无禁远标记）', async (t) => {
+  const { saveSettings } = await settings();
+  const http = await import('node:http');
+  withGlobalRemote(t);
+  const dir = temp(t, 'lm-gate-m5-');
+  let hits = 0;
+  const stub = http.createServer((req, res) => { req.resume(); hits++; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[]' } }] })); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const port = stub.address().port;
+  // ① 授权态产物：job + 派发通知（Worker 领取前已在队列）
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobName = 's-m5-2026-11-30T07-00-00-000Z.json';
+  const jobPath = path.join(jobsDir, jobName);
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-m5', rev: '2026-11-30T07:00:00.000Z', date: '2026-11-30', cwd: '',
+    texts: ['M5 消息甲：偏好深色主题', 'M5 消息乙：明天交报告'],
+    llm: { model: 'mock', baseURL: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'LM_M5_KEY' },
+  }), { mode: 0o600 });
+  fs.appendFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-m5', rev: '2026-11-30T07:00:00.000Z', jobFile: jobName }) + '\n');
+  // ② Worker 启动前撤销（设置页语义；不加 LM_REMOTE_DISABLED——由分路径语义驱动结果）
+  const revoked = saveSettings(dir, { allowRemote: false });
+  assert.equal(revoked.ok, true);
+  // ③ 启动 worker（server）：env 只带撤销前残留的历史正向凭证
+  const log = path.join(dir, 'log.jsonl');
+  const child = spawn(process.execPath, [SERVER], {
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_REMOTE_PATHS: 'extract,conflictReview' },
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    try { if (fs.readFileSync(log, 'utf8').includes('dispatch_blocked_unauthorized')) break; } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  try { child.kill('SIGTERM'); } catch {}
+  const text = fs.readFileSync(log, 'utf8');
+  assert.match(text, /"op":"dispatch_blocked_unauthorized"/, '派发前实时复核被撤销态拦截并留审计');
+  assert.equal(hits, 0, `撤销后零外发（stub 收到 ${hits} 次）`);
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留（授权恢复后可重跑）');
+  assert.doesNotMatch(text, /"op":"job_dispatched"/, '不得派发');
+  assert.doesNotMatch(text, /"op":"extract_done"/, '不得执行提炼');
+});
+
+// ---------- M6：第一次 fetch 失败后撤销 → 重试被拒（helper 每次外呼前重验授权） ----------
+
+test('M6 helper 首呼失败 + 同刻撤销 → 重试在出口处被拒（零重试外呼，job 保留）', async (t) => {
+  const { saveSettings } = await settings();
+  const http = await import('node:http');
+  withGlobalRemote(t);
+  const dir = temp(t, 'lm-gate-m6-');
+  let hits = 0;
+  const stub = http.createServer((req, res) => {
+    req.resume(); hits++;
+    if (hits === 1) { // 第一次外呼失败，且此刻另一写者经配置事务落盘撤销（合法 saveSettings 通道）
+      res.writeHead(500); res.end('m6-first-fail');
+      const r = saveSettings(dir, { allowRemote: false });
+      assert.equal(r.ok, true, '并发撤销写失败');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[{"kind":"fact","content":"M6 不应到达的第二次外呼"}]' } }] }));
+  });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const port = stub.address().port;
+  // 授权态（分路径语义：allowRemote:true；helper env 无 LM_REMOTE_DISABLED——红线遵守）
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ version: 1, allowRemote: true, grantedBy: 'user-settings' }));
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-m6-2026-11-30T08-00-00-000Z.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-m6', rev: '2026-11-30T08:00:00.000Z', date: '2026-11-30', cwd: '',
+    texts: ['M6 消息甲：偏好深色主题', 'M6 消息乙：下周要交阶段报告'],
+    llm: { model: 'mock', baseURL: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'LM_M6_KEY' },
+  }), { mode: 0o600 });
+  const helper = path.join(ROOT, 'plugin', 'lib', 'extract-helper.mjs');
+  const exitCode = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [helper, jobPath],
+      { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_M6_KEY: 'm6-synthetic-key-not-a-secret' }, stdio: 'ignore' });
+    const poll = setInterval(() => { if (ch.exitCode !== null) { clearInterval(poll); resolve(ch.exitCode); } }, 200);
+    setTimeout(() => { try { ch.kill('SIGKILL'); } catch {} clearInterval(poll); resolve(null); }, 30000);
+  });
+  const text = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.equal(exitCode !== 0, true, `helper 非零退出（任务失败保留重跑），实际 exit=${exitCode}`);
+  assert.equal(hits, 1, `重试必须在出口被拒：stub 只应收到首呼 1 次，实际 ${hits}`);
+  assert.match(text, /"op":"extract_revoked_mid_run"/, '重试前授权复核拒绝必须留审计');
+  assert.match(text, /"op":"extract_llm_failed"/, '失败感知：任务按失败处理（不伪装成功）');
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留（授权恢复后可重跑）');
+});
+
+// ---------- M7：不同项目库独立授权与撤销；各自 settings 为主设置来源 ----------
+
+test('M7 多库独立授权与撤销：A/B 各自 settings 为真相源，互不牵连', async (t) => {
+  const { saveSettings, resolveRuntimePolicy } = await settings();
+  withGlobalRemote(t);
+  const dirA = temp(t, 'lm-gate-m7-a-');
+  const dirB = temp(t, 'lm-gate-m7-b-');
+  saveSettings(dirA, { allowRemote: false, remoteAuthorizations: { extract: { enabled: true }, embed: { enabled: true } } });
+  saveSettings(dirB, { allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } });
+  assert.equal(resolveRuntimePolicy(dirA, 'extract').allowed, true, 'A 库 extract 授权');
+  assert.equal(resolveRuntimePolicy(dirA, 'embed').allowed, true);
+  assert.equal(resolveRuntimePolicy(dirB, 'extract').allowed, false, 'B 库未授 extract（独立）');
+  assert.equal(resolveRuntimePolicy(dirB, 'embed').allowed, true, 'B 库 embed 独立授权');
+  // 同一历史 env 残留下两库判定互不牵连（settings 在场 → env 不开启任何路径）
+  const stale = { LM_REMOTE_PATHS: 'extract,conflictReview' };
+  assert.equal(resolveRuntimePolicy(dirB, 'extract', stale).allowed, false, 'A 的授权清单不泄漏到 B');
+  assert.equal(resolveRuntimePolicy(dirA, 'conflictReview', stale).allowed, false, 'settings 在场时 env 不开启未授权路径');
+  // 撤销 A → B 不受影响（独立撤销）
+  saveSettings(dirA, { allowRemote: false, remoteAuthorizations: {} });
+  assert.equal(resolveRuntimePolicy(dirA, 'extract').allowed, false, 'A 撤销生效');
+  assert.equal(resolveRuntimePolicy(dirA, 'embed').allowed, false);
+  assert.equal(resolveRuntimePolicy(dirB, 'embed').allowed, true, 'B 库授权不受 A 撤销牵连');
+});
+
+// ---------- M8：只授 embed 不授 extract → extract 拒（路径独立 + helper 出口拦截） ----------
+
+test('M8 仅授 embed：extract 在判定层与 helper 出口双层拒绝，embed 独立可用', async (t) => {
+  const { saveSettings, resolveRuntimePolicy } = await settings();
+  const { childEnv } = await childEnvMod();
+  const http = await import('node:http');
+  withGlobalRemote(t);
+  const dir = temp(t, 'lm-gate-m8-');
+  const s = saveSettings(dir, { allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } });
+  assert.equal(s.ok, true, JSON.stringify(s.fields || s));
+  assert.equal(resolveRuntimePolicy(dir, 'embed').allowed, true, 'embed 独立授权生效');
+  assert.equal(resolveRuntimePolicy(dir, 'extract').allowed, false, 'embed 授权不牵连 extract');
+  assert.equal(childEnv({ PATH: '/p' }, { allowRemote: resolveRuntimePolicy(dir, 'extract').allowed, keyEnv: 'LM_M8_KEY' }).LM_REMOTE_DISABLED, '1', 'extract 拒绝 → helper 子进程环境显式禁远');
+  // 行为级：直启 helper（无 LM_REMOTE_DISABLED，靠分路径语义拒绝）→ boot 门拦截、零外呼、job 保留
+  let hits = 0;
+  const stub = http.createServer((req, res) => { req.resume(); hits++; res.setHeader('Content-Type', 'application/json'); res.end('{}'); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const port = stub.address().port;
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-m8-2026-11-30T09-00-00-000Z.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-m8', rev: '2026-11-30T09:00:00.000Z', date: '2026-11-30', cwd: '',
+    texts: ['M8 消息甲', 'M8 消息乙'],
+    llm: { model: 'mock', baseURL: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'LM_M8_KEY' },
+  }), { mode: 0o600 });
+  const helper = path.join(ROOT, 'plugin', 'lib', 'extract-helper.mjs');
+  const exitCode = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [helper, jobPath],
+      { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_M8_KEY: 'm8-synthetic-key' }, stdio: 'ignore' });
+    const poll = setInterval(() => { if (ch.exitCode !== null) { clearInterval(poll); resolve(ch.exitCode); } }, 200);
+    setTimeout(() => { try { ch.kill('SIGKILL'); } catch {} clearInterval(poll); resolve(null); }, 20000);
+  });
+  const text = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.equal(exitCode, 0, '未授权退出码与禁远语义一致（0：job 保留待恢复）');
+  assert.equal(hits, 0, `零外呼（stub 收到 ${hits} 次）`);
+  assert.match(text, /"op":"extract_blocked_unauthorized"/, 'extract 出口拒绝留审计');
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留');
+});
+
+// ---------- M9：GET /api/conflicts 已授权状态零外呼（显式 POST 唯一复核入口） ----------
+
+test('M9 conflictReview 已授权：GET /api/conflicts 零外呼零复核；远程复核只走显式 POST', async (t) => {
+  const { saveSettings } = await settings();
+  withGlobalRemote(t);
+  // 静态证据：GET 路由与其数据源函数零模型复核引用；显式 POST 路由与复核函数持有唯一通道
+  const viewerSrc = src('server/viewer.mjs');
+  const getRoute = viewerSrc.match(/if \(req\.method === "GET" && u\.pathname === "\/api\/conflicts"\) \{[\s\S]*?\n    \}/)[0];
+  assert.match(getRoute, /conflictCandidates\(\)/);
+  assert.doesNotMatch(getRoute, /llm\(|llmAvailable\(/, 'GET 列表路由不得引用任何模型复核通道');
+  const candFn = viewerSrc.match(/function conflictCandidates\(\) \{[\s\S]*?\n\}/)[0];
+  assert.doesNotMatch(candFn, /llm\(|llmAvailable\(/, 'GET 数据源函数本身零外呼逻辑');
+  const reviewedFn = viewerSrc.match(/async function conflictCandidatesReviewed\(\) \{[\s\S]*?\n\}/)[0];
+  assert.match(reviewedFn, /llmAvailable\("conflictReview"\)/, '显式复核函数持有授权门');
+  assert.match(reviewedFn, /llm\(/, '显式复核函数持有外呼通道');
+  const postRoute = viewerSrc.match(/if \(req\.method === "POST" && u\.pathname === "\/api\/conflicts\/review"\) \{[\s\S]*?\n    \}/)[0];
+  assert.match(postRoute, /conflictCandidatesReviewed\(\)/, '显式 POST 是唯一复核路由');
+  // 行为级：conflictReview 已授权 + 冲突候选在场 → GET 全部 verdict null（零外呼，外呼 URL 硬编码外网故以结构+留痕证明）
+  const dir = temp(t, 'lm-gate-m9-');
+  const dbPath = path.join(dir, 'memory.db');
+  const { spawnSync } = await import('node:child_process');
+  const init = spawnSync(process.execPath, [SERVER], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, input: '', timeout: 30000, killSignal: 'SIGTERM' });
+  if (!fs.existsSync(dbPath)) t.skip(`server 初始化失败（exit=${init.status}）`);
+  const vec = Buffer.from(new Float32Array([1, 0]).buffer); // 归一化向量 → cos=1 ≥ 0.85 阈值（与 viewer-e2e 同法）
+  {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbw = new DatabaseSync(dbPath);
+    for (const [at, content] of [['2026-11-01T00:00:00Z', '旧方案使用守则与注意事项'], ['2026-11-02T00:00:00Z', '旧方案已废弃，全面改用新方案']])
+      dbw.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at, emb) VALUES (1,'fact',?,'','agent','active',?,?,?)").run(content, at, at, vec);
+    dbw.close();
+  }
+  const s = saveSettings(dir, { allowRemote: false, remoteAuthorizations: { conflictReview: { enabled: true } } }); // 已授权（零禁远标记参与）
+  assert.equal(s.ok, true);
+  const viewerPath = path.join(ROOT, 'server', 'viewer.mjs');
+  const port = 21600 + (process.pid % 400);
+  const vch = spawn(process.execPath, [viewerPath, String(port)],
+    { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: 'ignore' });
+  t.after(() => { try { process.kill(vch.pid, 'SIGTERM'); } catch {} });
+  const deadline = Date.now() + 15000;
+  let up = false;
+  while (Date.now() < deadline && !up) {
+    try { up = (await fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(800) })).ok; } catch { await new Promise((r) => setTimeout(r, 150)); }
+  }
+  assert.equal(up, true, 'viewer 未按预期启动');
+  const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`)).json();
+  assert.ok(conflicts.total >= 1, `候选对未就绪：${JSON.stringify(conflicts)}`);
+  assert.equal(conflicts.unreviewed, conflicts.total, '已授权态 GET 仍零复核（全部 verdict 未取）');
+  for (const p of conflicts.pairs) assert.equal(p.verdict, null, 'GET 不触发模型复核');
+  // 显式 POST 走复核通道：无凭据 → 降级为未复核（凭据与授权双门），但通道被真实走通（审计留痕）
+  const manual = await (await fetch(`http://127.0.0.1:${port}/api/conflicts/review`, { method: 'POST' })).json();
+  assert.equal(manual.total, conflicts.total);
+  assert.equal(manual.unreviewed, manual.total, '无凭据时不复核（授权门过、凭据门拦）');
+  const log = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.match(log, /"op":"conflict_review_manual"/, '显式复核通道留审计（GET 路径不产生该事件）');
+});
+
+// ---------- M10：凭据与不匹配端点组合拒绝（凭据-端点绑定） ----------
+
+test('M10 凭据-端点绑定：不匹配组合拒绝；loopback/声明例外明确', async (t) => {
+  const { PROVIDER_MAP, resolveJobKeyEnv, resolveEndpointBinding, isLoopbackBaseURL } = await import('../server/llm-providers.mjs');
+  // 单元矩阵
+  assert.equal(resolveEndpointBinding({ baseURL: PROVIDER_MAP['zai-coding-cn'].baseURL, apiKeyEnv: 'ZAI_CODING_CN_API_KEY' }).ok, true, '可信绑定');
+  assert.equal(resolveEndpointBinding({ baseURL: PROVIDER_MAP['zai-coding-cn'].baseURL, apiKeyEnv: 'DEEPSEEK_API_KEY' }).ok, false, '可信端点 + 不匹配凭据 → 拒绝');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://evil.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY' }).ok, false, 'M10 核心：可信凭据 → 非绑定端点');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://evil.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY', allowCustomEndpoint: true }).ok, false, '声明也不得把可信凭据导向非绑定端点');
+  assert.equal(resolveEndpointBinding({ baseURL: 'http://127.0.0.1:9/v1', apiKeyEnv: 'LM_TEST_KEY' }).binding, 'loopback', 'loopback 测试例外（端点显式出现在 job/env）');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY', allowCustomEndpoint: true }).binding, 'declared-custom', '显式声明自定义端点 + 自定义凭据');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY' }).ok, false, '未声明自定义端点拒绝');
+  assert.equal(isLoopbackBaseURL('http://localhost:3000/v1'), true);
+  assert.equal(isLoopbackBaseURL('http://[::1]:9/v1'), true);
+  assert.equal(isLoopbackBaseURL('https://127.0.0.1.evil.example/v1'), false, 'loopback 前缀域不误判');
+  assert.equal(resolveJobKeyEnv({ llm: { apiKeyEnv: 'LM_X' } }), 'LM_X');
+  // 行为级：直启 helper（可信凭据 + 非绑定端点）→ 绑定拒绝、零外呼、凭据不附着、job 保留
+  const { saveSettings } = await settings();
+  const http = await import('node:http');
+  const dir = temp(t, 'lm-gate-m10-');
+  let hits = 0;
+  const stub = http.createServer((req, res) => { req.resume(); hits++; res.end('{}'); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  saveSettings(dir, { allowRemote: true }); // 授权在场：拒绝原因只能是绑定（隔离变量）
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-m10-2026-11-30T10-00-00-000Z.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-m10', rev: '2026-11-30T10:00:00.000Z', date: '2026-11-30', cwd: '',
+    texts: ['M10 消息甲', 'M10 消息乙'],
+    llm: { model: 'mock', baseURL: 'https://external-not-trusted.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY' }, // 不匹配组合
+  }), { mode: 0o600 });
+  const helper = path.join(ROOT, 'plugin', 'lib', 'extract-helper.mjs');
+  const exitCode = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [helper, jobPath],
+      { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', ZAI_CODING_CN_API_KEY: 'm10-synthetic-zai-shape-key' }, stdio: 'ignore' });
+    const poll = setInterval(() => { if (ch.exitCode !== null) { clearInterval(poll); resolve(ch.exitCode); } }, 200);
+    setTimeout(() => { try { ch.kill('SIGKILL'); } catch {} clearInterval(poll); resolve(null); }, 20000);
+  });
+  const text = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.equal(exitCode !== 0, true, `绑定拒绝必须非零退出，实际 exit=${exitCode}`);
+  assert.equal(hits, 0, `零外呼（stub 收到 ${hits} 次；job 指向的域名也不得发起 DNS/请求）`);
+  assert.match(text, /"op":"extract_endpoint_binding_rejected"/, '绑定拒绝留审计');
+  assert.match(text, /"reason":"credential-endpoint-mismatch"/, '拒绝原因为凭据-端点不匹配');
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留');
+});
+
+// ---------- M11：已授权正常链路不回归 ----------
+
+test('M11 已授权正常链路：授权 + loopback stub + 合成凭据 → 完整提炼链（候选/回执/审计）', async (t) => {
+  const { randomBytes } = await import('node:crypto');
+  const { saveSettings } = await settings();
+  const http = await import('node:http');
+  withGlobalRemote(t);
+  const KEY = randomBytes(24).toString('hex'); // 合成凭据
+  const dir = temp(t, 'lm-gate-m11-');
+  let hits = 0; let authSeen = null;
+  const stub = http.createServer((req, res) => {
+    let body = ''; req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      hits++; authSeen = req.headers.authorization ?? null;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"M11 链路回归专用事实条目"}]' : 'M11 链路回归专用摘要' } }] }));
+    });
+  });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const port = stub.address().port;
+  const s = saveSettings(dir, { allowRemote: true }); // 分路径语义授权 extract
+  assert.equal(s.ok, true);
+  assert.equal(s.settings.grantedBy, 'user-settings');
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-m11-2026-11-30T11-00-00-000Z.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-m11', rev: '2026-11-30T11:00:00.000Z', date: '2026-11-30', cwd: '',
+    texts: ['M11 消息甲：偏好深色主题', 'M11 消息乙：明天要交阶段报告'],
+    llm: { model: 'mock', baseURL: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'LM_M11_KEY' },
+  }), { mode: 0o600 });
+  const helper = path.join(ROOT, 'plugin', 'lib', 'extract-helper.mjs');
+  const exitCode = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [helper, jobPath],
+      { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_M11_KEY: KEY }, stdio: 'ignore' });
+    const poll = setInterval(() => { if (ch.exitCode !== null) { clearInterval(poll); resolve(ch.exitCode); } }, 200);
+    setTimeout(() => { try { ch.kill('SIGKILL'); } catch {} clearInterval(poll); resolve(null); }, 30000);
+  });
+  assert.equal(exitCode, 0, `已授权链路必须零障碍跑通，实际 exit=${exitCode}`);
+  assert.ok(hits >= 2, `stub 应收到 facts+summary 两次外呼，实际 ${hits}`);
+  assert.equal(authSeen, `Bearer ${KEY}`, '合成凭据只进请求头（端点绑定：loopback stub）');
+  const candidates = fs.readFileSync(path.join(dir, 'pending-memories.jsonl'), 'utf8');
+  assert.match(candidates, /M11 链路回归专用事实条目/, '候选入队');
+  assert.match(candidates, /M11 链路回归专用摘要/, '摘要候选入队');
+  const receipts = path.join(jobsDir, 'receipts');
+  assert.ok(fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => f.startsWith('s-m11')), '回执交接');
+  assert.match(fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8'), /"op":"extract_done"/, '审计含链路完成事件');
+  assert.equal(fs.existsSync(jobPath), false, '成功后 job 清理（终态）');
 });

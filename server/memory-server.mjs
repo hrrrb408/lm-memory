@@ -35,7 +35,7 @@ import { sparseRank } from "./sparse-rank.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { checkSecret } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
-import { resolveJobKeyEnv } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源
+import { resolveJobKeyEnv, resolveEndpointBinding } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源；M0-A-R3：凭据-端点绑定
 // M0-A (T1/T5)：远程授权运行时判定（settings.json 实时 × LM_REMOTE_PATHS 正向通道；LM_REMOTE_DISABLED 全局刹车优先）
 import { migrateLegacyGrant, readSettings, resolveRuntimePolicy } from "../plugin/lib/settings.mjs";
 
@@ -438,7 +438,7 @@ function spawnHelperJob(jobFile, owner, job = null) {
   const env = childEnv(process.env, {
     allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed,
     keyEnv,
-    forward: ["LM_EMBED"],
+    forward: ["LM_EMBED", "LM_REMOTE_PATHS"], // M0-A-R3：正向通道转发给 helper（其自身 gate 按 settings 在场语义消费，绝不开启已撤销路径）
     set: { LM_MEMORY_DIR: MEM_DIR, LM_JOB_OWNER: owner },
   });
   const ch = spawn(process.execPath, [helper, jobFile], { detached: true, stdio: "ignore", env });
@@ -452,6 +452,13 @@ const MAX_ATTEMPTS = 5;
 function dispatchJob(jobFile, sid, rev) {
   if (process.env.LM_REMOTE_DISABLED === "1") { // 禁外发在领取之前检查（任务保留在 job 文件里，恢复远程后可重跑）
     audit("dispatch_blocked_remote_disabled", { sessionId: String(sid), revision: String(rev) });
+    return "blocked";
+  }
+  // M0-A-R3（需求5 + 矩阵 M5）：派发前 extract 分路径实时复核 —— settings 撤销/异常态即历史 env 残留在场也不派发
+  //（helper 侧另有 boot + 每次外呼前双重复核；此处保证「Worker 启动后撤销 → 不外发」在派发层先拦）。
+  const extractPolicy = resolveRuntimePolicy(MEM_DIR, "extract");
+  if (!extractPolicy.allowed) {
+    audit("dispatch_blocked_unauthorized", { sessionId: String(sid), revision: String(rev), reason: extractPolicy.reason });
     return "blocked";
   }
   ledgerRegister(sid, rev);
@@ -557,6 +564,11 @@ const REVIEW_MODEL = process.env.LM_LLM_MODEL || "glm-5.3-flash";
 function resolveReviewKey() {
   return process.env.ZAI_CODING_CN_API_KEY || undefined;
 }
+// M0-A-R3（需求8）：复核出口凭据-端点绑定 —— ZAI 凭据只发往其绑定端点或 loopback（测试例外）；
+// LM_LLM_BASE 指向其他外网端点属于「凭据-端点不匹配组合」，拒绝外呼（凭据不附着）。
+function reviewBindingAllowed() {
+  return resolveEndpointBinding({ baseURL: REVIEW_BASE, apiKeyEnv: "ZAI_CODING_CN_API_KEY", allowCustomEndpoint: false });
+}
 async function reviewConflictsAsync(pairs) {
   if (!pairs?.length || pairs.length > 20) return;
   if (process.env.LM_REMOTE_DISABLED === "1") { audit("conflict_review_skipped_remote_disabled", { total: pairs.length }); return; } // v0.15.1 系统级禁外发
@@ -564,10 +576,15 @@ async function reviewConflictsAsync(pairs) {
   // 即使未禁远、有 key 也不外发（手动启动 server 的旧漏洞：未禁远=放行）。
   const policy = resolveRuntimePolicy(MEM_DIR, "conflictReview");
   if (!policy.allowed) { audit("conflict_review_blocked_unauthorized", { total: pairs.length, reason: policy.reason }); return; }
+  const binding = reviewBindingAllowed();
+  if (!binding.ok) { audit("conflict_review_skipped_endpoint_binding", { total: pairs.length, reason: binding.reason }); return; }
   const key = resolveReviewKey();
   if (!key) { audit("conflict_review_skipped_no_key", { total: pairs.length }); return; }
   const raw = await (async () => {
     for (let i = 0; i < 2; i++) {
+      // M0-A-R3（需求5 + 矩阵 M6）：每次外呼（含重试）前实时重验 conflictReview 授权——第一次失败后撤销 → 重试被拒。
+      const attempt = resolveRuntimePolicy(MEM_DIR, "conflictReview");
+      if (!attempt.allowed) { audit("conflict_review_revoked_mid_run", { total: pairs.length, attempt: i + 1, reason: attempt.reason }); return ""; }
       try {
         const res = await fetch(REVIEW_BASE + "/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },

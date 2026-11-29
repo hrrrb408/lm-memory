@@ -28,7 +28,9 @@ async function call(name, args) {
       command: process.execPath, args: [SERVER],
       // M0-A (R2-3/T1)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
       // extract 路径授权实时判定（settings.json × LM_REMOTE_PATHS）；未授权 → server 子进程被禁远。
-      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", set: { LM_MEMORY_DIR: MEM_DIR } }),
+      // M0-A-R3：转发 LM_REMOTE_PATHS 正向通道（仅在 server 侧 settings.json 正常不存在时承载 YAML 授权；
+      // settings 在场/异常时该通道绝不开启任何路径——两个 server 实例判定契约一致）。
+      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", forward: ["LM_REMOTE_PATHS"], set: { LM_MEMORY_DIR: MEM_DIR } }),
     }));
   }
   try {
@@ -41,17 +43,20 @@ const ro = () => new DatabaseSync(DB_PATH, { readOnly: true });
 const rw = () => { const d = new DatabaseSync(DB_PATH); d.exec("PRAGMA busy_timeout=5000;"); return d; };
 // M0-A (R1-2/E3/E4 + T1/T5, ADR-0001)：viewer 远程处理分路径授权门 ——
 // LM_REMOTE_DISABLED 是最外层刹车；「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，
-// 旧版即恢复外发）。授权事实源 = settings.json（实时读，撤销即时生效）× 插件注入的 LM_REMOTE_PATHS 正向通道。
+// 旧版即恢复外发）。授权事实源 = settings.json（实时读，撤销即时生效）；LM_REMOTE_PATHS 正向通道仅在
+// settings.json 正常不存在时承载 YAML 显式授权（M0-A-R3 降级语义，见 settings.mjs resolveRuntimePolicy）。
 // 不消费历史 LM_REMOTE_ALLOWED——env 残留不构成放行（T5：不得仅凭历史 env 继承失效授权）。
-// profile 与 conflictReview 是两条独立路径：Viewer 显式触发（POST /api/profile/refresh、GET /api/conflicts）
-// ≠授权——必须对应路径在 settings.json remoteAuthorizations 显式 enabled 才外呼（T1 六条第 6 条）。
+// profile 与 conflictReview 是两条独立路径：Viewer 显式触发 ≠授权——必须对应路径显式 enabled 才外呼（T1 六条第 6 条）。
+// M0-A-R3（需求6）：GET /api/conflicts 永不触发远程复核（即使已授予 conflictReview）——远程复核只走显式 POST。
 const remoteAuthorized = (path) => resolveRuntimePolicy(MEM_DIR, path).allowed;
 // M0-A (R2-1/2)：ZAI_KEY 去 ~/.dsh/.credentials.yaml 直读 —— 凭据仅 env 来源（未声明来源 = 无凭据 = 不外呼）。
+// M0-A-R3（需求8）：凭据-端点绑定 —— ZAI 凭据只发往其绑定端点（端点硬编码 = 可信表内绑定，构造上成立）。
 const ZAI_KEY = () => process.env.ZAI_CODING_CN_API_KEY;
 async function llm(prompt, path) {
-  if (!remoteAuthorized(path)) return ""; // M0-A：对应路径无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
-  const key = ZAI_KEY(); if (!key) return "";
   for (let i = 0; i < 2; i++) {
+    // M0-A-R3（需求5 + 矩阵 M6）：每次外呼（含重试）前实时重验分路径授权与凭据——第一次失败后撤销 → 重试被拒。
+    if (!remoteAuthorized(path)) return ""; // 对应路径无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
+    const key = ZAI_KEY(); if (!key) return "";
     try {
       const r = await fetch("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
@@ -109,10 +114,23 @@ const saveConflictReview = (oldR, newR, verdict) => {
 //裁决接口的重校验数据源：与列表页同一套规则（不触发模型复核，只取规则候选）
 const conflictCandidatesCurrent = () => findConflictPairs(ro(), { maxPairs: 20 }).pairs;
 
-async function conflictCandidates() {
+// M0-A-R3（需求6 + 矩阵 M9）：GET /api/conflicts 的数据源 —— 只做规则扫描 + 已缓存结论回放，
+// 绝不发起模型复核（即使 conflictReview 已授权）——远程复核只走显式 POST /api/conflicts/review。
+function conflictCandidates() {
   const r = findConflictPairs(ro(), { maxPairs: 20 });
   const pairs = r.pairs.map((p) => ({ ...p, verdict: conflictReviewVerdict(p.old, p.new) }));
-  const pending = pairs.filter((p) => p.verdict === null);
+  return {
+    total: pairs.length,
+    needAction: pairs.filter((p) => p.verdict === "superseded").length,
+    unreviewed: pairs.filter((p) => p.verdict === null).length,
+    pairs,
+  };
+}
+// 显式复核（仅 POST /api/conflicts/review 调用）：先过授权门与凭据门，再对未复核候选发起模型复核。
+// M0-A-R3（需求5）：每次外呼前经 llm() 内部实时重验授权（重试同样复核）。
+async function conflictCandidatesReviewed() {
+  const result = conflictCandidates();
+  const pending = result.pairs.filter((p) => p.verdict === null);
   if (pending.length && llmAvailable("conflictReview")) {
     const raw = await llm(buildReviewPrompt(pending), "conflictReview");
     const verdicts = parseReview(raw, pending.length);
@@ -128,14 +146,9 @@ async function conflictCandidates() {
       // 未拿到判定的残余（模型漏答）保持 null
     }
   }
-  return {
-    total: pairs.length,
-    needAction: pairs.filter((p) => p.verdict === "superseded").length,
-    unreviewed: pairs.filter((p) => p.verdict === null).length,
-    pairs,
-  };
+  return conflictCandidates();
 }
-// M0-A：授权门先行 —— 未显式授权时 GET /api/conflicts 只返回规则候选（verdict 全 null），绝不自动外呼复核。
+// M0-A-R3：授权门先行 —— 仅显式 POST /api/conflicts/review 走复核通道；通道内先过授权门（实时）+ 凭据门。
 function llmAvailable(path) { if (!remoteAuthorized(path)) return false; try { return !!ZAI_KEY(); } catch { return false; } }
 
 const KIND_META = {
@@ -300,7 +313,10 @@ window.loadConflicts = async () => {
   try {
     const d = await (await fetch("/api/conflicts")).json();
     if (!d.total) { box.innerHTML = '<div class="content"><span class="meta">冲突扫描：没有疑似过时的候选对，库是干净的。</span></div>'; return; }
-    if (d.unreviewed > 0) { box.innerHTML = '<div class="content"><span class="meta">冲突扫描：' + d.total + ' 对候选，其中 ' + d.unreviewed + ' 对待复核（无模型通道，稍后再试）。</span></div>'; return; }
+    if (d.unreviewed > 0) { // M0-A-R3：列表只回显已缓存结论；模型复核必须显式点击（POST /api/conflicts/review 唯一复核入口）
+      box.innerHTML = '<div class="content"><span class="meta">冲突扫描：' + d.total + ' 对候选，其中 ' + d.unreviewed + ' 对待复核。</span> <a style="cursor:pointer;text-decoration:underline dotted" onclick="reviewConflicts(this)">用模型复核（显式触发，需已授权 conflictReview）</a></div>';
+      return;
+    }
     const superseded = d.pairs.filter((p) => p.verdict === "superseded");
     const row = (p) => '<div class="prow"><span class="dot" style="background:' + (KCOL[p.old.kind] ?? "#666") + '"></span><div class="profile-content">#' + p.old.id + " " + esc(p.old.snippet) + " → 建议 #" + p.new.id + " 接棒</div></div>";
     box.innerHTML = d.needAction === 0
@@ -309,6 +325,12 @@ window.loadConflicts = async () => {
   } catch (e) {
     box.innerHTML = '<div class="content"><span class="meta">冲突复核失败：' + esc(String(e?.message ?? e)) + "</span></div>";
   }
+};
+// M0-A-R3：显式模型复核（POST /api/conflicts/review）——列表 GET 永不自动触发远程复核（需求6）。
+window.reviewConflicts = async (el) => {
+  if (el) { el.textContent = "复核中…"; }
+  try { await fetch("/api/conflicts/review", { method: "POST" }); } catch {}
+  loadConflicts();
 };
 window.loadDormant = async () => {
   const d = await (await fetch("/api/dormant")).json();
@@ -708,10 +730,15 @@ http.createServer(async (req, res) => {
       const rows = ro().prepare("SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' ORDER BY updated_at DESC LIMIT 200").all();
       return json({ items: rows, total: rows.length });
     }
-    // M0-A (E4)：此端点不再无条件自动外呼 —— conflictCandidates 内 llmAvailable() 已挂显式授权门，
-    // 未授权时只回规则候选（verdict=null），有缓存结论仍照常展示；授权开启后行为不变。
+    // M0-A-R3（需求6，加固 R1-2/E4）：GET /api/conflicts 永不触发远程复核 —— 只回规则候选 + 已缓存结论
+    //（即使 conflictReview 已授权：列表渲染是浏览行为，不是复核授权行为）；远程复核只走显式 POST /api/conflicts/review。
     if (req.method === "GET" && u.pathname === "/api/conflicts") { // v0.14.2 候选对 + 缓存化复核结果
-      return json(await conflictCandidates());
+      return json(conflictCandidates());
+    }
+    if (req.method === "POST" && u.pathname === "/api/conflicts/review") { // M0-A-R3：显式模型复核（唯一会触发 conflictReview 外呼的冲突入口）
+      const r = await conflictCandidatesReviewed();
+      auditViewer("conflict_review_manual", { total: r.total, unreviewed: r.unreviewed });
+      return json(r);
     }
     if (req.method === "GET" && u.pathname === "/api/profile") {
       const all = Array.isArray(await call("memory_list", { limit: 1000 })) ? await call("memory_list", { limit: 1000 }) : [];
