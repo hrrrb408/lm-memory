@@ -179,8 +179,12 @@ test('E5a 静态：hfEnv.allowRemoteModels 受 LM_REMOTE_DISABLED 治理，降�
 
 async function runServer(memDir, env, waitMs, predicate) {
   // stdin 持 open（pipe 且不关闭）防止 MCP 传输层读到 EOF 提前退出；审计在模块初始化期同步落盘（见 memory-server hfEnv 块）。
+  // ① 缓存隔离防弹：擦除一切可继承的缓存位置变量——LM_EMBED_CACHE 决定 server 的 cacheDir（被继承即前提击穿），
+  //    HF_* 系为 belt（当前版 transformers.js 不读，但防未来版本/实现漂移）。
+  const scrubbed = { ...process.env, LM_EMBED: '1', ...env, LM_MEMORY_DIR: memDir };
+  for (const key of ['LM_EMBED_CACHE', 'HF_HOME', 'HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TRANSFORMERS_CACHE']) delete scrubbed[key];
   const log = path.join(memDir, 'log.jsonl');
-  const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '1', ...env, LM_MEMORY_DIR: memDir }, stdio: ['pipe', 'ignore', 'ignore'] });
+  const child = spawn(process.execPath, [SERVER], { env: scrubbed, stdio: ['pipe', 'ignore', 'ignore'] });
   const t0 = Date.now();
   let text = '';
   while (Date.now() - t0 < waitMs) {
@@ -195,6 +199,11 @@ async function runServer(memDir, env, waitMs, predicate) {
 
 test('E5b 行为：禁远 + 无本地缓存 → 审计 embed_remote_blocked（嵌入降级纯词法）', async (t) => {
   const dir = temp(t, 'lm-gate-e5b-');
+  // ① 前提证明：本次实际解析的缓存位置 = MEM_DIR/models（LM_EMBED_CACHE 已被 runServer 擦除；
+  //    实现 M0-A 已把 localModelPath 锚定到同一目录）——启动前断言其为空，「无本地缓存」成立才开跑。
+  const cacheDir = path.join(dir, 'models');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  assert.deepEqual(fs.readdirSync(cacheDir), [], '「无本地缓存」前提被击穿：解析缓存目录非空');
   // 降级生效点在 transformers 动态 import 之后（冷缓存实测约 5s）——轮询上限 10s，以审计真实落盘为准
   const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 10000, (text) => text.includes('embed_remote_blocked'));
   assert.match(log, /embed_remote_blocked/, '禁远且无缓存必须在启动降级点真实落盘审计');

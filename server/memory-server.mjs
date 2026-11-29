@@ -189,6 +189,10 @@ const EMB_EN_QUERY_PREFIX = "Represent this sentence for searching relevant pass
 // audit() 依赖的 now() 尚未初始化（TDZ），此处自带时间戳直落盘，保证时序不晚于嵌入降级本身。
 if (hfEnv) {
   hfEnv.cacheDir = process.env.LM_EMBED_CACHE || path.join(MEM_DIR, "models");
+  // M0-A (②)：本地模型解析同样锚定到受治理缓存目录 —— transformers 默认 localModelPath 指向包目录 models/
+  //（allowLocalModels 默认 true），会绕过 cacheDir 治理产生第二个不受控解析位置；统一后
+  // 「本次实际解析的缓存位置」单一，下方降级判定与真实加载路径一致。
+  hfEnv.localModelPath = hfEnv.cacheDir;
   // 双模型已在本地缓存时禁用远端访问：transformers.js 对缓存命中的模型仍可能发起远端清单请求，
   // 代理/网络抖动会卡住首次嵌入 60s+（recall-eval 曾间歇性 Request timed out）。首装无缓存时仍允许联网下载。
   const modelCached = (m) => { try { return fs.existsSync(path.join(hfEnv.cacheDir, ...m.split("/"))); } catch { return false; } };
