@@ -1,0 +1,18 @@
+{
+  "verdict": "BLOCKED",
+  "question": "进程级强制网络隔离证据（M0-A 测试基建）",
+  "attempts": [
+    { "profile": "deny network* + allow loopback (local ip)", "result": "rejected: unbound variable: network（语法层级错误）" },
+    { "profile": "deny network* + allow network (local ip 127.0.0.1)", "result": "rejected: unbound variable: network" },
+    { "profile": "deny network* + allow network-outbound (remote ip 127.0.0.1)", "result": "rejected: port missing in network address" },
+    { "profile": "deny network* + allow network-outbound (remote ip 127.0.0.1:1024-65535)", "result": "rejected: host must be * or localhost" },
+    { "profile": "deny network* + allow network-outbound (remote ip localhost:1024-65535)", "result": "rejected: invalid port in network address" }
+  ],
+  "conclusion": "macOS sandbox-exec SBPL 在本机版本下无法以可用语法同时表达「允许 loopback 任意端口 + 拒绝一切其他外联」。按任务书要求标记 BLOCKED，不以 lsof 间隔采样或零样本结果替代强制层证明（终审发现 #11）。",
+  "what_remains_valid": [
+    "单元/集成测试设计约束：测试零真实网络（仅 loopback stub），已为代码审查事实",
+    "E1b/6e 等禁外发行为断言（无 key/无授权 → 零 fetch 调用）为行为级证据",
+    "正式验收建议：在受控无外网环境（物理断网/系统级防火墙白名单）复跑套件作为 REAL-ENV 证据补充"
+  ],
+  "timestamp": "2026-11-30T00:35+08:00"
+}
