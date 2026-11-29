@@ -13,7 +13,13 @@ import { DatabaseSync } from "node:sqlite";
 // 语义层依赖动态加载：缺失/损坏时降级为纯词法，绝不阻断服务器（fail-open）
 let hfPipeline = null;
 let hfEnv = null;
-try { ({ pipeline: hfPipeline, env: hfEnv } = await import("@huggingface/transformers")); } catch { console.error("[memory] transformers 不可用，语义层降级为纯词法"); }
+try { ({ pipeline: hfPipeline, env: hfEnv } = await import("@huggingface/transformers")); } catch (error) {
+  // M0-A (①)：transformers 不可用是既有静默降级缺陷（终审 #5 同类「静默降级」）——补审计留痕。
+  // 此处早于 LOG_PATH/MEM_DIR 初始化，按同一表达式解析审计流路径直写（与 audit() 同 sink 同形态）。
+  try { fs.appendFileSync((process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".lm-memory")) + "/log.jsonl",
+    JSON.stringify({ ts: new Date().toISOString(), op: "embed_degraded", by: "mcp:lm-memory", reason: "transformers-unavailable" }) + "\n"); } catch {}
+  console.error("[memory] transformers 不可用，语义层降级为纯词法");
+}
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";

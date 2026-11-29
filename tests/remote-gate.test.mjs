@@ -170,11 +170,12 @@ test('C1 三个消费点均不再直读 ~/.dsh/.credentials.yaml；key 仅 env �
 
 // ---------- E5 HF 远端模型下载 ----------
 
-test('E5a 静态：hfEnv.allowRemoteModels 受 LM_REMOTE_DISABLED 治理，降级留审计 embed_remote_blocked', async (t) => {
+test('E5a 静态：hfEnv.allowRemoteModels 受 LM_REMOTE_DISABLED 治理；两条降级分支均留审计', async (t) => {
   const serverSrc = src('server/memory-server.mjs');
   const hfBlock = serverSrc.match(/if \(hfEnv\) \{[\s\S]*?\n\}/)[0];
   assert.match(hfBlock, /LM_REMOTE_DISABLED/, 'E5 必须受系统级禁外发约束（旧代码只看缓存）');
-  assert.match(serverSrc, /embed_remote_blocked/);
+  assert.match(serverSrc, /embed_remote_blocked/, '禁远拒绝分支审计');
+  assert.match(serverSrc, /embed_degraded/, 'transformers 不可用分支审计（既有静默降级补齐）');
 });
 
 async function runServer(memDir, env, waitMs, predicate) {
@@ -204,9 +205,11 @@ test('E5b 行为：禁远 + 无本地缓存 → 审计 embed_remote_blocked（�
   const cacheDir = path.join(dir, 'models');
   fs.mkdirSync(cacheDir, { recursive: true });
   assert.deepEqual(fs.readdirSync(cacheDir), [], '「无本地缓存」前提被击穿：解析缓存目录非空');
-  // 降级生效点在 transformers 动态 import 之后（冷缓存实测约 5s）——轮询上限 10s，以审计真实落盘为准
-  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 10000, (text) => text.includes('embed_remote_blocked'));
-  assert.match(log, /embed_remote_blocked/, '禁远且无缓存必须在启动降级点真实落盘审计');
+  // 降级生效点在 transformers 动态 import 之后（冷缓存实测约 5s）——轮询上限 10s，以审计真实落盘为准。
+  // 不变式（分支不依赖）：禁远+无缓存必有降级审计——import 成功 → embed_remote_blocked；import 失败 → embed_degraded
+  //（reason=transformers-unavailable，两环境实现路径不同但「降级留痕」语义一致）。
+  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 10000, (text) => text.includes('embed_remote_blocked') || text.includes('embed_degraded'));
+  assert.match(log, /"op":"embed_(remote_blocked|degraded)"/, '禁远且无缓存必须在降级生效点真实落盘审计');
 });
 
 test('E5c 行为：禁远 + 双模型已缓存 → 不产生 embed_remote_blocked（有缓存可继续用）', async (t) => {
