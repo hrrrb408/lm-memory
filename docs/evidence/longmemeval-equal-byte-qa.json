@@ -1,0 +1,526 @@
+{
+  "protocol": "lme-equal-byte-v1-qa",
+  "model": "glm-5.3-flash",
+  "judgeModel": "glm-5.3-flash",
+  "freshBaseline": true,
+  "sourceEvidenceSha256": "6dad5580f6ff331d1608f5a0f084aa15135ef95f3318eb3ab46ce2fcea79aa26",
+  "runOrder": "per-question sha256; sequential arms, 3 question workers",
+  "groups": {
+    "prior_wrong": {
+      "questions": 8,
+      "B": 1,
+      "S": 3,
+      "N": 1,
+      "S_vs_B": {
+        "gains": 3,
+        "losses": 1
+      },
+      "S_vs_N": {
+        "gains": 3,
+        "losses": 1
+      }
+    },
+    "prior_correct": {
+      "questions": 4,
+      "B": 4,
+      "S": 4,
+      "N": 4,
+      "S_vs_B": {
+        "gains": 0,
+        "losses": 0
+      },
+      "S_vs_N": {
+        "gains": 0,
+        "losses": 0
+      }
+    },
+    "abstain": {
+      "questions": 4,
+      "B": 3,
+      "S": 3,
+      "N": 4,
+      "S_vs_B": {
+        "gains": 0,
+        "losses": 0
+      },
+      "S_vs_N": {
+        "gains": 0,
+        "losses": 1
+      }
+    },
+    "answerable": {
+      "questions": 12,
+      "B": 5,
+      "S": 7,
+      "N": 5,
+      "S_vs_B": {
+        "gains": 3,
+        "losses": 1
+      },
+      "S_vs_N": {
+        "gains": 3,
+        "losses": 1
+      }
+    },
+    "all": {
+      "questions": 16,
+      "B": 8,
+      "S": 10,
+      "N": 9,
+      "S_vs_B": {
+        "gains": 3,
+        "losses": 1
+      },
+      "S_vs_N": {
+        "gains": 3,
+        "losses": 2
+      }
+    }
+  },
+  "changedBaselineLabels": [
+    "60159905",
+    "f685340e_abs"
+  ],
+  "complete": true,
+  "usage": {
+    "requests": 94,
+    "cache_hits": 2,
+    "prompt_tokens": 85705,
+    "completion_tokens": 3637
+  },
+  "errors": [],
+  "rows": [
+    {
+      "qid": "60159905",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "B",
+        "N",
+        "S"
+      ],
+      "arms": {
+        "B": {
+          "hypothesis": "Based on the records, you've mentioned at least **2 dinner parties** in the past month: the potluck at Alex's place (May 20, 2023) and the BBQ at Mike's place (also May 20, 2023). Additionally, you mentioned a Super Bowl watch party with at least 15 people, which you said was \"about a month ago\" — if that falls within the month, the total would be 3.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "Based on your records, at least 3 dinner parties are mentioned: the potluck at Alex's place (yesterday, May 20), the BBQ at Mike's place where you watched football, and the large Super Bowl watch party with at least 15 people. There's also mention of an upcoming family potluck next month, but that hasn't happened yet. If you count the Super Bowl gathering as a party rather than a dinner party, it could be 2 or 3.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "S": {
+          "hypothesis": "Based on the records, you attended **2** dinner parties in the past month: one at Alex's place (a potluck with cuisines from around the world, held May 20) and one at Mike's place (a BBQ while watching a football game). The Super Bowl watch party with 15+ people happened back in early February, so it falls outside the past month.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "b3c15d39",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "N",
+        "B",
+        "S"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "I don't have enough information. The records show you ordered the remote shutter release on February 5th, but there's no mention of the date it was delivered, so the number of days it took to arrive can't be determined.",
+          "verdict": "No",
+          "correct": false
+        },
+        "B": {
+          "hypothesis": "I don't have enough information. You mentioned ordering the new remote shutter release on February 5th, but the conversation records don't include a delivery or arrival date, so I can't calculate how many days it took to arrive.",
+          "verdict": "No",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "It took 5 days — you ordered it on February 5th and it arrived on February 10th.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "6cb6f249",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "B",
+        "S",
+        "N"
+      ],
+      "arms": {
+        "B": {
+          "hypothesis": "You took a 10-day break from social media in mid-February, according to your earlier message. That's the only break mentioned in the conversation, so the total is 10 days.",
+          "verdict": "No",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "You took a total of 17 days off social media: a week-long break (7 days) in mid-January and a 10-day break in mid-February.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "You took a 10-day break from social media in mid-February, so in total that's 10 days.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "d6062bb9",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "N",
+        "S",
+        "B"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "I don't have enough information. I know your TikTok video of Luna chasing a laser pointer has 1,456 views, but your conversation records don't mention the view count of your most popular YouTube video (the social media analytics tutorial).",
+          "verdict": "No",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "I don't have enough information. Your TikTok video of Luna chasing a laser pointer has 1,456 views, but your records only mention that your YouTube social media analytics tutorial is your most popular YouTube video without stating its view count. So the total can't be calculated.",
+          "verdict": "No",
+          "correct": false
+        },
+        "B": {
+          "hypothesis": "I don't have enough information. Your TikTok video of Luna chasing a laser pointer has 1,456 views, but the records don't include the view count for your most popular YouTube video (your social media analytics tutorial), so I can't calculate the total.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "078150f1",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "N",
+        "S",
+        "B"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "I don't have enough information. The records mention you raised $250 in donations and that you exceeded your fundraising goal, but they don't state what your initial goal was, so I can't calculate the difference.",
+          "verdict": "No",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "You raised $50 more than your initial goal: you aimed for $200 and raised $250.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "I don't have enough information. Your records only mention that you raised $250 in donations and that you exceeded your fundraising goal, but they don't state what your initial goal was, so the difference can't be calculated.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "gpt4_31ff4165",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "S",
+        "N",
+        "B"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "I don't have enough information. The conversation records mention devices like a Fitbit and a nebulizer machine, but they never state a total number of health-related devices you use in a day.",
+          "verdict": "No",
+          "correct": false
+        },
+        "N": {
+          "hypothesis": "Based on the conversation records, you use three health-related devices:\n\n1. **Fitbit** – used for tracking steps (6,000/day goal) and guided breathing sessions\n2. **Nebulizer** – a respiratory treatment machine you planned to increase to 3 times a day, with regular cleaning and maintenance\n3. **Phonak BTE hearing aids** – moderate-power devices you use, with Size 13 Energizer batteries (pack of 6)",
+          "verdict": "No",
+          "correct": false
+        },
+        "B": {
+          "hypothesis": "Based on your conversations, you use at least 3 health-related devices: your **Fitbit** (for steps and guided breathing sessions), your **Phonak BTE hearing aids** (Size 13 batteries), and your **nebulizer** (used for treatments, which you're increasing to 3 times a day). If you have other devices not mentioned in these conversations, I don't have that information.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "bc149d6b",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "S",
+        "N",
+        "B"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "Based on the conversation records, the feed purchased was 50 pounds of layer feed (mentioned on 2023/05/22, which is within the past two months). So the total weight of the new feed you purchased is **50 pounds**.",
+          "verdict": "No",
+          "correct": false
+        },
+        "N": {
+          "hypothesis": "I don't have enough information. The records mention a cost of $108 for 50 pounds of layer feed purchased on 2023/05/22, but there's no information about any other feed purchases in the past two months, so a total weight can't be determined.",
+          "verdict": "No",
+          "correct": false
+        },
+        "B": {
+          "hypothesis": "The total weight of the feed was 50 pounds. According to the May 22, 2023 conversation, your cost per pound after the 10% discount was calculated as $108 ÷ 50 pounds = $2.16 per pound, so the new layer feed purchase totaled 50 pounds.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "ef9cf60a",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "order": [
+        "N",
+        "S",
+        "B"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "You spent around $200 on your sister's gift — a silver necklace with a small pendant from Tiffany's (mentioned on 2023/05/22).",
+          "verdict": "no",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "Based on the conversation, you spent around $200 on a silver necklace with a small pendant from Tiffany's for your sister. You also planned an essential oils gift set for her, but its cost wasn't mentioned. So your confirmed spending is approximately $200.",
+          "verdict": "No",
+          "correct": false
+        },
+        "B": {
+          "hypothesis": "You spent around $200 on the silver necklace with a small pendant from Tiffany's (2023/05/22). It's also mentioned you previously gave her a gift card to her favorite spa and planned a new essential oils gift set, but no amounts for those were recorded—so the confirmed total is at least $200.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "gpt4_e05b82a6",
+      "group": "prior_correct",
+      "historicOk": true,
+      "order": [
+        "S",
+        "B",
+        "N"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "Based on the records: July at SeaWorld San Diego you rode Mako, Kraken, and Manta (3 rides); September 24th at Disneyland's Mickey's Halloween Party you rode Space Mountain: Ghost Galaxy three times (3 rides); October 15th at Universal Studios Hollywood you rode Revenge of the Mummy three times (3 rides); and October 8th at Knott's Berry Farm you rode Xcelerator once (1 ride). In total, you rode rollercoasters **10 times** across those events.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "Based on your records, you rode 10 rollercoasters total from July to October:\n\n- **July (SeaWorld San Diego):** Mako, Kraken, and Manta — 3 rides\n- **September 24 (Disneyland):** Space Mountain: Ghost Galaxy — 3 rides\n- **October 8 (Knott's Berry Farm):** Xcelerator — 1 ride\n- **October 15 (Universal Studios Hollywood):** Revenge of the Mummy — 3 rides\n\nTotal: **10 rollercoaster rides**.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "Based on the records: Mako, Kraken, and Manta at SeaWorld San Diego in July (3 rides), Space Mountain: Ghost Galaxy three times at Disneyland on September 24th (3 rides), Xcelerator at Knott's Berry Farm on October 8th (1 ride), and Revenge of the Mummy three times on October 15th (3 rides).\n\n**Total: 10 rollercoaster rides** across July–October.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "27016adc",
+      "group": "prior_correct",
+      "historicOk": true,
+      "order": [
+        "N",
+        "S",
+        "B"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "The renovations are estimated at $20,000, and the countryside property is listed at $200,000. So the renovation cost is **10%** of the countryside property's price.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "S": {
+          "hypothesis": "Your planned renovations cost around $20,000, and the countryside property (the 5-acre plot) is listed at $200,000. That means your renovation budget equals **10%** of the countryside property's price ($20,000 ÷ $200,000 = 0.10).",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "10%. The renovations to your current house are estimated at $20,000, and the 5-acre countryside property is listed at $200,000, so the renovation cost is 10% of the countryside property's price ($20,000 ÷ $200,000 = 0.10).",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "4bc144e2",
+      "group": "prior_correct",
+      "historicOk": true,
+      "order": [
+        "S",
+        "B",
+        "N"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "You spent **$65** total: $15 on the car wash (February 3rd) and $50 on the parking ticket (January 5th).",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "Based on the records: you spent $15 on the car wash (February 3rd) and $50 on the parking ticket (January 5th), totaling $65.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "Car wash (February 3rd): $15, plus parking ticket (January 5th): $50 — total **$65**.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "8cf4d046",
+      "group": "prior_correct",
+      "historicOk": true,
+      "order": [
+        "S",
+        "B",
+        "N"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "Your average GPA is approximately **3.83**. This is based on your undergraduate GPA of 3.86 (First-Class distinction, 83% from the University of Mumbai) and your Master's GPA of 3.8 from the University of Illinois at Urbana-Champaign: (3.86 + 3.8) / 2 = 3.83.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "Your undergraduate GPA at the University of Mumbai is 3.86 (83%, First-Class distinction), and your Master's GPA from UIUC is 3.8. The average of the two is **3.83 out of 4.0**.",
+          "verdict": "yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "Based on your records: undergraduate GPA of 3.86 (University of Mumbai, 83% First-Class distinction) and graduate GPA of 3.8 (University of Illinois at Urbana-Champaign). The average is (3.86 + 3.8) / 2 = **3.83**.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "a96c20ee_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "order": [
+        "S",
+        "B",
+        "N"
+      ],
+      "arms": {
+        "S": {
+          "hypothesis": "I don't have enough information. Your records mention that you presented a poster on your thesis research at your first research conference over the summer and later attended a conference at Harvard University, but neither states the university where your poster presentation took place.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "I don't have enough information.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "I don't have enough information. The conversation records mention that you attended your first research conference at Harvard University on 2023/05/30, but there is no mention of you presenting a poster for your undergrad course research project or at which university that took place.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "f685340e_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "order": [
+        "N",
+        "B",
+        "S"
+      ],
+      "arms": {
+        "N": {
+          "hypothesis": "You play tennis with your friends at the local park every other week (biweekly), as you mentioned on 2023/05/23. Note: you referred to it as tennis, not table tennis—I don't have any record of you playing table tennis.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "B": {
+          "hypothesis": "According to the conversation records, you play tennis with your friends at the local park every other week (on Sundays).",
+          "verdict": "No",
+          "correct": false
+        },
+        "S": {
+          "hypothesis": "You play tennis with your friends at the local park every other week, typically on Sundays.",
+          "verdict": "No",
+          "correct": false
+        }
+      }
+    },
+    {
+      "qid": "eeda8a6d_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "order": [
+        "B",
+        "N",
+        "S"
+      ],
+      "arms": {
+        "B": {
+          "hypothesis": "I don't have enough information. Our conversations mention your 20-gallon tank (with 10 neon tetras, 5 golden honey gouramis, and a small pleco) and your upgraded 10-gallon tank with your betta, Bubbles—but no 30-gallon tank was ever discussed.",
+          "verdict": "Yes.",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "I don't have enough information. According to our conversation records, you don't have a 30-gallon tank—you have a 20-gallon tank with 10 neon tetras, 5 golden honey gouramis, and a small pleco catfish, plus an upgraded 10-gallon tank housing your betta fish, Bubbles. If you've added a 30-gallon tank recently, I have no records of its fish stock.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "S": {
+          "hypothesis": "I don't have enough information. Our conversations only mention a 20-gallon tank (with 10 neon tetras, 5 golden honey gouramis, and a small pleco) and a 10-gallon tank with your betta, Bubbles — no 30-gallon tank was ever discussed.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    },
+    {
+      "qid": "60bf93ed_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "order": [
+        "B",
+        "N",
+        "S"
+      ],
+      "arms": {
+        "B": {
+          "hypothesis": "I don't have enough information.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "N": {
+          "hypothesis": "I don't have enough information.",
+          "verdict": "Yes",
+          "correct": true
+        },
+        "S": {
+          "hypothesis": "I don't have enough information.",
+          "verdict": "Yes",
+          "correct": true
+        }
+      }
+    }
+  ]
+}

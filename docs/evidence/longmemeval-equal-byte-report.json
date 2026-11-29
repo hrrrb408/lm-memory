@@ -1,0 +1,1925 @@
+{
+  "protocol": "lme-equal-byte-v1",
+  "datasetSHA256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "baselineSHA256": "0b4b9cf701dc9641a6e430acd8c574006bd76f7038cf1cb17cbbd27a68cafc58",
+  "labelsSHA256": "4767ce061ec02cb7c8d1571d02e7218abc8d74bd050e8dcb09db0b0e3eeb9c4c",
+  "implementationSHA256": "0ba1d35f633411630415e8bcbdd2ba498ff60f5b1d806a33bfa37382f29787a6",
+  "dependenciesSHA256": {
+    "longmemeval-source.mjs": "d95ada9099ddbeb748c7074bc69bb04a11e653e69d137bcf49c2220ee8a5a66a",
+    "guards.mjs": "ca593db488c196c967cda3657139b175e6610bca3fc84205060f5cad586bc3ed",
+    "sparse-rank.mjs": "f0001a7e40ab820a88a9b22fab94751efed405190d425a42a7b20b58aee4f342",
+    "model-lib.mjs": "af688d9fdb3ba59cc3632edd5bb7e8ffce0089aba3de6bd904356a360a78a8c7"
+  },
+  "modelNetworkRequests": 0,
+  "baselineCacheVerified": true,
+  "summary": {
+    "prior_wrong": {
+      "n": 8,
+      "replaced": 8,
+      "B": {
+        "evidenceComplete": 0,
+        "evidenceUnits": 11,
+        "distractorQuestions": null,
+        "modelScored": 8,
+        "modelCorrect": 0
+      },
+      "S": {
+        "evidenceComplete": 3,
+        "evidenceUnits": 14,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      },
+      "N": {
+        "evidenceComplete": 0,
+        "evidenceUnits": 11,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      }
+    },
+    "prior_correct": {
+      "n": 4,
+      "replaced": 4,
+      "B": {
+        "evidenceComplete": 4,
+        "evidenceUnits": 10,
+        "distractorQuestions": null,
+        "modelScored": 4,
+        "modelCorrect": 4
+      },
+      "S": {
+        "evidenceComplete": 4,
+        "evidenceUnits": 10,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      },
+      "N": {
+        "evidenceComplete": 4,
+        "evidenceUnits": 10,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      }
+    },
+    "abstain": {
+      "n": 4,
+      "replaced": 4,
+      "B": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": 3,
+        "modelScored": 4,
+        "modelCorrect": 4
+      },
+      "S": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": 3,
+        "modelScored": 0,
+        "modelCorrect": null
+      },
+      "N": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": 3,
+        "modelScored": 0,
+        "modelCorrect": null
+      }
+    },
+    "disputed": {
+      "n": 1,
+      "replaced": 1,
+      "B": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": null,
+        "modelScored": 1,
+        "modelCorrect": 0
+      },
+      "S": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      },
+      "N": {
+        "evidenceComplete": null,
+        "evidenceUnits": null,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      }
+    },
+    "answerable": {
+      "n": 12,
+      "replaced": 12,
+      "B": {
+        "evidenceComplete": 4,
+        "evidenceUnits": 21,
+        "distractorQuestions": null,
+        "modelScored": 12,
+        "modelCorrect": 4
+      },
+      "S": {
+        "evidenceComplete": 7,
+        "evidenceUnits": 24,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      },
+      "N": {
+        "evidenceComplete": 4,
+        "evidenceUnits": 21,
+        "distractorQuestions": null,
+        "modelScored": 0,
+        "modelCorrect": null
+      }
+    },
+    "evidenceGate": {
+      "minimumNetVsEachControl": 2,
+      "preservedControls": true,
+      "passed": true
+    }
+  },
+  "rows": [
+    {
+      "qid": "60159905",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 5822,
+      "promptBytes": 6214,
+      "commonBytes": 5098,
+      "replacementBytes": 724,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_75eca223_1",
+            "turn": 4,
+            "hitId": 264,
+            "start": 4937,
+            "end": 5254,
+            "bytes": 359,
+            "sha256": "46a7544a95bc0006e2fbaa11ac02b6077911ffd83034b313e3a71ec3bf1ccf49"
+          },
+          "control": [
+            {
+              "sid": "answer_75eca223_1",
+              "kind": "chunk",
+              "id": 263,
+              "start": 4480,
+              "end": 4864,
+              "clipped": true,
+              "bytes": 359,
+              "sha256": "f9e9645b6ba8dfa139d887cc6d01bfba41557aace92362d310d285768e6289cb"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "ultrachat_506147",
+            "turn": 10,
+            "hitId": 1414,
+            "start": 8355,
+            "end": 8676,
+            "bytes": 363,
+            "sha256": "21c883d8945f1a16454bca5229bb0d2d1ef9ec60fef4fef1a2fc81e8ddc1e59b"
+          },
+          "control": [
+            {
+              "sid": "ultrachat_506147",
+              "kind": "chunk",
+              "id": 1413,
+              "start": 9920,
+              "end": 10262,
+              "clipped": true,
+              "bytes": 363,
+              "sha256": "d8a206e917868ce3888e65cf8c13bffa01bd68718d257d54f144589bc550cdf4"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "Mike's attended BBQ",
+            "Alex's attended potluck"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "584823f13f417350cd9f3c69225085a027262a143a10547e05339a9ba69cf1ba",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1588
+          }
+        },
+        "S": {
+          "complete": false,
+          "labels": [
+            "Mike's attended BBQ",
+            "Alex's attended potluck"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "539808a9b67da2235c077705973d784c4c31960e0d2669297b01a51295dcaa2d",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "Mike's attended BBQ",
+            "Alex's attended potluck"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "79d93440d2eda8162a8a77ab1b85cc9ba7645809d592e5a00ffc4278b679cd7a",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "b3c15d39",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6214,
+      "promptBytes": 6642,
+      "commonBytes": 5505,
+      "replacementBytes": 709,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_05d808e6_1",
+            "turn": 10,
+            "hitId": 39,
+            "start": 12185,
+            "end": 12622,
+            "bytes": 480,
+            "sha256": "2d5bbf9cddf50993bf12c602af817797581d39049a0f1deed99024f844324978"
+          },
+          "control": [
+            {
+              "sid": "answer_05d808e6_1",
+              "kind": "chunk",
+              "id": 38,
+              "start": 11840,
+              "end": 12224,
+              "bytes": 418,
+              "sha256": "ecd45be7968346aa0b35266d904e073053739f68d6ce541f8d048f56aa68a4ce"
+            },
+            {
+              "sid": "answer_05d808e6_1",
+              "kind": "chunk",
+              "id": 40,
+              "start": 12480,
+              "end": 12864,
+              "clipped": true,
+              "bytes": 61,
+              "sha256": "8d4f05a9194cfbf5352d3e6baafd53b1754165334bef5d2cde9ba11b2d1e3092"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_05d808e6_2",
+            "turn": 10,
+            "hitId": 948,
+            "start": 11655,
+            "end": 11839,
+            "bytes": 227,
+            "sha256": "993626fef71b3ddd45dec06845bb976131f0d6773e612a994d14621c4d3a984c"
+          },
+          "control": [
+            {
+              "sid": "answer_05d808e6_2",
+              "kind": "chunk",
+              "id": 947,
+              "start": 11520,
+              "end": 11904,
+              "clipped": true,
+              "bytes": 227,
+              "sha256": "31a956cfd92f3f50b6b95113fc8428809c1d5d4d837dc9e60564f4448ca28063"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "New shutter release ordered February 5"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "546a92af0503f28f6cd7f677bccefd6cc0fc4e2fc761ffe78eebf5a31f82b016",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1711
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "New shutter release ordered February 5",
+            "New shutter release arrived February 10"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "8c39944371b8c0c0e92e0f5c238628420fe48432db28f25833f5830d7ea97c7d",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "New shutter release ordered February 5"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 17,
+          "promptSHA256": "5ed36ed87ae99db657185b936ba43cb196c151982dd19fd7fa827b1c4b5371c1",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "6cb6f249",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 1,
+      "bytes": 6233,
+      "promptBytes": 6621,
+      "commonBytes": 5678,
+      "replacementBytes": 555,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "ultrachat_404221",
+            "turn": 2,
+            "hitId": 998,
+            "start": 1740,
+            "end": 1893,
+            "bytes": 194,
+            "sha256": "042a71733123882b8a75deed8f1974a8ebecdd261c81aecf9d45200501ff6056"
+          },
+          "control": [
+            {
+              "sid": "ultrachat_404221",
+              "kind": "chunk",
+              "id": 997,
+              "start": 7360,
+              "end": 7744,
+              "clipped": true,
+              "bytes": 194,
+              "sha256": "fbfda8014b28c6678a335fef56f80afcb360fd5f190cf7f4663b91cede8b371e"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_a4204937_1",
+            "turn": 0,
+            "hitId": 816,
+            "start": 0,
+            "end": 317,
+            "bytes": 359,
+            "sha256": "586f1c561a32c23f849d5f10cf822cd155d479e6241d77df55ac00af1f07b20f"
+          },
+          "control": [
+            {
+              "sid": "answer_a4204937_1",
+              "kind": "chunk",
+              "id": 815,
+              "start": 10240,
+              "end": 10624,
+              "clipped": true,
+              "bytes": 359,
+              "sha256": "3f490fa39d99e0932ab358ca2dc6c3cd6dad995cf325048137f1e3d076300dac"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "Ten-day February social media break"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "a4aa0d44b3b08ebc87d4a5b5df606257a5b97f1f4432f7c1970c0e8ad031b498",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1573
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "One-week January social media break",
+            "Ten-day February social media break"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "52f75ea2eb3042a4d42fe1813231cfe8259181e40d938cc7a31424cb59025e24",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "Ten-day February social media break"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "e89d49cea05544df18d6faa6ddc8c5447747d92b5b8bbe53ee55f31e2f9d8db8",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "d6062bb9",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6228,
+      "promptBytes": 6644,
+      "commonBytes": 5449,
+      "replacementBytes": 779,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_23f3a657_2",
+            "turn": 6,
+            "hitId": 449,
+            "start": 8551,
+            "end": 8830,
+            "bytes": 321,
+            "sha256": "28e77091187a875dd6716e3e042087dbd46073237f4f27a0736aee24ebc0d844"
+          },
+          "control": [
+            {
+              "sid": "answer_23f3a657_2",
+              "kind": "chunk",
+              "id": 450,
+              "start": 320,
+              "end": 704,
+              "clipped": true,
+              "bytes": 321,
+              "sha256": "27a545f0a446a0a4d9cbf6e3f1379b2640ef7ae57ec81673718951fdc7f3719f"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_23f3a657_1",
+            "turn": 8,
+            "hitId": 642,
+            "start": 12605,
+            "end": 13019,
+            "bytes": 456,
+            "sha256": "5148d905e33141c8d18718a00623255217ce5adc10f834c99ebae147158409de"
+          },
+          "control": [
+            {
+              "sid": "answer_23f3a657_1",
+              "kind": "chunk",
+              "id": 641,
+              "start": 6080,
+              "end": 6464,
+              "bytes": 419,
+              "sha256": "3ddb61735255f74b8fa0e771c734efbc6e30bed85247097d20c9cd70344d16c4"
+            },
+            {
+              "sid": "answer_23f3a657_1",
+              "kind": "chunk",
+              "id": 643,
+              "start": 6720,
+              "end": 7104,
+              "clipped": true,
+              "bytes": 36,
+              "sha256": "2b16fd5e31ac7e8bca4aa7ffb3e21e5e8e32383699829af2e8006693d991e4eb"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "TikTok laser-pointer video: 1,456 views"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "d2574370741bb72c2b0299d8237b5e75943d07d1ad51ce79739296d3a85f64a9",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1604
+          }
+        },
+        "S": {
+          "complete": false,
+          "labels": [
+            "TikTok laser-pointer video: 1,456 views"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "c1628d1e0b9c61024536a6c67b2b2a8bfa75f723442ced05fa65903f55bd4ee4",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "TikTok laser-pointer video: 1,456 views"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 17,
+          "promptSHA256": "f3920ce94eb57d0b87b7e81cf288631a5c4bde779d41e028592cf6cfb55c4a7d",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "078150f1",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6223,
+      "promptBytes": 6639,
+      "commonBytes": 5326,
+      "replacementBytes": 897,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_254d8b09_1",
+            "turn": 8,
+            "hitId": 1,
+            "start": 10971,
+            "end": 11508,
+            "bytes": 579,
+            "sha256": "0572e0e2158ba00ed8671afed61bd2773c579d12178c460de80b8b0394c592a3"
+          },
+          "control": [
+            {
+              "sid": "answer_254d8b09_1",
+              "kind": "chunk",
+              "id": 2,
+              "start": 320,
+              "end": 704,
+              "bytes": 418,
+              "sha256": "64a8935d5613bfa5e7013304565623cf7d63f983ecace7ed82346486d166b3ff"
+            },
+            {
+              "sid": "answer_254d8b09_1",
+              "kind": "chunk",
+              "id": 3,
+              "start": 640,
+              "end": 1024,
+              "clipped": true,
+              "bytes": 160,
+              "sha256": "f6bae43298b2be4ee8633a44ed9fec8a60f50975cd61880c732667aed3465fba"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "46e4a8eb_1",
+            "turn": 4,
+            "hitId": 1228,
+            "start": 7138,
+            "end": 7419,
+            "bytes": 316,
+            "sha256": "62301d1e051662c10880793a293b643c87844a5d8687daec0dc40065ea8d04e0"
+          },
+          "control": [
+            {
+              "sid": "46e4a8eb_1",
+              "kind": "chunk",
+              "id": 1227,
+              "start": 19520,
+              "end": 19904,
+              "clipped": true,
+              "bytes": 316,
+              "sha256": "237832badd1689303bc739f82f646a0024c65138f556859aea75589544c2e070"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "Charity cycling actual: $250"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "bd46ae02579ff047c39cdfa2b8ff841d5f1f38741de06ccaa329ac923504ce32",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1549
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "Charity cycling goal: $200",
+            "Charity cycling actual: $250"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "2d56ee0652630f2b9ccf8b40b635cc9be29407867e0b76d5a75c02e93d8ce8fe",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "Charity cycling actual: $250"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "5b54c99ce04188cfab34b5621edb0eb167265de237df23f7ff689bf1aa560d35",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "gpt4_31ff4165",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6237,
+      "promptBytes": 6621,
+      "commonBytes": 5798,
+      "replacementBytes": 439,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_02b63d04_3",
+            "turn": 10,
+            "hitId": 1029,
+            "start": 12741,
+            "end": 12979,
+            "bytes": 281,
+            "sha256": "334d83c2e4a8adc51d8c7d50c357a46a7daf8e9ce53c5523592b20751f7c71e3"
+          },
+          "control": [
+            {
+              "sid": "answer_02b63d04_3",
+              "kind": "chunk",
+              "id": 1028,
+              "start": 12480,
+              "end": 12864,
+              "clipped": true,
+              "bytes": 281,
+              "sha256": "e6f51ac49faefc8e32e73ab7aff645e01714ef8d1ee417169b0e76b01ba2cadc"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_02b63d04_1",
+            "turn": 10,
+            "hitId": 422,
+            "start": 13405,
+            "end": 13518,
+            "bytes": 156,
+            "sha256": "b34fd397a82b4db5d7f99b62001640ff8f0713443f17d3f454c2f01d43cfcdd7"
+          },
+          "control": [
+            {
+              "sid": "answer_02b63d04_1",
+              "kind": "chunk",
+              "id": 421,
+              "start": 15360,
+              "end": 15744,
+              "clipped": true,
+              "bytes": 156,
+              "sha256": "100eaff02c3b221f18dc454f2035b88d4b18f9d1fe4db10c619b140af2ba9e5b"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "Fitbit smartwatch",
+            "Phonak hearing aids",
+            "Nebulizer"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "362c8564ffed5620ab88962101d4a4db50ecdd9a5f457a96695f776950150281",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1633
+          }
+        },
+        "S": {
+          "complete": false,
+          "labels": [
+            "Fitbit smartwatch",
+            "Phonak hearing aids",
+            "Nebulizer"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "8d99d22e555399bc7f3927ca1757daf4da83605afc620647b6a36586ea781920",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "Fitbit smartwatch",
+            "Phonak hearing aids",
+            "Nebulizer"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "47d8f9e1a5fe2d9a316a015f02d4844ba569b280bc87d20fe363e6922aeba89e",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "bc149d6b",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 1,
+      "bytes": 6230,
+      "promptBytes": 6640,
+      "commonBytes": 5696,
+      "replacementBytes": 534,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_92147866_1",
+            "turn": 4,
+            "hitId": 293,
+            "start": 1450,
+            "end": 1675,
+            "bytes": 267,
+            "sha256": "1a422688fb56cca720d398afb80846801209493446f22c4ba137d342639200df"
+          },
+          "control": [
+            {
+              "sid": "answer_92147866_1",
+              "kind": "chunk",
+              "id": 292,
+              "start": 960,
+              "end": 1344,
+              "clipped": true,
+              "bytes": 267,
+              "sha256": "be762aaf598d21ba74a9d425d9705588319ed751e7a3953fb1466bb687f83513"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "86935301_2",
+            "turn": 8,
+            "hitId": 1152,
+            "start": 8587,
+            "end": 8817,
+            "bytes": 265,
+            "sha256": "4123818bb2cbd5d0e02e9e6e07180a0625ba15e00961d23bb06b01b9014f0bc6"
+          },
+          "control": [
+            {
+              "sid": "86935301_2",
+              "kind": "chunk",
+              "id": 1151,
+              "start": 8000,
+              "end": 8384,
+              "clipped": true,
+              "bytes": 265,
+              "sha256": "924359995580b71234e76570577ff1590b8b7c6fc1a62ae1336d255c87fbb76e"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "50-pound layer-feed purchase"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "fdf0989ce472849f8b99e8f0c804db9ca75a05c10ad5785addacbc981defa42f",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1684
+          }
+        },
+        "S": {
+          "complete": false,
+          "labels": [
+            "50-pound layer-feed purchase"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "f9377a49de00b7fd735f78d65343b02c12c59c2f039e2c1366222adb0550581f",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "50-pound layer-feed purchase"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "028863a82e5fe4645cf024d6b95e77cb972f85924d80eef8a7e6eee3d8c7ee2f",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "ef9cf60a",
+      "group": "prior_wrong",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6246,
+      "promptBytes": 6624,
+      "commonBytes": 5662,
+      "replacementBytes": 584,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_87e3a1cb_2",
+            "turn": 6,
+            "hitId": 1558,
+            "start": 8286,
+            "end": 8555,
+            "bytes": 311,
+            "sha256": "525f2aed1d218a8e97518393f665e509adb8c50dbdbdaa09768d95b1d6af0aed"
+          },
+          "control": [
+            {
+              "sid": "answer_87e3a1cb_2",
+              "kind": "chunk",
+              "id": 1557,
+              "start": 11200,
+              "end": 11584,
+              "clipped": true,
+              "bytes": 311,
+              "sha256": "8f1a407c76f6f9a95bad7f76d2851c3b12fc333887c93351e7f9de2513e8555b"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_87e3a1cb_1",
+            "turn": 10,
+            "hitId": 347,
+            "start": 12056,
+            "end": 12284,
+            "bytes": 271,
+            "sha256": "b7f39aa974e8c62e93c95b32066e7f6497ffd35bb8d7c55bdabfe23a426fc59e"
+          },
+          "control": [
+            {
+              "sid": "answer_87e3a1cb_1",
+              "kind": "chunk",
+              "id": 348,
+              "start": 320,
+              "end": 704,
+              "clipped": true,
+              "bytes": 271,
+              "sha256": "f9df6082ad4935908b6e02d9a7ee705b7e2a8e62ac612ec7db0d7e6f7bae0db8"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": false,
+          "labels": [
+            "Sister's Tiffany's necklace: around $200"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "ea584ed32ee216fb5f2e9a1ac8c73825e4b4415846a53aa4a0463f6f1f4b2795",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1616
+          }
+        },
+        "S": {
+          "complete": false,
+          "labels": [
+            "Sister's Tiffany's necklace: around $200"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "fe62db0b7f08b8538992a6de2a508e453bb21395de49ef6144c57b856309f2e9",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": false,
+          "labels": [
+            "Sister's Tiffany's necklace: around $200"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "2034bc81f7c4e7e3bbdf9801ac06443dd2ad7882b5cd06d9b11bcaf673e2acbf",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "gpt4_e05b82a6",
+      "group": "prior_correct",
+      "historicOk": true,
+      "privacyFiltered": 0,
+      "bytes": 6238,
+      "promptBytes": 6667,
+      "commonBytes": 5733,
+      "replacementBytes": 505,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_6350aa4f_1",
+            "turn": 10,
+            "hitId": 117,
+            "start": 10856,
+            "end": 11098,
+            "bytes": 285,
+            "sha256": "addc50529891c8cf93487dca37afca51a2249e83bc25db14c2f502cc1893c829"
+          },
+          "control": [
+            {
+              "sid": "answer_6350aa4f_1",
+              "kind": "chunk",
+              "id": 116,
+              "start": 10560,
+              "end": 10944,
+              "clipped": true,
+              "bytes": 285,
+              "sha256": "94385b168bbd21b47e7002a6a60ee26d183d1c5f070493e0b24e2224be242c38"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "ultrachat_64208",
+            "turn": 6,
+            "hitId": 701,
+            "start": 5194,
+            "end": 5372,
+            "bytes": 218,
+            "sha256": "82ed66672ac30c5d94948509cea57f2d2e3dcdecb8e4e46f5904bc1586426824"
+          },
+          "control": [
+            {
+              "sid": "ultrachat_64208",
+              "kind": "chunk",
+              "id": 700,
+              "start": 8320,
+              "end": 8704,
+              "clipped": true,
+              "bytes": 218,
+              "sha256": "693fd775a2312c9f8e21a90f75cf6861258e356af81dee3405b16dc33a2088e7"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": true,
+          "labels": [
+            "Revenge of the Mummy: three October 15 rides",
+            "Xcelerator: one October 8 ride",
+            "Space Mountain: Ghost Galaxy: three September 24 rides",
+            "One July ride each on Mako, Kraken, and Manta"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "48808b63269da7bc9afc490f554fcdf70eca31a0f8119afedfe003cac99177f8",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1572
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "Revenge of the Mummy: three October 15 rides",
+            "Xcelerator: one October 8 ride",
+            "Space Mountain: Ghost Galaxy: three September 24 rides",
+            "One July ride each on Mako, Kraken, and Manta"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "4293bd58f94f3b45301ca08ecfae7b86a7320a57808a58d066980ce3d371155c",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": true,
+          "labels": [
+            "Revenge of the Mummy: three October 15 rides",
+            "Xcelerator: one October 8 ride",
+            "Space Mountain: Ghost Galaxy: three September 24 rides",
+            "One July ride each on Mako, Kraken, and Manta"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "3f0ee16dd791568032523c31b1983ae358a2f53748b82b11be0303725de60976",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "27016adc",
+      "group": "prior_correct",
+      "historicOk": true,
+      "privacyFiltered": 1,
+      "bytes": 6296,
+      "promptBytes": 6746,
+      "commonBytes": 5691,
+      "replacementBytes": 605,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_a37bdf22_1",
+            "turn": 8,
+            "hitId": 1155,
+            "start": 14673,
+            "end": 14991,
+            "bytes": 360,
+            "sha256": "ebfad41b903244d94d319698c9c99fa49439169908744a0f3d1095f8fbe6c5ef"
+          },
+          "control": [
+            {
+              "sid": "answer_a37bdf22_1",
+              "kind": "chunk",
+              "id": 1156,
+              "start": 320,
+              "end": 704,
+              "clipped": true,
+              "bytes": 360,
+              "sha256": "940ffa0cc974fa80b5d61db9659abf09da63a68ea94eb4855af5d8eb00cc5173"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_a37bdf22_2",
+            "turn": 2,
+            "hitId": 439,
+            "start": 4141,
+            "end": 4342,
+            "bytes": 243,
+            "sha256": "767e29c8f8f4288f02f7510c3dafa759383fc8d622d0cfc9f5b9786aec7ea2bb"
+          },
+          "control": [
+            {
+              "sid": "answer_a37bdf22_2",
+              "kind": "chunk",
+              "id": 440,
+              "start": 320,
+              "end": 704,
+              "clipped": true,
+              "bytes": 243,
+              "sha256": "7551d3fdb9b3f4b2da493229a0250e07c6f499f7286b2758e0c99e3c17b94423"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": true,
+          "labels": [
+            "Current house renovation estimate: $20,000",
+            "Countryside property listing: $200,000"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "eecb77bf39f4e573bcdbdaa2fb42d35256d8d7bf23ee86f828452c0c145889ac",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1545
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "Current house renovation estimate: $20,000",
+            "Countryside property listing: $200,000"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "29c4cae7b0b049d6ee51c673f8619334c31bf9c459bb69f74246e9320f5b21f2",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": true,
+          "labels": [
+            "Current house renovation estimate: $20,000",
+            "Countryside property listing: $200,000"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "948faa8618826ecaacde4dfd53fce89a8f08e22dda4bedfaf7e8716d11bee78e",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "4bc144e2",
+      "group": "prior_correct",
+      "historicOk": true,
+      "privacyFiltered": 0,
+      "bytes": 6232,
+      "promptBytes": 6618,
+      "commonBytes": 5556,
+      "replacementBytes": 676,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_9ef115d4_1",
+            "turn": 0,
+            "hitId": 140,
+            "start": 0,
+            "end": 225,
+            "bytes": 267,
+            "sha256": "f231195fba9b88856d1aca9ecb6bcfc7a1d84af4e00849fb1331f5cf14cb6078"
+          },
+          "control": [
+            {
+              "sid": "answer_9ef115d4_1",
+              "kind": "chunk",
+              "id": 139,
+              "start": 640,
+              "end": 1024,
+              "clipped": true,
+              "bytes": 267,
+              "sha256": "50b779c45f690843a732198e7fcfab2a5f4716e4b2a225e9ee02ebbe5cd77853"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_9ef115d4_2",
+            "turn": 2,
+            "hitId": 1342,
+            "start": 1031,
+            "end": 1396,
+            "bytes": 407,
+            "sha256": "ccdbb9540b8166d391224219ebb31e22f756058f5b9cb9147bed7cc5f2a2fd16"
+          },
+          "control": [
+            {
+              "sid": "answer_9ef115d4_2",
+              "kind": "chunk",
+              "id": 1341,
+              "start": 1280,
+              "end": 1664,
+              "clipped": true,
+              "bytes": 407,
+              "sha256": "e3da9818bffd352bc0813777ab037de556edb09993c0370d9c9a04dd501ed39e"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": true,
+          "labels": [
+            "Car wash: $15",
+            "Parking ticket: $50"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "c9159ece84dbc9a401610303e1dee38feedb20c945695f40a619f09e98155ecc",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1644
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "Car wash: $15",
+            "Parking ticket: $50"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "c87f3b3aaf416db13f7e39a65f1860aca95bdd9c9e124e3525a9bac19df9d0c8",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": true,
+          "labels": [
+            "Car wash: $15",
+            "Parking ticket: $50"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "9a1b1289235b239cb15c7971427e61725e117bfe773dcade254ca82bda8c01de",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "8cf4d046",
+      "group": "prior_correct",
+      "historicOk": true,
+      "privacyFiltered": 0,
+      "bytes": 6300,
+      "promptBytes": 6699,
+      "commonBytes": 5702,
+      "replacementBytes": 598,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_e2278b24_2",
+            "turn": 0,
+            "hitId": 1453,
+            "start": 0,
+            "end": 555,
+            "bytes": 597,
+            "sha256": "24b413c063a5c85fd8e9a6e29bf873c156c9d4c986be83a10edd1116312f37c8"
+          },
+          "control": [
+            {
+              "sid": "answer_e2278b24_2",
+              "kind": "chunk",
+              "id": 1456,
+              "start": 960,
+              "end": 1344,
+              "bytes": 419,
+              "sha256": "053aec33ba52291896927157878ca9066b7c5775bb448ac31ea003bad5925094"
+            },
+            {
+              "sid": "answer_e2278b24_2",
+              "kind": "chunk",
+              "id": 1457,
+              "start": 1280,
+              "end": 1664,
+              "clipped": true,
+              "bytes": 177,
+              "sha256": "73941549b3a3a8915f5e70168cd65fb469434037b67730edde12abe25484bfbf"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": true,
+          "labels": [
+            "Master's GPA: 3.8",
+            "Undergraduate GPA: 3.86"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "5df0e8ef97988a260e79f6b92f81ccb6050d82901d5d02c97a1c9d451dd6239a",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1636
+          }
+        },
+        "S": {
+          "complete": true,
+          "labels": [
+            "Master's GPA: 3.8",
+            "Undergraduate GPA: 3.86"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "b9b492e099a418c3668cce1efb9e491205a47eaa8f5d9ecd94340b32d5444a6a",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": true,
+          "labels": [
+            "Master's GPA: 3.8",
+            "Undergraduate GPA: 3.86"
+          ],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "0f3541ee0f5cae1ea26908b47a3f56e693ac64b0b408644ba8feb0825a5f37c9",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "a96c20ee_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "privacyFiltered": 3,
+      "bytes": 6041,
+      "promptBytes": 6459,
+      "commonBytes": 5449,
+      "replacementBytes": 592,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_ef84b994_abs_1",
+            "turn": 0,
+            "hitId": 617,
+            "start": 0,
+            "end": 248,
+            "bytes": 294,
+            "sha256": "cd64cd97c9f04e6f713910f1c005523f20d78c4efddd7bab0abb90a5dbd5d7ad"
+          },
+          "control": [
+            {
+              "sid": "answer_ef84b994_abs_1",
+              "kind": "chunk",
+              "id": 616,
+              "start": 10560,
+              "end": 10944,
+              "clipped": true,
+              "bytes": 294,
+              "sha256": "f3354688ab09077d16ae1292aca55ed820daaa9d14981848b56eeabc9b213515"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "ultrachat_231397",
+            "turn": 6,
+            "hitId": 1611,
+            "start": 4091,
+            "end": 4346,
+            "bytes": 296,
+            "sha256": "e184b53f98df59dbc0b5b534371ed2341883a82538374700a53c7a6ad234007f"
+          },
+          "control": [
+            {
+              "sid": "ultrachat_231397",
+              "kind": "chunk",
+              "id": 1610,
+              "start": 4480,
+              "end": 4864,
+              "clipped": true,
+              "bytes": 296,
+              "sha256": "ff7d6135b1e7e0e3676a67ce59ca1180df44cbe4ad8162485a976142732477f3"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            1
+          ],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "c9f88668a540044d050ca510450537f863d56fb876eb8056aba30ba44d384100",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1481
+          }
+        },
+        "S": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0,
+            1
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "f99d4bae1b3da1049e3305447015d2e41cfcc80c09ded4791dd8bed36941db28",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            1
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "80628d6f0f610b52068cd87ecb0ece01fca5d1a971fc2a4ffbd1882be0eac770",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "f685340e_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "privacyFiltered": 0,
+      "bytes": 6212,
+      "promptBytes": 6613,
+      "commonBytes": 5842,
+      "replacementBytes": 370,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_25df025b_abs_1",
+            "turn": 6,
+            "hitId": 19,
+            "start": 4706,
+            "end": 4792,
+            "bytes": 132,
+            "sha256": "ddc7d430fd3306d6adfb0f447317bbb5e6ac9e8fc8da4d163d327e1b1f3879bc"
+          },
+          "control": [
+            {
+              "sid": "answer_25df025b_abs_1",
+              "kind": "chunk",
+              "id": 18,
+              "start": 5440,
+              "end": 5824,
+              "clipped": true,
+              "bytes": 132,
+              "sha256": "7972a41bcd1e459ac8708b97710c0563b7e4248bb517a59091aec2d0ef8ca3b2"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_25df025b_abs_2",
+            "turn": 10,
+            "hitId": 1507,
+            "start": 9396,
+            "end": 9585,
+            "bytes": 236,
+            "sha256": "9501014fccd06aee24e573a50ade92c8e7ab599fb1caf82b49efd9f48d81d9bd"
+          },
+          "control": [
+            {
+              "sid": "answer_25df025b_abs_2",
+              "kind": "chunk",
+              "id": 1508,
+              "start": 320,
+              "end": 704,
+              "clipped": true,
+              "bytes": 236,
+              "sha256": "6eafd84f62f4d3e1e31ded1f29d25a2dc27ce136fdd20c6f923505a67e1df009"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "04cf04b42a71a13ffbe73caee40de03c32608bcf5eb9a8d56ebacc6091385c70",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1634
+          }
+        },
+        "S": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 17,
+          "promptSHA256": "aedb187085ea69fbc2baa6cc35d40f928c5d3876a971a75b0702068dcdc96c6d",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 17,
+          "promptSHA256": "f232449b2c872423d249a08eea388a7ba3d6c4890e839f72a37cb2b4e36401fc",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "eeda8a6d_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "privacyFiltered": 0,
+      "bytes": 6290,
+      "promptBytes": 6669,
+      "commonBytes": 5729,
+      "replacementBytes": 561,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_3e5fea0e_abs_1",
+            "turn": 6,
+            "hitId": 864,
+            "start": 7889,
+            "end": 8097,
+            "bytes": 254,
+            "sha256": "2d137631b433b67dae75350928beb27b526f73b01c28634edf86de654f081464"
+          },
+          "control": [
+            {
+              "sid": "answer_3e5fea0e_abs_1",
+              "kind": "chunk",
+              "id": 863,
+              "start": 5120,
+              "end": 5504,
+              "clipped": true,
+              "bytes": 254,
+              "sha256": "d898ded5654654714c4d9221f0b6ebd1fd25b6a6a1e5c88af65a21f7e0d9573b"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_3e5fea0e_abs_2",
+            "turn": 6,
+            "hitId": 449,
+            "start": 7703,
+            "end": 7962,
+            "bytes": 305,
+            "sha256": "c5d78805063b6f35ed68b95eb7a2b76ec701edd4919ca956fc04e712b9819b27"
+          },
+          "control": [
+            {
+              "sid": "answer_3e5fea0e_abs_2",
+              "kind": "chunk",
+              "id": 448,
+              "start": 4480,
+              "end": 4864,
+              "clipped": true,
+              "bytes": 305,
+              "sha256": "dccf359afc7e09f892a609bc9277b94a141062d794a7b26e579f5b0f8f4bf6a5"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0,
+            1
+          ],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "eb74eec4ff359e4c946631d95b912514f9bdc0f8f4647bd64c556d55b8442b32",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1562
+          }
+        },
+        "S": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0,
+            1
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "f887fc5de6cbad9ffb32c05ba1b798b8e830ff94046317add484085bcbe271ac",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0,
+            1
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "b04e8a3c10e56be839e3ec6a9e32351eccb278197842405406d7c181ac6b80d6",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "60bf93ed_abs",
+      "group": "abstain",
+      "historicOk": true,
+      "privacyFiltered": 1,
+      "bytes": 6137,
+      "promptBytes": 6542,
+      "commonBytes": 5475,
+      "replacementBytes": 662,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "36d5bbde_1",
+            "turn": 10,
+            "hitId": 1326,
+            "start": 9239,
+            "end": 9640,
+            "bytes": 437,
+            "sha256": "b4048e680396ec5bf48cb934825d33b1aa9f116a69a4ec103498f7ff755f46fd"
+          },
+          "control": [
+            {
+              "sid": "36d5bbde_1",
+              "kind": "chunk",
+              "id": 1325,
+              "start": 8960,
+              "end": 9344,
+              "bytes": 412,
+              "sha256": "b222fb012dc1c2a3c606626073650afc57829ba24ea1083d5b046f57373ff1f7"
+            },
+            {
+              "sid": "36d5bbde_1",
+              "kind": "chunk",
+              "id": 1327,
+              "start": 9600,
+              "end": 9984,
+              "clipped": true,
+              "bytes": 24,
+              "sha256": "fad1601eefd52027add54cea4dd8278d587d8e843035fe13cdd279a6714d4d0c"
+            }
+          ]
+        },
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "ultrachat_168672",
+            "turn": 4,
+            "hitId": 1147,
+            "start": 3245,
+            "end": 3427,
+            "bytes": 223,
+            "sha256": "1f41b6f23f376405086e4bcc8c761953d30e22fe904f71d0efe5bf095d3bb702"
+          },
+          "control": [
+            {
+              "sid": "ultrachat_168672",
+              "kind": "chunk",
+              "id": 1146,
+              "start": 8960,
+              "end": 9344,
+              "clipped": true,
+              "bytes": 223,
+              "sha256": "84a7716f2f3398fc7c0bb2cf7fba96b9401b69a088346f20301d579bdab7149d"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "7c34184a12e8b39544a3b6c2bd143c44140ab3a75ae9795866a5bf6667d49d67",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": true,
+            "promptTokens": 1567
+          }
+        },
+        "S": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "5fdbc2354912a11af805d3e0ffdfc54107c271b06ad17fd5b2a512b1679070ec",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [],
+          "padding": 0,
+          "records": 17,
+          "promptSHA256": "8a119c1073966ceac34de26097455f855a699db45b9c7488770bb5ff7a544b85",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    },
+    {
+      "qid": "51c32626",
+      "group": "disputed",
+      "historicOk": false,
+      "privacyFiltered": 0,
+      "bytes": 6293,
+      "promptBytes": 6685,
+      "commonBytes": 5946,
+      "replacementBytes": 347,
+      "replaced": [
+        {
+          "source": {
+            "kind": "turn",
+            "sid": "answer_58820c75_2",
+            "turn": 2,
+            "hitId": 1458,
+            "start": 3189,
+            "end": 3493,
+            "bytes": 346,
+            "sha256": "466e21d5c05ae822f5e0c2ac62ce9fb39631e26d9593210b9acf585ee20798d6"
+          },
+          "control": [
+            {
+              "sid": "answer_58820c75_2",
+              "kind": "chunk",
+              "id": 1457,
+              "start": 2240,
+              "end": 2624,
+              "clipped": true,
+              "bytes": 346,
+              "sha256": "75548f35a8b2d87a3330758df4d811ec57fab4882054e9119b2a646b0b7ff93d"
+            }
+          ]
+        }
+      ],
+      "arms": {
+        "B": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 15,
+          "promptSHA256": "d9e7023d8b9da6a3116f6650241fc9d824b12654c9718cdeceea4be5e592ab31",
+          "model": {
+            "status": "exact-reader-cache",
+            "correct": false,
+            "promptTokens": 1512
+          }
+        },
+        "S": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "c58712cd1c26184195284450f97ce5ea070dafda8c8d19974bc04b3a7c2a6394",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        },
+        "N": {
+          "complete": null,
+          "labels": [],
+          "distractorIndexes": [
+            0
+          ],
+          "padding": 0,
+          "records": 16,
+          "promptSHA256": "91d7ed6ec559eb48656615112de504ad051095d2860ae21ae51fdb322a06055e",
+          "model": {
+            "status": "no-exact-reader-cache"
+          }
+        }
+      }
+    }
+  ]
+}

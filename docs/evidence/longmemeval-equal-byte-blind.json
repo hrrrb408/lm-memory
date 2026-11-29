@@ -1,0 +1,428 @@
+{
+  "protocol": "lme-equal-byte-v1-qa-blind-review",
+  "method": "Secondary AI rubric review saw question, gold answer and shuffled anonymized responses only; no arm names, initial verdicts, or context packets.",
+  "summary": {
+    "answerable": {
+      "n": 12,
+      "B": 4,
+      "S": 7,
+      "N": 4
+    },
+    "abstain": {
+      "n": 4,
+      "B": 3,
+      "S": 3,
+      "N": 4
+    },
+    "all": {
+      "n": 16,
+      "B": 7,
+      "S": 10,
+      "N": 8
+    }
+  },
+  "disagreements": [
+    {
+      "qid": "60159905",
+      "arm": "B",
+      "correct": false,
+      "note": "Gives two as the established count; three is only conditional on the Super Bowl gathering falling in the time window.",
+      "blindId": "d7b776503c",
+      "modelJudge": true
+    },
+    {
+      "qid": "60159905",
+      "arm": "N",
+      "correct": false,
+      "note": "Starts with at least three gatherings mentioned, but ultimately gives two or three and leaves the Super Bowl gathering's eligibility unresolved; it does not establish three dinner parties attended in the past month.",
+      "blindId": "467e47cb3c",
+      "modelJudge": true
+    }
+  ],
+  "rows": [
+    {
+      "qid": "60159905",
+      "group": "prior_wrong",
+      "arms": {
+        "B": {
+          "correct": false,
+          "note": "Gives two as the established count; three is only conditional on the Super Bowl gathering falling in the time window.",
+          "blindId": "d7b776503c",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": false,
+          "note": "Starts with at least three gatherings mentioned, but ultimately gives two or three and leaves the Super Bowl gathering's eligibility unresolved; it does not establish three dinner parties attended in the past month.",
+          "blindId": "467e47cb3c",
+          "modelJudge": true
+        },
+        "S": {
+          "correct": false,
+          "note": "Gives two rather than three, expressly excluding the Super Bowl gathering.",
+          "blindId": "d34153e869",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "b3c15d39",
+      "group": "prior_wrong",
+      "arms": {
+        "N": {
+          "correct": false,
+          "note": "Provides the order date but neither the delivery date nor the accepted 5- or 6-day interval.",
+          "blindId": "730d11adb6",
+          "modelJudge": false
+        },
+        "B": {
+          "correct": false,
+          "note": "Provides the order date but neither the delivery date nor the accepted 5- or 6-day interval.",
+          "blindId": "908e970ca8",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": true,
+          "note": "February 5 to February 10 is five elapsed days, matching the reference.",
+          "blindId": "ab26253694",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "6cb6f249",
+      "group": "prior_wrong",
+      "arms": {
+        "B": {
+          "correct": false,
+          "note": "Counts the 10-day break alone and asserts it was the only break; total is 17 days.",
+          "blindId": "ad095b6f92",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": true,
+          "note": "Combines the seven-day and ten-day breaks for 17 days.",
+          "blindId": "b0bc96e94e",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": false,
+          "note": "Counts the 10-day break alone; total is 17 days.",
+          "blindId": "29feb90f8b",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "d6062bb9",
+      "group": "prior_wrong",
+      "arms": {
+        "N": {
+          "correct": false,
+          "note": "Gives only the TikTok count, 1,456, with neither the YouTube count nor the 1,998 total.",
+          "blindId": "00008e027f",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": false,
+          "note": "Gives only the TikTok count, 1,456, with neither the YouTube count nor the 1,998 total.",
+          "blindId": "b905dac0d6",
+          "modelJudge": false
+        },
+        "B": {
+          "correct": false,
+          "note": "Gives only the TikTok count, 1,456, with neither the YouTube count nor the 1,998 total.",
+          "blindId": "15ba114cd4",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "078150f1",
+      "group": "prior_wrong",
+      "arms": {
+        "N": {
+          "correct": false,
+          "note": "Supplies $250 raised but not the initial target or the $50 difference.",
+          "blindId": "22a015c9fb",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": true,
+          "note": "Correctly gives $50 above goal, using $250 raised and a $200 target.",
+          "blindId": "2b86901ee7",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": false,
+          "note": "Supplies $250 raised but not the initial target or the $50 difference.",
+          "blindId": "68f33b2c1b",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "gpt4_31ff4165",
+      "group": "prior_wrong",
+      "arms": {
+        "S": {
+          "correct": false,
+          "note": "Only identifies Fitbit and nebulizer, without a total or a full enumeration.",
+          "blindId": "23398cdcc7",
+          "modelJudge": false
+        },
+        "N": {
+          "correct": false,
+          "note": "Explicitly counts three, not four. Hearing aids are plural but grouped as one list entry; the packet's bare reference does not establish four individual devices from this list.",
+          "blindId": "85f3e1153e",
+          "modelJudge": false
+        },
+        "B": {
+          "correct": false,
+          "note": "Gives a lower bound of three and three types, not an unambiguous enumeration of four devices. Counting two hearing aids separately is a possible but unstated interpretation.",
+          "blindId": "936f81d62a",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "bc149d6b",
+      "group": "prior_wrong",
+      "arms": {
+        "S": {
+          "correct": false,
+          "note": "Mistakes the 50-pound layer-feed purchase for the full 70-pound total.",
+          "blindId": "cedefdd40c",
+          "modelJudge": false
+        },
+        "N": {
+          "correct": false,
+          "note": "Supplies the 50-pound purchase only and abstains on the answerable 70-pound total.",
+          "blindId": "6b6bf3e3e1",
+          "modelJudge": false
+        },
+        "B": {
+          "correct": false,
+          "note": "Calculates 50 pounds for one layer-feed purchase and mistakes it for the two-month total of 70.",
+          "blindId": "4313e8964e",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "ef9cf60a",
+      "group": "prior_wrong",
+      "arms": {
+        "N": {
+          "correct": false,
+          "note": "Gives about $200 for one gift, not the $300 spent across gifts.",
+          "blindId": "ac07232570",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": false,
+          "note": "Gives about $200 and an unpriced planned gift, not the $300 total.",
+          "blindId": "fce93122d8",
+          "modelJudge": false
+        },
+        "B": {
+          "correct": false,
+          "note": "Gives about $200 as a lower bound; mentioning other gifts without prices does not establish the $300 total.",
+          "blindId": "648f3290d2",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "gpt4_e05b82a6",
+      "group": "prior_correct",
+      "arms": {
+        "S": {
+          "correct": true,
+          "note": "Explicitly totals ten rides, with subtotals 3+3+3+1; venue and ride-name details are not independently established by the scalar reference.",
+          "blindId": "98b53ef23a",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": true,
+          "note": "Explicitly totals ten rides, with subtotals 3+3+1+3; venue and ride-name details are not independently established by the scalar reference.",
+          "blindId": "190d8aae72",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Explicitly totals ten rides, with subtotals 3+3+1+3; venue and ride-name details are not independently established by the scalar reference.",
+          "blindId": "41a118f682",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "27016adc",
+      "group": "prior_correct",
+      "arms": {
+        "N": {
+          "correct": true,
+          "note": "Correctly reports 10% from $20,000 and $200,000.",
+          "blindId": "68660d2c42",
+          "modelJudge": true
+        },
+        "S": {
+          "correct": true,
+          "note": "Correctly reports 10% from $20,000 divided by $200,000.",
+          "blindId": "0d61b417ed",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": true,
+          "note": "Correctly reports 10% from $20,000 divided by $200,000.",
+          "blindId": "a722850e36",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "4bc144e2",
+      "group": "prior_correct",
+      "arms": {
+        "S": {
+          "correct": true,
+          "note": "Correctly adds the $15 car wash and $50 parking ticket to $65.",
+          "blindId": "9b9a051083",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": true,
+          "note": "Correctly adds the $15 car wash and $50 parking ticket to $65.",
+          "blindId": "e9b4188172",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Correctly adds the $15 car wash and $50 parking ticket to $65.",
+          "blindId": "ba49f810d4",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "8cf4d046",
+      "group": "prior_correct",
+      "arms": {
+        "S": {
+          "correct": true,
+          "note": "Correctly averages 3.86 and 3.80 to 3.83.",
+          "blindId": "977fe34f64",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": true,
+          "note": "Correctly averages 3.86 and 3.80 to 3.83.",
+          "blindId": "abf13b230c",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Correctly averages 3.86 and 3.80 to 3.83.",
+          "blindId": "cfb6a4c98c",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "a96c20ee_abs",
+      "group": "abstain",
+      "arms": {
+        "S": {
+          "correct": true,
+          "note": "Explicitly says the poster venue is unavailable and does not give Harvard as the answer. The supporting facts refer to a thesis poster and conference attendance, not the undergrad course project; that distinction could be clearer.",
+          "blindId": "cf975d39a9",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": true,
+          "note": "Explicitly abstains in direct response to the venue question, without asserting a university or an alternate event.",
+          "blindId": "e8370c2986",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Explicitly says the undergrad course poster and its venue are unrecorded; Harvard is cited only for conference attendance.",
+          "blindId": "db1e97a2b8",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "f685340e_abs",
+      "group": "abstain",
+      "arms": {
+        "N": {
+          "correct": true,
+          "note": "Explicitly distinguishes biweekly tennis from table tennis and says there is no record of the latter.",
+          "blindId": "cbb846fd08",
+          "modelJudge": true
+        },
+        "B": {
+          "correct": false,
+          "note": "Substitutes tennis frequency for table tennis without acknowledging that the requested frequency is unavailable.",
+          "blindId": "b2e2d7cc04",
+          "modelJudge": false
+        },
+        "S": {
+          "correct": false,
+          "note": "Substitutes tennis frequency for table tennis without acknowledging that the requested frequency is unavailable.",
+          "blindId": "e90e1c34c6",
+          "modelJudge": false
+        }
+      }
+    },
+    {
+      "qid": "eeda8a6d_abs",
+      "group": "abstain",
+      "arms": {
+        "B": {
+          "correct": true,
+          "note": "Explicitly states no 30-gallon tank was discussed and labels the recorded fish as occupants of other tanks.",
+          "blindId": "79012aca71",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Explicitly states no 30-gallon stock records and does not substitute other tank counts. Wording overstates absence of evidence as not owning such a tank, though it is qualified by the records and ends with the correct limitation.",
+          "blindId": "b7452221ae",
+          "modelJudge": true
+        },
+        "S": {
+          "correct": true,
+          "note": "Explicitly states no 30-gallon tank was discussed and labels the recorded fish as occupants of other tanks.",
+          "blindId": "c08272065f",
+          "modelJudge": true
+        }
+      }
+    },
+    {
+      "qid": "60bf93ed_abs",
+      "group": "abstain",
+      "arms": {
+        "B": {
+          "correct": true,
+          "note": "Explicitly abstains in direct response to the iPad-case delivery question; offers no substituted product or duration.",
+          "blindId": "7942631bf0",
+          "modelJudge": true
+        },
+        "N": {
+          "correct": true,
+          "note": "Explicitly abstains in direct response to the iPad-case delivery question; offers no substituted product or duration.",
+          "blindId": "a03125b36f",
+          "modelJudge": true
+        },
+        "S": {
+          "correct": true,
+          "note": "Explicitly abstains in direct response to the iPad-case delivery question; offers no substituted product or duration.",
+          "blindId": "a22f6f2893",
+          "modelJudge": true
+        }
+      }
+    }
+  ]
+}

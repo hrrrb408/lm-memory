@@ -1,0 +1,13 @@
+{
+  "pass": true,
+  "sourceSessions": 2,
+  "facts": 2,
+  "realMcpRoundTrips": 2,
+  "extractionProtocolRequests": 4,
+  "provenanceViaMcp": true,
+  "optedOutTextExcludedFromExtraction": true,
+  "extractLedgerSettled": true,
+  "postCommitHeadlessSIGKILL": true,
+  "coldRestartRecall": true,
+  "syntheticModelProvider": true
+}

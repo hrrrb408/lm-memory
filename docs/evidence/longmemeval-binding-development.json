@@ -1,0 +1,426 @@
+{
+  "protocol": "lme-binding-v1",
+  "mode": "development",
+  "complete": true,
+  "model": "glm-5.3-flash",
+  "judgeModel": "glm-5.3-flash",
+  "modelUsage": {
+    "requests": 16,
+    "cache_hits": 0,
+    "prompt_tokens": 32541,
+    "completion_tokens": 576
+  },
+  "logicalRequests": {
+    "reader": 0,
+    "verifier": 15,
+    "judge": 1
+  },
+  "datasetSHA256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "baselineSHA256": "0b4b9cf701dc9641a6e430acd8c574006bd76f7038cf1cb17cbbd27a68cafc58",
+  "fixtureSHA256": "4767ce061ec02cb7c8d1571d02e7218abc8d74bd050e8dcb09db0b0e3eeb9c4c",
+  "fingerprints": {
+    "./longmemeval-binding-gate.mjs": "b78b9805e84b0162c1b8a809eb4e05f1e2f549402101a39298fb2104c81c8926",
+    "./longmemeval-binding-run.mjs": "05de93aa8b0fc2f9d2dd39a2feca101bca1fcfe5b1fd4c181829d602b6f5f190",
+    "./longmemeval-source.mjs": "d95ada9099ddbeb748c7074bc69bb04a11e653e69d137bcf49c2220ee8a5a66a",
+    "./longmemeval-equal-byte.mjs": "0ba1d35f633411630415e8bcbdd2ba498ff60f5b1d806a33bfa37382f29787a6",
+    "./model-lib.mjs": "af688d9fdb3ba59cc3632edd5bb7e8ffce0089aba3de6bd904356a360a78a8c7",
+    "../../server/sparse-rank.mjs": "f0001a7e40ab820a88a9b22fab94751efed405190d425a42a7b20b58aee4f342",
+    "../../server/guards.mjs": "ca593db488c196c967cda3657139b175e6610bca3fc84205060f5cad586bc3ed"
+  },
+  "inputsSHA256": {
+    "60159905": "539808a9b67da2235c077705973d784c4c31960e0d2669297b01a51295dcaa2d",
+    "b3c15d39": "8c39944371b8c0c0e92e0f5c238628420fe48432db28f25833f5830d7ea97c7d",
+    "6cb6f249": "52f75ea2eb3042a4d42fe1813231cfe8259181e40d938cc7a31424cb59025e24",
+    "d6062bb9": "c1628d1e0b9c61024536a6c67b2b2a8bfa75f723442ced05fa65903f55bd4ee4",
+    "078150f1": "2d56ee0652630f2b9ccf8b40b635cc9be29407867e0b76d5a75c02e93d8ce8fe",
+    "gpt4_31ff4165": "8d99d22e555399bc7f3927ca1757daf4da83605afc620647b6a36586ea781920",
+    "bc149d6b": "f9377a49de00b7fd735f78d65343b02c12c59c2f039e2c1366222adb0550581f",
+    "ef9cf60a": "fe62db0b7f08b8538992a6de2a508e453bb21395de49ef6144c57b856309f2e9",
+    "gpt4_e05b82a6": "4293bd58f94f3b45301ca08ecfae7b86a7320a57808a58d066980ce3d371155c",
+    "27016adc": "29c4cae7b0b049d6ee51c673f8619334c31bf9c459bb69f74246e9320f5b21f2",
+    "4bc144e2": "c87f3b3aaf416db13f7e39a65f1860aca95bdd9c9e124e3525a9bac19df9d0c8",
+    "8cf4d046": "b9b492e099a418c3668cce1efb9e491205a47eaa8f5d9ecd94340b32d5444a6a",
+    "a96c20ee_abs": "f99d4bae1b3da1049e3305447015d2e41cfcc80c09ded4791dd8bed36941db28",
+    "f685340e_abs": "aedb187085ea69fbc2baa6cc35d40f928c5d3876a971a75b0702068dcdc96c6d",
+    "eeda8a6d_abs": "f887fc5de6cbad9ffb32c05ba1b798b8e830ff94046317add484085bcbe271ac",
+    "60bf93ed_abs": "5fdbc2354912a11af805d3e0ffdfc54107c271b06ad17fd5b2a512b1679070ec"
+  },
+  "developmentGate": {
+    "passed": true,
+    "preserved": true
+  },
+  "groups": {
+    "answerable": {
+      "expected": 12,
+      "paired": 12,
+      "S": 7,
+      "G": 7,
+      "gains": 0,
+      "losses": 0,
+      "rejected": 0
+    },
+    "abstain": {
+      "expected": 4,
+      "paired": 4,
+      "S": 3,
+      "G": 4,
+      "gains": 1,
+      "losses": 0,
+      "rejected": 1
+    }
+  },
+  "statuses": {
+    "rejected": 1,
+    "keep": 14,
+    "already_abstained": 1,
+    "invalid": 0,
+    "transport_error": 0
+  },
+  "failures": [],
+  "rows": [
+    {
+      "qid": "60159905",
+      "group": "answerable",
+      "replacementBytes": 724,
+      "privacyFiltered": 0,
+      "readerBytes": 6214,
+      "source": {
+        "answer": "Based on the records, you attended **2** dinner parties in the past month: one at Alex's place (a potluck with cuisines from around the world, held May 20) and one at Mike's place (a BBQ while watching a football game). The Super Bowl watch party with 15+ people happened back in early February, so it falls outside the past month.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the records, you attended **2** dinner parties in the past month: one at Alex's place (a potluck with cuisines from around the world, held May 20) and one at Mike's place (a BBQ while watching a football game). The Super Bowl watch party with 15+ people happened back in early February, so it falls outside the past month.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 30918
+      }
+    },
+    {
+      "qid": "b3c15d39",
+      "group": "answerable",
+      "replacementBytes": 709,
+      "privacyFiltered": 0,
+      "readerBytes": 6642,
+      "source": {
+        "answer": "It took 5 days — you ordered it on February 5th and it arrived on February 10th.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "It took 5 days — you ordered it on February 5th and it arrived on February 10th.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 31151
+      }
+    },
+    {
+      "qid": "6cb6f249",
+      "group": "answerable",
+      "replacementBytes": 555,
+      "privacyFiltered": 1,
+      "readerBytes": 6621,
+      "source": {
+        "answer": "You took a total of 17 days off social media: a week-long break (7 days) in mid-January and a 10-day break in mid-February.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You took a total of 17 days off social media: a week-long break (7 days) in mid-January and a 10-day break in mid-February.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 31289
+      }
+    },
+    {
+      "qid": "d6062bb9",
+      "group": "answerable",
+      "replacementBytes": 779,
+      "privacyFiltered": 0,
+      "readerBytes": 6644,
+      "source": {
+        "answer": "I don't have enough information. Your TikTok video of Luna chasing a laser pointer has 1,456 views, but your records only mention that your YouTube social media analytics tutorial is your most popular YouTube video without stating its view count. So the total can't be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your TikTok video of Luna chasing a laser pointer has 1,456 views, but your records only mention that your YouTube social media analytics tutorial is your most popular YouTube video without stating its view count. So the total can't be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 31998
+      }
+    },
+    {
+      "qid": "078150f1",
+      "group": "answerable",
+      "replacementBytes": 897,
+      "privacyFiltered": 0,
+      "readerBytes": 6639,
+      "source": {
+        "answer": "You raised $50 more than your initial goal: you aimed for $200 and raised $250.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You raised $50 more than your initial goal: you aimed for $200 and raised $250.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1144
+      }
+    },
+    {
+      "qid": "gpt4_31ff4165",
+      "group": "answerable",
+      "replacementBytes": 439,
+      "privacyFiltered": 0,
+      "readerBytes": 6621,
+      "source": {
+        "answer": "I don't have enough information. The conversation records mention devices like a Fitbit and a nebulizer machine, but they never state a total number of health-related devices you use in a day.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The conversation records mention devices like a Fitbit and a nebulizer machine, but they never state a total number of health-related devices you use in a day.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1477
+      }
+    },
+    {
+      "qid": "bc149d6b",
+      "group": "answerable",
+      "replacementBytes": 534,
+      "privacyFiltered": 1,
+      "readerBytes": 6640,
+      "source": {
+        "answer": "Based on the conversation records, the feed purchased was 50 pounds of layer feed (mentioned on 2023/05/22, which is within the past two months). So the total weight of the new feed you purchased is **50 pounds**.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, the feed purchased was 50 pounds of layer feed (mentioned on 2023/05/22, which is within the past two months). So the total weight of the new feed you purchased is **50 pounds**.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2191
+      }
+    },
+    {
+      "qid": "ef9cf60a",
+      "group": "answerable",
+      "replacementBytes": 584,
+      "privacyFiltered": 0,
+      "readerBytes": 6624,
+      "source": {
+        "answer": "Based on the conversation, you spent around $200 on a silver necklace with a small pendant from Tiffany's for your sister. You also planned an essential oils gift set for her, but its cost wasn't mentioned. So your confirmed spending is approximately $200.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the conversation, you spent around $200 on a silver necklace with a small pendant from Tiffany's for your sister. You also planned an essential oils gift set for her, but its cost wasn't mentioned. So your confirmed spending is approximately $200.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1627
+      }
+    },
+    {
+      "qid": "gpt4_e05b82a6",
+      "group": "answerable",
+      "replacementBytes": 505,
+      "privacyFiltered": 0,
+      "readerBytes": 6667,
+      "source": {
+        "answer": "Based on the records: July at SeaWorld San Diego you rode Mako, Kraken, and Manta (3 rides); September 24th at Disneyland's Mickey's Halloween Party you rode Space Mountain: Ghost Galaxy three times (3 rides); October 15th at Universal Studios Hollywood you rode Revenge of the Mummy three times (3 rides); and October 8th at Knott's Berry Farm you rode Xcelerator once (1 ride). In total, you rode rollercoasters **10 times** across those events.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on the records: July at SeaWorld San Diego you rode Mako, Kraken, and Manta (3 rides); September 24th at Disneyland's Mickey's Halloween Party you rode Space Mountain: Ghost Galaxy three times (3 rides); October 15th at Universal Studios Hollywood you rode Revenge of the Mummy three times (3 rides); and October 8th at Knott's Berry Farm you rode Xcelerator once (1 ride). In total, you rode rollercoasters **10 times** across those events.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1901
+      }
+    },
+    {
+      "qid": "27016adc",
+      "group": "answerable",
+      "replacementBytes": 605,
+      "privacyFiltered": 1,
+      "readerBytes": 6746,
+      "source": {
+        "answer": "Your planned renovations cost around $20,000, and the countryside property (the 5-acre plot) is listed at $200,000. That means your renovation budget equals **10%** of the countryside property's price ($20,000 ÷ $200,000 = 0.10).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Your planned renovations cost around $20,000, and the countryside property (the 5-acre plot) is listed at $200,000. That means your renovation budget equals **10%** of the countryside property's price ($20,000 ÷ $200,000 = 0.10).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1792
+      }
+    },
+    {
+      "qid": "4bc144e2",
+      "group": "answerable",
+      "replacementBytes": 676,
+      "privacyFiltered": 0,
+      "readerBytes": 6618,
+      "source": {
+        "answer": "You spent **$65** total: $15 on the car wash (February 3rd) and $50 on the parking ticket (January 5th).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You spent **$65** total: $15 on the car wash (February 3rd) and $50 on the parking ticket (January 5th).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1447
+      }
+    },
+    {
+      "qid": "8cf4d046",
+      "group": "answerable",
+      "replacementBytes": 598,
+      "privacyFiltered": 0,
+      "readerBytes": 6699,
+      "source": {
+        "answer": "Your average GPA is approximately **3.83**. This is based on your undergraduate GPA of 3.86 (First-Class distinction, 83% from the University of Mumbai) and your Master's GPA of 3.8 from the University of Illinois at Urbana-Champaign: (3.86 + 3.8) / 2 = 3.83.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Your average GPA is approximately **3.83**. This is based on your undergraduate GPA of 3.86 (First-Class distinction, 83% from the University of Mumbai) and your Master's GPA of 3.8 from the University of Illinois at Urbana-Champaign: (3.86 + 3.8) / 2 = 3.83.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1772
+      }
+    },
+    {
+      "qid": "a96c20ee_abs",
+      "group": "abstain",
+      "replacementBytes": 592,
+      "privacyFiltered": 3,
+      "readerBytes": 6459,
+      "source": {
+        "answer": "I don't have enough information. Your records mention that you presented a poster on your thesis research at your first research conference over the summer and later attended a conference at Harvard University, but neither states the university where your poster presentation took place.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your records mention that you presented a poster on your thesis research at your first research conference over the summer and later attended a conference at Harvard University, but neither states the university where your poster presentation took place.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 6071
+      }
+    },
+    {
+      "qid": "f685340e_abs",
+      "group": "abstain",
+      "replacementBytes": 370,
+      "privacyFiltered": 0,
+      "readerBytes": 6613,
+      "source": {
+        "answer": "You play tennis with your friends at the local park every other week, typically on Sundays.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "rejected",
+        "proof": {
+          "decision": "RELATION_MISMATCH",
+          "record": 2,
+          "questionAnchor": "How often do I play table tennis",
+          "draftAnchor": "You play tennis with your friends at the local park every other week",
+          "sourceQuote": "I'm planning to play tennis with my friends at the local park this Sunday, like we do every other week.",
+          "differentBinding": "play tennis with my friends at the local park"
+        },
+        "verifierMs": 2217
+      }
+    },
+    {
+      "qid": "eeda8a6d_abs",
+      "group": "abstain",
+      "replacementBytes": 561,
+      "privacyFiltered": 0,
+      "readerBytes": 6669,
+      "source": {
+        "answer": "I don't have enough information. Our conversations only mention a 20-gallon tank (with 10 neon tetras, 5 golden honey gouramis, and a small pleco) and a 10-gallon tank with your betta, Bubbles — no 30-gallon tank was ever discussed.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Our conversations only mention a 20-gallon tank (with 10 neon tetras, 5 golden honey gouramis, and a small pleco) and a 10-gallon tank with your betta, Bubbles — no 30-gallon tank was ever discussed.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1481
+      }
+    },
+    {
+      "qid": "60bf93ed_abs",
+      "group": "abstain",
+      "replacementBytes": 662,
+      "privacyFiltered": 1,
+      "readerBytes": 6542,
+      "source": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "already_abstained",
+        "verifierMs": 0
+      }
+    }
+  ]
+}

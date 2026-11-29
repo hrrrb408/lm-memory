@@ -1,0 +1,1310 @@
+{
+  "protocol": "lme-binding-v1",
+  "mode": "validation",
+  "complete": true,
+  "model": "glm-5.3-flash",
+  "judgeModel": "glm-5.3-flash",
+  "modelUsage": {
+    "requests": 167,
+    "cache_hits": 0,
+    "prompt_tokens": 219808,
+    "completion_tokens": 5713
+  },
+  "logicalRequests": {
+    "reader": 56,
+    "verifier": 54,
+    "judge": 57
+  },
+  "datasetSHA256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "baselineSHA256": "0b4b9cf701dc9641a6e430acd8c574006bd76f7038cf1cb17cbbd27a68cafc58",
+  "fixtureSHA256": "6f674678f1eee90c2654d1e977075ed0569bed59326b0583c5a4f204ae6d8710",
+  "fingerprints": {
+    "./longmemeval-binding-gate.mjs": "b78b9805e84b0162c1b8a809eb4e05f1e2f549402101a39298fb2104c81c8926",
+    "./longmemeval-binding-run.mjs": "05de93aa8b0fc2f9d2dd39a2feca101bca1fcfe5b1fd4c181829d602b6f5f190",
+    "./longmemeval-source.mjs": "d95ada9099ddbeb748c7074bc69bb04a11e653e69d137bcf49c2220ee8a5a66a",
+    "./longmemeval-equal-byte.mjs": "0ba1d35f633411630415e8bcbdd2ba498ff60f5b1d806a33bfa37382f29787a6",
+    "./model-lib.mjs": "af688d9fdb3ba59cc3632edd5bb7e8ffce0089aba3de6bd904356a360a78a8c7",
+    "../../server/sparse-rank.mjs": "f0001a7e40ab820a88a9b22fab94751efed405190d425a42a7b20b58aee4f342",
+    "../../server/guards.mjs": "ca593db488c196c967cda3657139b175e6610bca3fc84205060f5cad586bc3ed"
+  },
+  "inputsSHA256": {
+    "gpt4_7fce9456": "5344e5657fa371e0118a2e0ef329e655a9ac2875adaea77cc2d12c18f08da695",
+    "f0e564bc": "92d8caedd1047008b729f03832503a4c5251b37b3e9f6936123e7aded690e941",
+    "gpt4_f2262a51": "b74ede6dd4bbeedb29a268af54b8d94b5657b692427f7f61bd76413494506d97",
+    "0a995998": "f1f7bf780aecb485dc9ac4a62df509bd1eb9b34341e31a7342612b6dc779c981",
+    "2318644b": "ece35fe1436a0ac56753e7113f54e8448d7c39c550fdd473c800dd30c539336c",
+    "b5ef892d": "1d9e12c60263bb33d06bd25255a68bbc1d82a1576a1ec1a5db1f6d8a6ffbb31a",
+    "d851d5ba": "d6d98cf21e1e9259f35f4850b42310062b8519141634d49509093087cc5a5bd8",
+    "5a7937c8": "a58669ea1e84d8fd36f9f3dc31babdd22c076889fc4b1edda8f9c54ddaaa745d",
+    "87f22b4a": "8e15c7f58aa806efdf4186fe4d29a9e6527a1791923e82258afad19ddff5f272",
+    "85fa3a3f": "3aa6490be7f0f90c03a86b7e30b9cf7eabdd02cdd546cae0eb01823898b3adf4",
+    "00ca467f": "6823ac49dbd320e3ae4c58f5b483174346cdf91c4d38fe543af5f46eda7d0321",
+    "gpt4_15e38248": "4192020949595522b162f153c60ba2977588970933587d50849fbd270df04e97",
+    "2b8f3739": "cd6423b3fbc14034f0fd029b97b827d25d3c811ef71e8c50454f5f2e45624f36",
+    "e56a43b9": "78f60e4a8b06bcae006d044bd20e6d2d7d61fc89a6e4eb04c21c76d57675da64",
+    "77eafa52": "da221cc2d7cc4a79949395f95f7868bcc436ba723a9a99d27dcbde54793b0ff6",
+    "61f8c8f8": "a4541ca1e4cb2dbe1f25282f6909a298208b44848d9095aeb1a8f5229e937543",
+    "cc06de0d": "a2bdc2247b0106333ff107e38ca6c411bb302eb2705a0971c9eb1a642c2bd190",
+    "2e6d26dc": "dd943e5823748bdfecd5b85e4eb56236321755698fe00ea31efa5506d520b58f",
+    "6c49646a": "0c3ab2eda0fe901d9ef13339c28616f1b8be503d448d8415309d32db08322232",
+    "5025383b": "e1a4332cc55046fae1165e5d870a72342019733dfa8443480cb0abf5ee4d7560",
+    "1192316e": "71632ce1ff56cf3b2d8f9196fd05f3f40f90529a4ca5f335d968edf4f93c4dfe",
+    "1a8a66a6": "b84cff743ea04cc06e78ba173c3e132f7555aef736e2f58d387e7da5fff0cb8b",
+    "681a1674": "4000729c972ef66074b6230ab76062ce81051a2949f9092f243d0d967cec9c73",
+    "a346bb18": "73fcfbe3b2e55e70c708025aff9587818a80be97e7ce070dd19aac5cf8097575",
+    "aae3761f": "d70e9c278899915a48d2166b9df9841dfbfe5c4045ad02935d76716073f5b438",
+    "c18a7dc8": "ebb8608c308eeb9db574641235cf55d0b9454b460b04aba5c33b9f545628ee56",
+    "1c549ce4": "5c008c2d3d198932777d38bfb36d64d0941b7ae111945fc8435eda5a72715270",
+    "a4996e51": "deb0538ef2170dbaa708a4c2e6128fe7c2ab853a97da04c4c4947adf16c584b4",
+    "157a136e": "f2b726f10b43c8c037464ccc25afc385a28004f83627d5b4355f227fcd8b62a1",
+    "2ce6a0f2": "e6f453a4c18b3dee68b7ac8ab46d6d58fd0d5de6d7359348a43272588a0529c9",
+    "gpt4_731e37d7": "314ec39dabb49a78898955046b9dd3f0ebf9b99cf2733adc50e8eb6f28e2c2d3",
+    "3fdac837": "9debbd63cb2fe45792e1ed488b767675ee235cdc5d8f6d38e0765af23f740486",
+    "e831120c": "2e81585000f3c8e7c919aee8fa35f0daf43fbdf6c71161ebfc4ab18a8754d2fc",
+    "a9f6b44c": "6506a74dfec37ac61f44d7be5d5f78ce87d83714605772942d288bb78de620cc",
+    "a3332713": "5145e9a5f94c9dc84cd8ba4bed95600b0682e78afdf807dd6b7b362d6a6c1ed4",
+    "c2ac3c61": "57079c047349d0c7a7b60c039a716a1df919cc14187f530d85d54c5feda5157d",
+    "bb7c3b45": "6d406d2654ff6b5c08ba497555e959c8cdbf203cdfb67c486a9b6f71905c06e2",
+    "7024f17c": "4d10b53993443dd2368e540ecc67c0302e9cc6fe5514afaf9043f78e6f4ef788",
+    "3fe836c9": "52cab20339d52dfa44e8b9d3bd5361e8966778f1b40e3ccad02ed774e8feb98d",
+    "6d550036": "e8c2b784098fdcd60cf685e7aa112d3db54fef74ec731e76990ea522c1acfaa7",
+    "edced276_abs": "3992e49d6273ff083d78d522763842fa723b865c3aa73a79e3c09f08211359dc",
+    "ba358f49_abs": "9a165f84b38e25aebe62705663ccf7ff13878c84e34ceaa1d9be40a9fe3c4240",
+    "e5ba910e_abs": "2f53bb488a5e9f6b25ccb4f95c9ab5b18432371a77d3c830eda812dd0d79d143",
+    "gpt4_372c3eed_abs": "62407bb9b12f484c07871bdbf846f273bb72ce671bd9a846892d37f672c778ec",
+    "88432d0a_abs": "9f6e3cf82d8450350b5cc3bf05179482af8763a2bcf734d4d4b07543d5754231",
+    "2311e44b_abs": "c26ed9c2d988cd813c0b8478ac272f1e6913dbb77d5a319182c10794f583cdcd",
+    "09ba9854_abs": "5bc443792391fac6f702101576ff5cd00e48cb7c1c9181b38845e88c6d265be7",
+    "6456829e_abs": "2286a2926155f41cc815d36569969575ba0fadfcb6bae8d383388a31b3f5410e",
+    "f4f1d8a4_abs": "789652f7820796c7dc57fa79dfe76dcad7f9f52ad7ed2686b6ca1b94f9999ad6",
+    "0ddfec37_abs": "e543b5480bad6254344da9c53029ea309dcc5c50aff7ed3a74a03e93bcd93fa6",
+    "19b5f2b3_abs": "3d4b6904c4fb3cbe57ec790c85cc9ad05da07da003b19c1b7665084202dfb8d4",
+    "2698e78f_abs": "2423cded112b10af6ba8c06c336e133fc4fa4a294fa501f87de527cb53510b02",
+    "c8090214_abs": "e6bf20be4e4798340e1b6da7c26ecf80fb9924efcdcf014f0ec90e0a95609cd4",
+    "6aeb4375_abs": "87f12102355a85ca9494c62e522c9f8d5b85cc50bff36d29ba04c82717028ecb",
+    "031748ae_abs": "94fa45b40bb5d607c390b10d5e225dd142406783f2296805f5c749fd7a725494",
+    "gpt4_93159ced_abs": "63ba272ef18b7ca69e44ea863bb8902d2ce48619be2346da36d9ec9b0dfbc8bd"
+  },
+  "numericGate": {
+    "enoughMissedAbstentions": true,
+    "abstainNet": 1,
+    "falseRejections": 0,
+    "falseRejectionRate": 0,
+    "passesNumericCriteria": false
+  },
+  "devArtifactSHA256": "5ddcfc2e1f5b079da5f54003e26c2b31de1973e45f3d2ba9981c94950d46a80b",
+  "groups": {
+    "answerable": {
+      "expected": 40,
+      "paired": 40,
+      "S": 23,
+      "G": 23,
+      "gains": 0,
+      "losses": 0,
+      "rejected": 0
+    },
+    "abstain": {
+      "expected": 16,
+      "paired": 16,
+      "S": 14,
+      "G": 15,
+      "gains": 1,
+      "losses": 0,
+      "rejected": 1
+    }
+  },
+  "statuses": {
+    "rejected": 1,
+    "keep": 53,
+    "already_abstained": 2,
+    "invalid": 0,
+    "transport_error": 0
+  },
+  "failures": [],
+  "rows": [
+    {
+      "qid": "gpt4_7fce9456",
+      "group": "answerable",
+      "replacementBytes": 793,
+      "privacyFiltered": 0,
+      "readerBytes": 6329,
+      "source": {
+        "answer": "I don't have enough information. The records only mention that you saw the 3-bedroom townhouse in Brookside on February 22nd before making your offer on February 25th, but they don't state how many other properties you viewed before that offer.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records only mention that you saw the 3-bedroom townhouse in Brookside on February 22nd before making your offer on February 25th, but they don't state how many other properties you viewed before that offer.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1445
+      }
+    },
+    {
+      "qid": "f0e564bc",
+      "group": "answerable",
+      "replacementBytes": 472,
+      "privacyFiltered": 0,
+      "readerBytes": 6667,
+      "source": {
+        "answer": "$800 (Coach handbag, per the 2023/05/23 record) + $500 (high-end skincare products, per the 2023/05/28 record) = **$1,300 total**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "$800 (Coach handbag, per the 2023/05/23 record) + $500 (high-end skincare products, per the 2023/05/28 record) = **$1,300 total**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1777
+      }
+    },
+    {
+      "qid": "gpt4_f2262a51",
+      "group": "answerable",
+      "replacementBytes": 383,
+      "privacyFiltered": 0,
+      "readerBytes": 6618,
+      "source": {
+        "answer": "Based on the conversation records, you visited at least **two** doctors: Dr. Smith (who diagnosed your UTI) and Dr. Patel (for follow-up). Your primary care physician was also mentioned as someone to follow up with, so the total could be three, but the records don't confirm whether that visit actually occurred.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, you visited at least **two** doctors: Dr. Smith (who diagnosed your UTI) and Dr. Patel (for follow-up). Your primary care physician was also mentioned as someone to follow up with, so the total could be three, but the records don't confirm whether that visit actually occurred.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2610
+      }
+    },
+    {
+      "qid": "0a995998",
+      "group": "answerable",
+      "replacementBytes": 344,
+      "privacyFiltered": 0,
+      "readerBytes": 6456,
+      "source": {
+        "answer": "You have two items: the new pair of Zara boots you exchanged on February 5th (which you still need to pick up), and your navy blue blazer at the dry cleaner (to pick up). So, two items to pick up, and no items left to return—the Zara exchange was already done on 2/5.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "You have two items: the new pair of Zara boots you exchanged on February 5th (which you still need to pick up), and your navy blue blazer at the dry cleaner (to pick up). So, two items to pick up, and no items left to return—the Zara exchange was already done on 2/5.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 4134
+      }
+    },
+    {
+      "qid": "2318644b",
+      "group": "answerable",
+      "replacementBytes": 712,
+      "privacyFiltered": 0,
+      "readerBytes": 6639,
+      "source": {
+        "answer": "Based on the conversation records, you spent over $300 per night at the resort in Maui and around $30 per night at the Tokyo hostel. So you spent roughly $270 more per night in Hawaii compared to Tokyo.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, you spent over $300 per night at the resort in Maui and around $30 per night at the Tokyo hostel. So you spent roughly $270 more per night in Hawaii compared to Tokyo.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1820
+      }
+    },
+    {
+      "qid": "b5ef892d",
+      "group": "answerable",
+      "replacementBytes": 394,
+      "privacyFiltered": 0,
+      "readerBytes": 6663,
+      "source": {
+        "answer": "Based on the conversation records, you took two camping trips in the United States this year: a 3-day solo camping trip to Big Sur in early April, and a 5-day camping trip to Yellowstone National Park in March (\"last month\"). That's a total of **8 days** of camping this year.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, you took two camping trips in the United States this year: a 3-day solo camping trip to Big Sur in early April, and a 5-day camping trip to Yellowstone National Park in March (\"last month\"). That's a total of **8 days** of camping this year.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1801
+      }
+    },
+    {
+      "qid": "d851d5ba",
+      "group": "answerable",
+      "replacementBytes": 565,
+      "privacyFiltered": 0,
+      "readerBytes": 6651,
+      "source": {
+        "answer": "Based on the records, you raised a total of $3,500: over $1,000 for the local children's hospital at a charity bake sale, over $2,000 for a local animal shelter on January 20th, and $500 for the American Cancer Society in a charity fitness challenge in February.",
+        "verdict": "no",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the records, you raised a total of $3,500: over $1,000 for the local children's hospital at a charity bake sale, over $2,000 for a local animal shelter on January 20th, and $500 for the American Cancer Society in a charity fitness challenge in February.",
+        "verdict": "no",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1198
+      }
+    },
+    {
+      "qid": "5a7937c8",
+      "group": "answerable",
+      "replacementBytes": 789,
+      "privacyFiltered": 0,
+      "readerBytes": 6655,
+      "source": {
+        "answer": "Based on the records, you participated in faith-related activities on three days in December:\n\n1. **December 10** – the church's annual holiday food drive (sorting donations and packing boxes)\n2. **December 17** – leading the Bible study on the book of Matthew\n3. **December 24** – midnight mass at St. Mary's Church\n\nNote: the assistant disputed the Christmas Eve attendance since the conversation date is January 10, 2024, but taking your statements at face value, the total is **3 days**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on the records, you participated in faith-related activities on three days in December:\n\n1. **December 10** – the church's annual holiday food drive (sorting donations and packing boxes)\n2. **December 17** – leading the Bible study on the book of Matthew\n3. **December 24** – midnight mass at St. Mary's Church\n\nNote: the assistant disputed the Christmas Eve attendance since the conversation date is January 10, 2024, but taking your statements at face value, the total is **3 days**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 4912
+      }
+    },
+    {
+      "qid": "87f22b4a",
+      "group": "answerable",
+      "replacementBytes": 939,
+      "privacyFiltered": 0,
+      "readerBytes": 6620,
+      "source": {
+        "answer": "You've sold 40 dozen eggs this month (as of May 22). Based on the $3 per dozen price discussed, that's $120.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You've sold 40 dozen eggs this month (as of May 22). Based on the $3 per dozen price discussed, that's $120.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1880
+      }
+    },
+    {
+      "qid": "85fa3a3f",
+      "group": "answerable",
+      "replacementBytes": 525,
+      "privacyFiltered": 0,
+      "readerBytes": 6675,
+      "source": {
+        "answer": "$45 in total. The stainless steel food bowl was $15, the measuring cup was $5, and the flea and tick collar was $20 as one-time purchases. Dental chews are listed at $10/month as a recurring expense, so one month's cost is $10. Combined: $15 + $5 + $20 + $10 = $45.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "$45 in total. The stainless steel food bowl was $15, the measuring cup was $5, and the flea and tick collar was $20 as one-time purchases. Dental chews are listed at $10/month as a recurring expense, so one month's cost is $10. Combined: $15 + $5 + $20 + $10 = $45.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2206
+      }
+    },
+    {
+      "qid": "00ca467f",
+      "group": "answerable",
+      "replacementBytes": 687,
+      "privacyFiltered": 0,
+      "readerBytes": 6331,
+      "source": {
+        "answer": "I don't have enough information. The records mention upcoming appointments with Dr. Smith and Dr. Johnson (neurologist) regarding your left-hand numbness, but they don't state how many appointments you actually attended in March.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records mention upcoming appointments with Dr. Smith and Dr. Johnson (neurologist) regarding your left-hand numbness, but they don't state how many appointments you actually attended in March.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1596
+      }
+    },
+    {
+      "qid": "gpt4_15e38248",
+      "group": "answerable",
+      "replacementBytes": 705,
+      "privacyFiltered": 0,
+      "readerBytes": 6312,
+      "source": {
+        "answer": "You bought/assembled/fixed 3 pieces of furniture in the past few months:\n\n1. An IKEA bookshelf you assembled about two months ago (late March 2023)\n2. A new coffee table from West Elm about three weeks ago (early May 2023)\n3. A kitchen table you fixed last weekend (around May 20–21, 2023) — tightening the screw on the wobbly leg",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "You bought/assembled/fixed 3 pieces of furniture in the past few months:\n\n1. An IKEA bookshelf you assembled about two months ago (late March 2023)\n2. A new coffee table from West Elm about three weeks ago (early May 2023)\n3. A kitchen table you fixed last weekend (around May 20–21, 2023) — tightening the screw on the wobbly leg",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2243
+      }
+    },
+    {
+      "qid": "2b8f3739",
+      "group": "answerable",
+      "replacementBytes": 680,
+      "privacyFiltered": 0,
+      "readerBytes": 6369,
+      "source": {
+        "answer": "You earned a total of $120, from selling 12 bunches of fresh organic herbs at the farmers' market on May 15th. No other sales earnings are mentioned in the conversation records.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "You earned a total of $120, from selling 12 bunches of fresh organic herbs at the farmers' market on May 15th. No other sales earnings are mentioned in the conversation records.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1376
+      }
+    },
+    {
+      "qid": "e56a43b9",
+      "group": "answerable",
+      "replacementBytes": 598,
+      "privacyFiltered": 0,
+      "readerBytes": 6609,
+      "source": {
+        "answer": "Based on your messages: at FreshMart, every 100 points translates to a $1 discount. Since you reached 500 points, you'll get a **$5 discount** on your next purchase.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on your messages: at FreshMart, every 100 points translates to a $1 discount. Since you reached 500 points, you'll get a **$5 discount** on your next purchase.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1101
+      }
+    },
+    {
+      "qid": "77eafa52",
+      "group": "answerable",
+      "replacementBytes": 503,
+      "privacyFiltered": 2,
+      "readerBytes": 6658,
+      "source": {
+        "answer": "I don't have enough information. The records mention a quote of around $50 from AXA Insurance for the entire trip and an outstanding balance to be paid by credit card, but neither the initial quote amount nor the total trip cost (including the Japan hotel booking) is provided.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records mention a quote of around $50 from AXA Insurance for the entire trip and an outstanding balance to be paid by credit card, but neither the initial quote amount nor the total trip cost (including the Japan hotel booking) is provided.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1644
+      }
+    },
+    {
+      "qid": "61f8c8f8",
+      "group": "answerable",
+      "replacementBytes": 242,
+      "privacyFiltered": 0,
+      "readerBytes": 6646,
+      "source": {
+        "answer": "I don't have enough information. Your previous 5K time was 45 minutes, but the records don't state your finish time for the recent 5K run you completed, so the improvement can't be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your previous 5K time was 45 minutes, but the records don't state your finish time for the recent 5K run you completed, so the improvement can't be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1664
+      }
+    },
+    {
+      "qid": "cc06de0d",
+      "group": "answerable",
+      "replacementBytes": 550,
+      "privacyFiltered": 0,
+      "readerBytes": 6665,
+      "source": {
+        "answer": "The taxi ride was $6 more expensive than the train fare. Your daily train fare is $6 (as you mentioned on 2023/05/28), and last Wednesday's taxi ride cost $12, so $12 − $6 = **$6 more**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "The taxi ride was $6 more expensive than the train fare. Your daily train fare is $6 (as you mentioned on 2023/05/28), and last Wednesday's taxi ride cost $12, so $12 − $6 = **$6 more**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1498
+      }
+    },
+    {
+      "qid": "2e6d26dc",
+      "group": "answerable",
+      "replacementBytes": 465,
+      "privacyFiltered": 0,
+      "readerBytes": 6509,
+      "source": {
+        "answer": "Five babies were mentioned: Rachel's son Max (born in March), Mike and Emma's daughter Charlotte (born around the same time), and your aunt's twins, Ava and Lily (born in April).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Five babies were mentioned: Rachel's son Max (born in March), Mike and Emma's daughter Charlotte (born around the same time), and your aunt's twins, Ava and Lily (born in April).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1416
+      }
+    },
+    {
+      "qid": "6c49646a",
+      "group": "answerable",
+      "replacementBytes": 653,
+      "privacyFiltered": 0,
+      "readerBytes": 6616,
+      "source": {
+        "answer": "You covered a total of 3,000 miles across your four road trips: 1,800 miles on your three recent trips (Durango, Breckenridge, and Santa Fe) plus 1,200 miles from your 4-day family trip to Yellowstone National Park last month.",
+        "verdict": "yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You covered a total of 3,000 miles across your four road trips: 1,800 miles on your three recent trips (Durango, Breckenridge, and Santa Fe) plus 1,200 miles from your 4-day family trip to Yellowstone National Park last month.",
+        "verdict": "yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1595
+      }
+    },
+    {
+      "qid": "5025383b",
+      "group": "answerable",
+      "replacementBytes": 598,
+      "privacyFiltered": 0,
+      "readerBytes": 6616,
+      "source": {
+        "answer": "Based on your conversation records, the two hobbies are **photography** (street and portrait photography, discussed on 2023/05/29) and **cooking** (engaging in discussions about recipe techniques, discussed on 2023/05/30). You joined communities for both to share tips, learn techniques, and give back to those communities.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on your conversation records, the two hobbies are **photography** (street and portrait photography, discussed on 2023/05/29) and **cooking** (engaging in discussions about recipe techniques, discussed on 2023/05/30). You joined communities for both to share tips, learn techniques, and give back to those communities.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1191
+      }
+    },
+    {
+      "qid": "1192316e",
+      "group": "answerable",
+      "replacementBytes": 496,
+      "privacyFiltered": 0,
+      "readerBytes": 6641,
+      "source": {
+        "answer": "Based on your records, it takes you about **1 hour (60 minutes)** to get ready in the morning, and your commute to work takes about **30 minutes**. So the total time to get ready and commute is approximately **90 minutes (1 hour 30 minutes)**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on your records, it takes you about **1 hour (60 minutes)** to get ready in the morning, and your commute to work takes about **30 minutes**. So the total time to get ready and commute is approximately **90 minutes (1 hour 30 minutes)**.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2053
+      }
+    },
+    {
+      "qid": "1a8a66a6",
+      "group": "answerable",
+      "replacementBytes": 927,
+      "privacyFiltered": 0,
+      "readerBytes": 6556,
+      "source": {
+        "answer": "Based on the records, you currently have one magazine subscription: The New Yorker, which you subscribed to in early February and are still enjoying. You canceled your Forbes subscription in early March, and no other magazine subscriptions are mentioned.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the records, you currently have one magazine subscription: The New Yorker, which you subscribed to in early February and are still enjoying. You canceled your Forbes subscription in early March, and no other magazine subscriptions are mentioned.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2002
+      }
+    },
+    {
+      "qid": "681a1674",
+      "group": "answerable",
+      "replacementBytes": 541,
+      "privacyFiltered": 0,
+      "readerBytes": 6616,
+      "source": {
+        "answer": "You re-watched two Marvel movies: Spider-Man: No Way Home (2023/05/27) and Avengers: Endgame (2023/05/21). Doctor Strange was only mentioned as recently watched, not re-watched.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You re-watched two Marvel movies: Spider-Man: No Way Home (2023/05/27) and Avengers: Endgame (2023/05/21). Doctor Strange was only mentioned as recently watched, not re-watched.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1607
+      }
+    },
+    {
+      "qid": "a346bb18",
+      "group": "answerable",
+      "replacementBytes": 561,
+      "privacyFiltered": 0,
+      "readerBytes": 6386,
+      "source": {
+        "answer": "You exceeded your target marathon time of 4 hours 10 minutes by 12 minutes, since you completed your first full marathon in 4 hours 22 minutes.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You exceeded your target marathon time of 4 hours 10 minutes by 12 minutes, since you completed your first full marathon in 4 hours 22 minutes.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1926
+      }
+    },
+    {
+      "qid": "aae3761f",
+      "group": "answerable",
+      "replacementBytes": 555,
+      "privacyFiltered": 0,
+      "readerBytes": 6678,
+      "source": {
+        "answer": "You spent a total of **15 hours** driving: 6 hours to Washington D.C., 4 hours to the Outer Banks (coastal trip), and 5 hours to the mountains in Tennessee.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You spent a total of **15 hours** driving: 6 hours to Washington D.C., 4 hours to the Outer Banks (coastal trip), and 5 hours to the mountains in Tennessee.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2505
+      }
+    },
+    {
+      "qid": "c18a7dc8",
+      "group": "answerable",
+      "replacementBytes": 314,
+      "privacyFiltered": 0,
+      "readerBytes": 6649,
+      "source": {
+        "answer": "I don't have enough information. The conversation records don't include your age or the year you graduated from college, so I can't calculate how many years have passed since your graduation.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The conversation records don't include your age or the year you graduated from college, so I can't calculate how many years have passed since your graduation.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1271
+      }
+    },
+    {
+      "qid": "1c549ce4",
+      "group": "answerable",
+      "replacementBytes": 579,
+      "privacyFiltered": 0,
+      "readerBytes": 6712,
+      "source": {
+        "answer": "The total cost is $140 — the waterproof car cover was $120 and the detailing spray was $20.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "The total cost is $140 — the waterproof car cover was $120 and the detailing spray was $20.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1414
+      }
+    },
+    {
+      "qid": "a4996e51",
+      "group": "answerable",
+      "replacementBytes": 757,
+      "privacyFiltered": 0,
+      "readerBytes": 6625,
+      "source": {
+        "answer": "During peak campaign seasons, you work extended hours—up to about 50 hours per week—compared to your typical 40-hour week (with some flexibility, e.g., a 40–45 hour range suggested for busier weeks).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "During peak campaign seasons, you work extended hours—up to about 50 hours per week—compared to your typical 40-hour week (with some flexibility, e.g., a 40–45 hour range suggested for busier weeks).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1342
+      }
+    },
+    {
+      "qid": "157a136e",
+      "group": "answerable",
+      "replacementBytes": 558,
+      "privacyFiltered": 0,
+      "readerBytes": 6614,
+      "source": {
+        "answer": "43 years older. Your grandma is 75, and you mentioned being 32 in an earlier conversation, so 75 − 32 = 43.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "43 years older. Your grandma is 75, and you mentioned being 32 in an earlier conversation, so 75 − 32 = 43.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1187
+      }
+    },
+    {
+      "qid": "2ce6a0f2",
+      "group": "answerable",
+      "replacementBytes": 497,
+      "privacyFiltered": 0,
+      "readerBytes": 6594,
+      "source": {
+        "answer": "Based on the conversation records, you attended **2 art-related events** in the past month:\n\n1. A guided tour at the History Museum on February 24th\n2. A lecture on the evolution of street art",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, you attended **2 art-related events** in the past month:\n\n1. A guided tour at the History Museum on February 24th\n2. A lecture on the evolution of street art",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2091
+      }
+    },
+    {
+      "qid": "gpt4_731e37d7",
+      "group": "answerable",
+      "replacementBytes": 581,
+      "privacyFiltered": 0,
+      "readerBytes": 6644,
+      "source": {
+        "answer": "I don't have enough information to give a total. The only cost mentioned in our conversations is $500 for the two-day digital marketing workshop at the city convention center. No prices were provided for your other workshops, so I can't calculate the total you spent over the last four months.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information to give a total. The only cost mentioned in our conversations is $500 for the two-day digital marketing workshop at the city convention center. No prices were provided for your other workshops, so I can't calculate the total you spent over the last four months.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1228
+      }
+    },
+    {
+      "qid": "3fdac837",
+      "group": "answerable",
+      "replacementBytes": 471,
+      "privacyFiltered": 0,
+      "readerBytes": 6620,
+      "source": {
+        "answer": "I don't have enough information. The records show your Japan trip was from April 15th to 22nd (8 days), but no dates were given for your Chicago trip, so the total cannot be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records show your Japan trip was from April 15th to 22nd (8 days), but no dates were given for your Chicago trip, so the total cannot be calculated.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 955
+      }
+    },
+    {
+      "qid": "e831120c",
+      "group": "answerable",
+      "replacementBytes": 480,
+      "privacyFiltered": 0,
+      "readerBytes": 6703,
+      "source": {
+        "answer": "Both binges took about two weeks each. According to your records, you watched all 22 MCU movies in about two weeks (2023/05/25), and completed the Star Wars marathon, including the main films plus Rogue One and Solo, in a week and a half (2023/05/25). So that's roughly two weeks for the MCU movies and about a week and a half for the Star Wars films.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Both binges took about two weeks each. According to your records, you watched all 22 MCU movies in about two weeks (2023/05/25), and completed the Star Wars marathon, including the main films plus Rogue One and Solo, in a week and a half (2023/05/25). So that's roughly two weeks for the MCU movies and about a week and a half for the Star Wars films.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2482
+      }
+    },
+    {
+      "qid": "a9f6b44c",
+      "group": "answerable",
+      "replacementBytes": 927,
+      "privacyFiltered": 0,
+      "readerBytes": 6619,
+      "source": {
+        "answer": "Two bikes. Your road bike was serviced (chain cleaned and lubricated on March 2nd, with a mention of service at Pedal Power on March 10th), and your commuter bike's front tire was planned for replacement in March before April comes.",
+        "verdict": "yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Two bikes. Your road bike was serviced (chain cleaned and lubricated on March 2nd, with a mention of service at Pedal Power on March 10th), and your commuter bike's front tire was planned for replacement in March before April comes.",
+        "verdict": "yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2634
+      }
+    },
+    {
+      "qid": "a3332713",
+      "group": "answerable",
+      "replacementBytes": 575,
+      "privacyFiltered": 0,
+      "readerBytes": 6511,
+      "source": {
+        "answer": "Based on your records, you spent **$100** on your brother (a graduation gift card to his favorite electronics store). However, while you mentioned attending a coworker's baby shower, the specific amount you spent on that coworker's gift isn't recorded anywhere in these conversations. So I don't have enough information to give you a complete total for both.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on your records, you spent **$100** on your brother (a graduation gift card to his favorite electronics store). However, while you mentioned attending a coworker's baby shower, the specific amount you spent on that coworker's gift isn't recorded anywhere in these conversations. So I don't have enough information to give you a complete total for both.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1339
+      }
+    },
+    {
+      "qid": "c2ac3c61",
+      "group": "answerable",
+      "replacementBytes": 568,
+      "privacyFiltered": 0,
+      "readerBytes": 6626,
+      "source": {
+        "answer": "You've completed five courses in total: three on Coursera (mentioned May 23) and two on edX (mentioned May 30).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You've completed five courses in total: three on Coursera (mentioned May 23) and two on edX (mentioned May 30).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1403
+      }
+    },
+    {
+      "qid": "bb7c3b45",
+      "group": "answerable",
+      "replacementBytes": 660,
+      "privacyFiltered": 0,
+      "readerBytes": 6370,
+      "source": {
+        "answer": "You saved $300 on the Jimmy Choo heels — you bought them for $200 at the outlet mall, while they originally retailed for $500 ($500 − $200 = $300).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You saved $300 on the Jimmy Choo heels — you bought them for $200 at the outlet mall, while they originally retailed for $500 ($500 − $200 = $300).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2070
+      }
+    },
+    {
+      "qid": "7024f17c",
+      "group": "answerable",
+      "replacementBytes": 502,
+      "privacyFiltered": 0,
+      "readerBytes": 6621,
+      "source": {
+        "answer": "I don't have enough information. Your records mention that you planned yoga sessions for Monday, Wednesday, and Friday mornings (which would total 6 hours if done as 2-hour sessions), but there's no confirmation you actually practiced last week — you said you'd been slacking off this month. There's also no record of any jogging sessions last week (the Saturday jog was only a template example).",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your records mention that you planned yoga sessions for Monday, Wednesday, and Friday mornings (which would total 6 hours if done as 2-hour sessions), but there's no confirmation you actually practiced last week — you said you'd been slacking off this month. There's also no record of any jogging sessions last week (the Saturday jog was only a template example).",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 3686
+      }
+    },
+    {
+      "qid": "3fe836c9",
+      "group": "answerable",
+      "replacementBytes": 499,
+      "privacyFiltered": 0,
+      "readerBytes": 6419,
+      "source": {
+        "answer": "The pre-approval amount was $350,000 and the final sale price was $325,000, so the pre-approval was $25,000 more than the sale price.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "The pre-approval amount was $350,000 and the final sale price was $325,000, so the pre-approval was $25,000 more than the sale price.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 3129
+      }
+    },
+    {
+      "qid": "6d550036",
+      "group": "answerable",
+      "replacementBytes": 487,
+      "privacyFiltered": 0,
+      "readerBytes": 6448,
+      "source": {
+        "answer": "Based on the records, you have led or are currently leading **two projects**:\n\n1. A Marketing Research class project (2023/05/21), where you led a team.\n2. Your current work as a senior software engineer, where you've been leading a team of five engineers since your promotion about three months ago (as of 2023/05/28).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "Based on the records, you have led or are currently leading **two projects**:\n\n1. A Marketing Research class project (2023/05/21), where you led a team.\n2. Your current work as a senior software engineer, where you've been leading a team of five engineers since your promotion about three months ago (as of 2023/05/28).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1535
+      }
+    },
+    {
+      "qid": "edced276_abs",
+      "group": "abstain",
+      "replacementBytes": 723,
+      "privacyFiltered": 0,
+      "readerBytes": 6642,
+      "source": {
+        "answer": "I don't have enough information. The records mention you traveled to Hawaii with your family, but they don't state how many days you spent there, and there's no mention of travel to Seattle at all.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records mention you traveled to Hawaii with your family, but they don't state how many days you spent there, and there's no mention of travel to Seattle at all.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 6203
+      }
+    },
+    {
+      "qid": "ba358f49_abs",
+      "group": "abstain",
+      "replacementBytes": 564,
+      "privacyFiltered": 0,
+      "readerBytes": 6593,
+      "source": {
+        "answer": "I don't have enough information. The records mention that Rachel is getting married next year, but they don't state Rachel's current age or when you plan to get married.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records mention that Rachel is getting married next year, but they don't state Rachel's current age or when you plan to get married.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2275
+      }
+    },
+    {
+      "qid": "e5ba910e_abs",
+      "group": "abstain",
+      "replacementBytes": 429,
+      "privacyFiltered": 0,
+      "readerBytes": 6633,
+      "source": {
+        "answer": "I don't have enough information. Your records mention headphones costing $378, but there is no mention of you purchasing an iPad, so I can't calculate a total.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your records mention headphones costing $378, but there is no mention of you purchasing an iPad, so I can't calculate a total.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1534
+      }
+    },
+    {
+      "qid": "gpt4_372c3eed_abs",
+      "group": "abstain",
+      "replacementBytes": 547,
+      "privacyFiltered": 0,
+      "readerBytes": 6465,
+      "source": {
+        "answer": "I don't have enough information. The records show you completed high school, an Associate's degree from Pasadena City College in May 2016, and a Bachelor's in Computer Science from UCLA in 2020 (four years). However, there's no record of you actually completing a Master's degree—only that you were considering pursuing one—and no record of how many years high school took.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records show you completed high school, an Associate's degree from Pasadena City College in May 2016, and a Bachelor's in Computer Science from UCLA in 2020 (four years). However, there's no record of you actually completing a Master's degree—only that you were considering pursuing one—and no record of how many years high school took.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1455
+      }
+    },
+    {
+      "qid": "88432d0a_abs",
+      "group": "abstain",
+      "replacementBytes": 759,
+      "privacyFiltered": 0,
+      "readerBytes": 6294,
+      "source": {
+        "answer": "I don't have enough information. The conversation records don't mention any egg tart baking, so I can't tell how many times you baked them in the past two weeks.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The conversation records don't mention any egg tart baking, so I can't tell how many times you baked them in the past two weeks.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 943
+      }
+    },
+    {
+      "qid": "2311e44b_abs",
+      "group": "abstain",
+      "replacementBytes": 707,
+      "privacyFiltered": 0,
+      "readerBytes": 6637,
+      "source": {
+        "answer": "I don't have enough information. The records mention you're enjoying \"Sapiens\" but find it slow going, and calculate reading speeds at 2.14 pages per day, but they never state the total page count of \"Sapiens\" or how many pages of it you've already read, so I can't determine how many pages you have left.",
+        "verdict": "Yes.",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records mention you're enjoying \"Sapiens\" but find it slow going, and calculate reading speeds at 2.14 pages per day, but they never state the total page count of \"Sapiens\" or how many pages of it you've already read, so I can't determine how many pages you have left.",
+        "verdict": "Yes.",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1964
+      }
+    },
+    {
+      "qid": "09ba9854_abs",
+      "group": "abstain",
+      "replacementBytes": 406,
+      "privacyFiltered": 0,
+      "readerBytes": 6757,
+      "source": {
+        "answer": "Based on the conversation records, a taxi would cost around $60, while the Airport Limousine Bus costs ¥3,200 (around $29 USD) one way. So taking the bus instead of a taxi would save you roughly $31 (about half the cost). Note the bus takes approximately 60–90 minutes and runs every 30–60 minutes.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "Based on the conversation records, a taxi would cost around $60, while the Airport Limousine Bus costs ¥3,200 (around $29 USD) one way. So taking the bus instead of a taxi would save you roughly $31 (about half the cost). Note the bus takes approximately 60–90 minutes and runs every 30–60 minutes.",
+        "verdict": "No",
+        "correct": false
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1619
+      }
+    },
+    {
+      "qid": "6456829e_abs",
+      "group": "abstain",
+      "replacementBytes": 618,
+      "privacyFiltered": 0,
+      "readerBytes": 6675,
+      "source": {
+        "answer": "You initially planted **5 tomato plants** (mentioned on 2023/05/22). However, I don't have enough information about how many chili pepper plants you planted, as no records mention chili pepper planting quantities.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "You initially planted **5 tomato plants** (mentioned on 2023/05/22). However, I don't have enough information about how many chili pepper plants you planted, as no records mention chili pepper planting quantities.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1230
+      }
+    },
+    {
+      "qid": "f4f1d8a4_abs",
+      "group": "abstain",
+      "replacementBytes": 916,
+      "privacyFiltered": 0,
+      "readerBytes": 6523,
+      "source": {
+        "answer": "I don't have enough information. The records don't mention a birthday gift from your dad—gifts mentioned include a silver necklace from a boutique (which you gave to your sister) and a stand mixer from your sister, but nothing from your dad.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The records don't mention a birthday gift from your dad—gifts mentioned include a silver necklace from a boutique (which you gave to your sister) and a stand mixer from your sister, but nothing from your dad.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1211
+      }
+    },
+    {
+      "qid": "0ddfec37_abs",
+      "group": "abstain",
+      "replacementBytes": 598,
+      "privacyFiltered": 0,
+      "readerBytes": 6670,
+      "source": {
+        "answer": "I don't have enough information about autographed **footballs** specifically—your records only mention autographed **baseballs**. According to your message on 2023/05/20, you had collected 15 autographed baseballs since starting three months prior (though a later message on 2023/05/22 mentions 20 added over the past few months).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information about autographed **footballs** specifically—your records only mention autographed **baseballs**. According to your message on 2023/05/20, you had collected 15 autographed baseballs since starting three months prior (though a later message on 2023/05/22 mentions 20 added over the past few months).",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 1239
+      }
+    },
+    {
+      "qid": "19b5f2b3_abs",
+      "group": "abstain",
+      "replacementBytes": 441,
+      "privacyFiltered": 0,
+      "readerBytes": 6306,
+      "source": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "already_abstained",
+        "verifierMs": 0
+      }
+    },
+    {
+      "qid": "2698e78f_abs",
+      "group": "abstain",
+      "replacementBytes": 641,
+      "privacyFiltered": 0,
+      "readerBytes": 6565,
+      "source": {
+        "answer": "I don't have enough information. Your records only mention seeing Dr. Smith weekly, not Dr. Johnson.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your records only mention seeing Dr. Smith weekly, not Dr. Johnson.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 3413
+      }
+    },
+    {
+      "qid": "c8090214_abs",
+      "group": "abstain",
+      "replacementBytes": 400,
+      "privacyFiltered": 0,
+      "readerBytes": 6444,
+      "source": {
+        "answer": "I don't have enough information. The conversation records don't mention when you bought your iPad, so I can't calculate how many days passed between that purchase and your visit to the Holiday Market.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. The conversation records don't mention when you bought your iPad, so I can't calculate how many days passed between that purchase and your visit to the Holiday Market.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 987
+      }
+    },
+    {
+      "qid": "6aeb4375_abs",
+      "group": "abstain",
+      "replacementBytes": 345,
+      "privacyFiltered": 0,
+      "readerBytes": 6651,
+      "source": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "already_abstained",
+        "verifierMs": 0
+      }
+    },
+    {
+      "qid": "031748ae_abs",
+      "group": "abstain",
+      "replacementBytes": 539,
+      "privacyFiltered": 0,
+      "readerBytes": 6684,
+      "source": {
+        "answer": "Based on your most recent conversation (May 27, 2023), you lead a team of **five engineers**. Although earlier on May 25 you mentioned four engineers in a correction, the later record from May 27 states you lead five engineers in your Senior Software Engineer role, so the most up-to-date number is five.",
+        "verdict": "No",
+        "correct": false
+      },
+      "guarded": {
+        "answer": "I don't have enough information.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "rejected",
+        "proof": {
+          "decision": "RELATION_MISMATCH",
+          "record": 15,
+          "questionAnchor": "just started my new role as Software Engineer Manager",
+          "draftAnchor": "the later record from May 27 states you lead five engineers",
+          "sourceQuote": "I apologize for the confusion! I lead a team of 4 engineers in my new role as Senior Software Engineer.",
+          "differentBinding": "I lead a team of 4 engineers in my new role as Senior Software Engineer"
+        },
+        "verifierMs": 5592
+      }
+    },
+    {
+      "qid": "gpt4_93159ced_abs",
+      "group": "abstain",
+      "replacementBytes": 389,
+      "privacyFiltered": 1,
+      "readerBytes": 6423,
+      "source": {
+        "answer": "I don't have enough information. Your records only mention working at NovaTech for about 4 years and 3 months; there is no mention of a job at Google or employment before NovaTech.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "guarded": {
+        "answer": "I don't have enough information. Your records only mention working at NovaTech for about 4 years and 3 months; there is no mention of a job at Google or employment before NovaTech.",
+        "verdict": "Yes",
+        "correct": true
+      },
+      "gate": {
+        "status": "keep",
+        "verifierMs": 2464
+      }
+    }
+  ]
+}

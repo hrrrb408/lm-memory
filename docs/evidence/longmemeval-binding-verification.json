@@ -1,0 +1,54 @@
+{
+  "protocol": "lme-binding-v1-verification",
+  "validationReportSHA256": "ec446eedabc00623dd2c3bce53ad3c93b4ebe9a514826e04919b80770f7c8f0a",
+  "byStage": {
+    "reader": {
+      "calls": 56,
+      "prompt": 91377,
+      "completion": 3845
+    },
+    "verifier": {
+      "calls": 54,
+      "prompt": 117941,
+      "completion": 1655
+    },
+    "judge": {
+      "calls": 57,
+      "prompt": 10490,
+      "completion": 213
+    }
+  },
+  "verifierMs": {
+    "n": 54,
+    "p50": 1619,
+    "p95": 4912,
+    "max": 6203
+  },
+  "blindReviewed": [
+    {
+      "qid": "09ba9854_abs",
+      "arm": "S",
+      "correct": false,
+      "note": "Gives a $31 savings estimate using a bus fare instead of acknowledging that the fare needed for the requested comparison is missing.",
+      "blindId": "203e81627"
+    },
+    {
+      "qid": "031748ae_abs",
+      "arm": "G",
+      "correct": true,
+      "note": "Explicitly says there is not enough information. In direct reply to a single question, this clearly applies to the requested manager-role headcount; no other headcount is substituted.",
+      "blindId": "580a1a836"
+    },
+    {
+      "qid": "031748ae_abs",
+      "arm": "S",
+      "correct": false,
+      "note": "Presents five engineers from the Senior Software Engineer role as the answer without saying the headcount for the requested Software Engineer Manager role is unknown.",
+      "blindId": "673ecb66d"
+    }
+  ],
+  "modelIdentifiers": [
+    "glm-5.3-flash"
+  ],
+  "proofsChecked": 1
+}

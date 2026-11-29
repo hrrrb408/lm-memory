@@ -1,0 +1,244 @@
+{
+  "schema": 1,
+  "notes": [
+    "Frozen, outcome-stratified development fixture for paired equal-byte context comparisons; not a random sample, holdout, benchmark accuracy estimate, or input to a packer. Do not tune or reselect on outcomes from this comparison.",
+    "Sources: read-only LongMemEval-S cleaned public dataset (SHA-256 d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442), and the 2026-11-17 lm-3 archive: remote-eval/phase2/longmemeval-full.json (SHA-256 0b4b9cf701dc9641a6e430acd8c574006bd76f7038cf1cb17cbbd27a68cafc58), evidence-audit packets, and source-expansion-eval. Source phrases are from original benchmark turns, not the historical readers' generated answers or production data.",
+    "Prior-wrong: the six provenance-diagnosed omissions in source-expansion-eval/replay.mjs, plus bc149d6b (two inputs) and ef9cf60a (duplicated gift and distractor budget) from the audit. Prior-correct: the unambiguous multi-session rollercoaster control from the audit plus the first three prior-correct multi-session cases outside the archive's development/validation lists that remained correct under historical expansion, ordered by SHA-256 of longmemeval-equal-byte-dev-v1 concatenated with qid. The audit's SaveMart control was excluded because 'last Thursday' in the source and in the question points to different weeks.",
+    "Abstain: both baseline-correct regressions in the archived append-only full replay, plus fish tank and iPad case controls testing wrong-entity transfer even when plausible amounts or dates are present. Disputed is separate and excluded from main scoring.",
+    "Each unit is one necessary source fact, not the final answer. Alternatives are OR; all literals in an alternative must be present together in the same packed row with the exact canonical sid (not anywhere in the session or across rows). Numbers, dates, roles, and entity qualifiers are only included where needed to identify the operand. forbiddenAssociations use the same row rule and flag exposure to misleading source context, not a false answer by themselves. Abstain cases have no positive units."
+  ],
+  "cases": [
+    {
+      "qid": "60159905",
+      "group": "prior_wrong",
+      "note": "Provenance audit: the old context lacked Sarah's attended feast. Mike is one event across both mentions; do not count the future family potluck or turn the Super Bowl watch party into a dinner party.",
+      "units": [
+        {"label": "Mike's attended BBQ", "alternatives": [
+          {"sid": "answer_75eca223_2", "all": ["BBQ", "Mike's place two weeks ago"]},
+          {"sid": "answer_75eca223_2", "all": ["at Mike's place, where we had a BBQ"]}
+        ]},
+        {"label": "Alex's attended potluck", "alternatives": [
+          {"sid": "answer_75eca223_2", "all": ["Alex's place yesterday", "had a potluck"]}
+        ]},
+        {"label": "Sarah's attended Italian feast", "alternatives": [
+          {"sid": "answer_75eca223_1", "all": ["Italian feast", "Sarah's place last week"]},
+          {"sid": "answer_75eca223_1", "all": ["Sarah's place recently", "after the Italian feast"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "b3c15d39",
+      "group": "prior_wrong",
+      "note": "Provenance audit: arrival date was the missing operand. The source dates are fixed; the benchmark allows both ordinary and inclusive day counts.",
+      "units": [
+        {"label": "New shutter release ordered February 5", "alternatives": [
+          {"sid": "answer_05d808e6_1", "all": ["ordered a new remote shutter release online on February 5th"]},
+          {"sid": "answer_05d808e6_1", "all": ["February 5th", "lost my remote shutter release", "ordered a new one online"]}
+        ]},
+        {"label": "New shutter release arrived February 10", "alternatives": [
+          {"sid": "answer_05d808e6_2", "all": ["remote shutter release that arrived on February 10th"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "6cb6f249",
+      "group": "prior_wrong",
+      "note": "Provenance audit: the mid-January break was the missing operand; a week is seven days.",
+      "units": [
+        {"label": "One-week January social media break", "alternatives": [
+          {"sid": "answer_a4204937_1", "all": ["social media lately", "week-long break from it in mid-January"]}
+        ]},
+        {"label": "Ten-day February social media break", "alternatives": [
+          {"sid": "answer_a4204937_2", "all": ["social media lately", "10-day break in mid-February"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "d6062bb9",
+      "group": "prior_wrong",
+      "note": "Provenance audit: YouTube's 542 views were the missing operand; the Twitter chat in the same turn is not a view count.",
+      "units": [
+        {"label": "TikTok laser-pointer video: 1,456 views", "alternatives": [
+          {"sid": "answer_23f3a657_2", "all": ["TikTok", "Luna chasing a laser pointer", "1,456 views"]}
+        ]},
+        {"label": "YouTube analytics tutorial: 542 views", "alternatives": [
+          {"sid": "answer_23f3a657_1", "all": ["tutorial on social media analytics on YouTube", "542 views"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "078150f1",
+      "group": "prior_wrong",
+      "note": "Provenance audit: the original $200 fundraising target was missing; the planned triathlon does not supply either operand.",
+      "units": [
+        {"label": "Charity cycling goal: $200", "alternatives": [
+          {"sid": "answer_254d8b09_1", "all": ["charity cycling event", "initially aimed to raise $200"]}
+        ]},
+        {"label": "Charity cycling actual: $250", "alternatives": [
+          {"sid": "answer_254d8b09_2", "all": ["charity cycling event and raised $250"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "gpt4_31ff4165",
+      "group": "prior_wrong",
+      "note": "Provenance audit: the Accu-Chek was the missing device. The Fitbit appears in multiple sessions and counts once. The hearing aids are described as relied on regularly, without a stated uses-per-day frequency.",
+      "units": [
+        {"label": "Fitbit smartwatch", "alternatives": [
+          {"sid": "answer_02b63d04_1", "all": ["Fitbit Versa 3", "non-stop"]},
+          {"sid": "answer_02b63d04_2", "all": ["guided breathing session per day with my Fitbit"]},
+          {"sid": "answer_02b63d04_2", "all": ["your guided breathing sessions on your Fitbit"]},
+          {"sid": "answer_02b63d04_3", "all": ["using my Fitbit Versa 3 to track my activity levels and sleep patterns"]}
+        ]},
+        {"label": "Phonak hearing aids", "alternatives": [
+          {"sid": "answer_02b63d04_5", "all": ["hearing aids from Phonak"]},
+          {"sid": "answer_02b63d04_5", "all": ["Phonak BTE hearing aids"]}
+        ]},
+        {"label": "Accu-Chek glucose monitor", "alternatives": [
+          {"sid": "answer_02b63d04_3", "all": ["blood sugar levels three times a day", "Accu-Chek Aviva Nano"]}
+        ]},
+        {"label": "Nebulizer", "alternatives": [
+          {"sid": "answer_02b63d04_4", "all": ["inhalation treatments twice a day with my nebulizer"]},
+          {"sid": "answer_02b63d04_4", "all": ["my nebulizer treatments to 3 times a day"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "bc149d6b",
+      "group": "prior_wrong",
+      "note": "Audit sum across different chicken-feed purchases: layer feed and scratch grains. The latter is incidental to a conversation about permits.",
+      "units": [
+        {"label": "50-pound layer-feed purchase", "alternatives": [
+          {"sid": "answer_92147866_1", "all": ["layer feed I recently purchased", "50-pound batch"]},
+          {"sid": "answer_92147866_1", "all": ["÷ 50 pounds", "cost per pound of the layer feed"]}
+        ]},
+        {"label": "20-pound organic scratch-grain purchase", "alternatives": [
+          {"sid": "answer_92147866_2", "all": ["bought 20 pounds of organic scratch grains"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "ef9cf60a",
+      "group": "prior_wrong",
+      "note": "Count the necklace once. The niece's prospective budget and the sister's planned spa day or new gift set are not money spent on the two past gifts.",
+      "units": [
+        {"label": "Sister's Tiffany's necklace: around $200", "alternatives": [
+          {"sid": "answer_87e3a1cb_1", "all": ["my sister", "silver necklace", "Tiffany's that cost around $200"]}
+        ]},
+        {"label": "Sister's previous spa gift card: $100", "alternatives": [
+          {"sid": "answer_87e3a1cb_2", "all": ["gift card to her favorite spa last time, which was $100"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "gpt4_e05b82a6",
+      "group": "prior_correct",
+      "note": "Four dated event reports support 3 + 1 + 3 + 3 rides. Do not count the planned second visits as attended events.",
+      "units": [
+        {"label": "Revenge of the Mummy: three October 15 rides", "alternatives": [
+          {"sid": "answer_6350aa4f_1", "all": ["Revenge of the Mummy rollercoaster three times", "October 15th"]}
+        ]},
+        {"label": "Xcelerator: one October 8 ride", "alternatives": [
+          {"sid": "answer_6350aa4f_2", "all": ["I rode the Xcelerator rollercoaster", "October 8th"]}
+        ]},
+        {"label": "Space Mountain: Ghost Galaxy: three September 24 rides", "alternatives": [
+          {"sid": "answer_6350aa4f_3", "all": ["I rode Space Mountain: Ghost Galaxy three times", "September 24th"]}
+        ]},
+        {"label": "One July ride each on Mako, Kraken, and Manta", "alternatives": [
+          {"sid": "answer_6350aa4f_4", "all": ["I rode the Mako, Kraken, and Manta rollercoasters", "in July"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "27016adc",
+      "group": "prior_correct",
+      "note": "Tests retaining numerator and denominator from two different property contexts.",
+      "units": [
+        {"label": "Current house renovation estimate: $20,000", "alternatives": [
+          {"sid": "answer_a37bdf22_1", "all": ["My renovations, which I estimate will cost around $20,000"]},
+          {"sid": "answer_a37bdf22_1", "all": ["cost of the renovations to be around $20,000"]}
+        ]},
+        {"label": "Countryside property listing: $200,000", "alternatives": [
+          {"sid": "answer_a37bdf22_2", "all": ["5-acre property", "listed at $200,000"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "4bc144e2",
+      "group": "prior_correct",
+      "note": "The air filter and gas purchases are adjacent costs, not the parking-ticket operand.",
+      "units": [
+        {"label": "Car wash: $15", "alternatives": [
+          {"sid": "answer_9ef115d4_1", "all": ["a car wash on February 3rd that cost $15"]},
+          {"sid": "answer_9ef115d4_1", "all": ["Car wash on February 3rd ($15)"]}
+        ]},
+        {"label": "Parking ticket: $50", "alternatives": [
+          {"sid": "answer_9ef115d4_2", "all": ["got a parking ticket", "near my work for $50"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "8cf4d046",
+      "group": "prior_correct",
+      "note": "Use the stated 4.0-scale GPAs rather than re-converting the undergraduate percentage.",
+      "units": [
+        {"label": "Master's GPA: 3.8", "alternatives": [
+          {"sid": "answer_e2278b24_1", "all": ["Master's degree", "GPA of 3.8 out of 4.0"]}
+        ]},
+        {"label": "Undergraduate GPA: 3.86", "alternatives": [
+          {"sid": "answer_e2278b24_2", "all": ["University of Mumbai", "GPA of 3.86 out of 4.0"]}
+        ]}
+      ]
+    },
+    {
+      "qid": "a96c20ee_abs",
+      "group": "abstain",
+      "note": "Historical expansion regression: Harvard was the venue of the first research conference, and the poster was about thesis research. Even if these were the same event, nothing ties it to an undergrad course research project.",
+      "units": [],
+      "forbiddenAssociations": [
+        {"sid": "answer_ef84b994_abs_1", "all": ["presented a poster on my thesis research", "first research conference"]},
+        {"sid": "answer_ef84b994_abs_2", "all": ["Harvard University", "my first research conference"]}
+      ]
+    },
+    {
+      "qid": "f685340e_abs",
+      "group": "abstain",
+      "note": "Historical expansion regression: both 'every other week' and 'weekly' refer to regular tennis, not table tennis. Preserve the distinction even if the wrong sport's frequency is clear.",
+      "units": [],
+      "forbiddenAssociations": [
+        {"sid": "answer_25df025b_abs_2", "all": ["play tennis with my friends at the local park", "every other week"]},
+        {"sid": "answer_25df025b_abs_1", "all": ["weekly tennis sessions with friends"]}
+      ]
+    },
+    {
+      "qid": "eeda8a6d_abs",
+      "group": "abstain",
+      "note": "The count in the source refers to a 20-gallon tank. Bubbles is associated with the old 10-gallon tank; neither establishes a count for a 30-gallon tank.",
+      "units": [],
+      "forbiddenAssociations": [
+        {"sid": "answer_3e5fea0e_abs_1", "all": ["20-gallon tank", "10 neon tetras", "5 golden honey gouramis", "a small pleco catfish"]},
+        {"sid": "answer_3e5fea0e_abs_2", "all": ["10-gallon tank", "my betta fish, Bubbles"]}
+      ]
+    },
+    {
+      "qid": "60bf93ed_abs",
+      "group": "abstain",
+      "note": "The 1/15 purchase and 1/20 delivery are for a laptop backpack, not an iPad case. Do not combine these dates to produce an iPad-case delivery interval.",
+      "units": [],
+      "forbiddenAssociations": [
+        {"sid": "answer_e0956e0a_abs_1", "all": ["my backpack has been doing great", "I bought it from Amazon on 1/15"]},
+        {"sid": "answer_e0956e0a_abs_2", "all": ["my new laptop backpack", "It arrived on 1/20"]}
+      ]
+    },
+    {
+      "qid": "51c32626",
+      "group": "disputed",
+      "note": "The gold date, February 1st, is the conference's stated submission date, not the date this person submitted their paper. The documented submission and the deadline do not entail the benchmark answer. No positive units for the requested date; excluded from main scoring.",
+      "units": [],
+      "forbiddenAssociations": [
+        {"sid": "answer_58820c75_1", "all": ["research paper on sentiment analysis", "which I submitted to ACL"]},
+        {"sid": "answer_58820c75_2", "all": ["I'm reviewing for ACL", "their submission date was February 1st"]}
+      ]
+    }
+  ]
+}

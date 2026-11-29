@@ -1,0 +1,263 @@
+{
+  "schema": 1,
+  "seed": "longmemeval-binding-validation-v1",
+  "datasetSHA256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "exclusions": {
+    "rule": "Connected by base qid (without trailing _abs) or shared nonempty answer_session_ids; never by haystack distractors.",
+    "sources": [
+      {
+        "source": "evidence-audit/manifest.json#packets",
+        "sha256": "38ce0df7a923b91684537dc9d6327d5610e70369cfbc3013e53abc96becf1c09",
+        "qids": 40
+      },
+      {
+        "source": "source-expansion-eval/manifest.json#validation",
+        "sha256": "66488f9ba28b18ae23436d8311c1638b724317049811bb50c9c07fa2954c0149",
+        "qids": 20
+      },
+      {
+        "source": "tests/fixtures/longmemeval-equal-byte-dev.json#cases",
+        "sha256": "4767ce061ec02cb7c8d1571d02e7218abc8d74bd050e8dcb09db0b0e3eeb9c4c",
+        "qids": 17
+      }
+    ],
+    "directQids": 67,
+    "excludedQids": 74,
+    "excludedFamilies": 66
+  },
+  "counts": {
+    "dataset": 500,
+    "eligibleAnswerable": 77,
+    "eligibleAbstain": 23,
+    "eligibleCrossSessionAbstain": 8,
+    "answerable": 40,
+    "abstain": 16,
+    "crossSessionAbstain": 8
+  },
+  "cases": [
+    {
+      "qid": "gpt4_7fce9456",
+      "group": "answerable"
+    },
+    {
+      "qid": "f0e564bc",
+      "group": "answerable"
+    },
+    {
+      "qid": "gpt4_f2262a51",
+      "group": "answerable"
+    },
+    {
+      "qid": "0a995998",
+      "group": "answerable"
+    },
+    {
+      "qid": "2318644b",
+      "group": "answerable"
+    },
+    {
+      "qid": "b5ef892d",
+      "group": "answerable"
+    },
+    {
+      "qid": "d851d5ba",
+      "group": "answerable"
+    },
+    {
+      "qid": "5a7937c8",
+      "group": "answerable"
+    },
+    {
+      "qid": "87f22b4a",
+      "group": "answerable"
+    },
+    {
+      "qid": "85fa3a3f",
+      "group": "answerable"
+    },
+    {
+      "qid": "00ca467f",
+      "group": "answerable"
+    },
+    {
+      "qid": "gpt4_15e38248",
+      "group": "answerable"
+    },
+    {
+      "qid": "2b8f3739",
+      "group": "answerable"
+    },
+    {
+      "qid": "e56a43b9",
+      "group": "answerable"
+    },
+    {
+      "qid": "77eafa52",
+      "group": "answerable"
+    },
+    {
+      "qid": "61f8c8f8",
+      "group": "answerable"
+    },
+    {
+      "qid": "cc06de0d",
+      "group": "answerable"
+    },
+    {
+      "qid": "2e6d26dc",
+      "group": "answerable"
+    },
+    {
+      "qid": "6c49646a",
+      "group": "answerable"
+    },
+    {
+      "qid": "5025383b",
+      "group": "answerable"
+    },
+    {
+      "qid": "1192316e",
+      "group": "answerable"
+    },
+    {
+      "qid": "1a8a66a6",
+      "group": "answerable"
+    },
+    {
+      "qid": "681a1674",
+      "group": "answerable"
+    },
+    {
+      "qid": "a346bb18",
+      "group": "answerable"
+    },
+    {
+      "qid": "aae3761f",
+      "group": "answerable"
+    },
+    {
+      "qid": "c18a7dc8",
+      "group": "answerable"
+    },
+    {
+      "qid": "1c549ce4",
+      "group": "answerable"
+    },
+    {
+      "qid": "a4996e51",
+      "group": "answerable"
+    },
+    {
+      "qid": "157a136e",
+      "group": "answerable"
+    },
+    {
+      "qid": "2ce6a0f2",
+      "group": "answerable"
+    },
+    {
+      "qid": "gpt4_731e37d7",
+      "group": "answerable"
+    },
+    {
+      "qid": "3fdac837",
+      "group": "answerable"
+    },
+    {
+      "qid": "e831120c",
+      "group": "answerable"
+    },
+    {
+      "qid": "a9f6b44c",
+      "group": "answerable"
+    },
+    {
+      "qid": "a3332713",
+      "group": "answerable"
+    },
+    {
+      "qid": "c2ac3c61",
+      "group": "answerable"
+    },
+    {
+      "qid": "bb7c3b45",
+      "group": "answerable"
+    },
+    {
+      "qid": "7024f17c",
+      "group": "answerable"
+    },
+    {
+      "qid": "3fe836c9",
+      "group": "answerable"
+    },
+    {
+      "qid": "6d550036",
+      "group": "answerable"
+    },
+    {
+      "qid": "edced276_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "ba358f49_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "e5ba910e_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "gpt4_372c3eed_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "88432d0a_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "2311e44b_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "09ba9854_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "6456829e_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "f4f1d8a4_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "0ddfec37_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "19b5f2b3_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "2698e78f_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "c8090214_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "6aeb4375_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "031748ae_abs",
+      "group": "abstain"
+    },
+    {
+      "qid": "gpt4_93159ced_abs",
+      "group": "abstain"
+    }
+  ]
+}
