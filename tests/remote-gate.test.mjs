@@ -3,7 +3,7 @@
 // 外发出口（E1-E5）用静态断言 + 降级审计留痕验证（viewer 外呼 URL 硬编码外网，不可行为测试）。
 // 全部 import 用动态形式：新模块/新导出在旧代码上逐条红灯（而非整文件加载失败）。
 // 绑定：分支 m0-a，R2 一审整改批（基线 f35984b；本文件随整改 commit e43f0bc 入库，最终 hash 见 git log -- tests/remote-gate.test.mjs）。
-// 绑定：分支 m0-a，R3 二审整改批（基线 83f3a6a；M1-M11 强制验收矩阵随 R3 整改 commit 入库，hash 见文末头注回填）。
+// 绑定：分支 m0-a，R3 二审整改批（基线 83f3a6a；M1-M11 强制验收矩阵随整改 commit 37b957a 入库，最终 hash 见 git log -- tests/remote-gate.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
