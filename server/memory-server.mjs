@@ -185,8 +185,8 @@ try {
 // v0.8 英文语义层：bge-small-en（与 zh 同家族；语言路由各管一列，互不干扰）
 const EMB_EN_MODEL = "Xenova/bge-small-en-v1.5";
 const EMB_EN_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "; // bge-en 官方查询前缀
-// M0-A：embed_remote_blocked 审计挂起标记 —— hfEnv 块早于 audit/now 定义（TDZ），延迟到审计函数就绪后发射。
-let pendingEmbedBlockedAudit = null;
+// M0-A：embed_remote_blocked 在降级生效点同步直写审计流（log.jsonl，与 audit() 同 sink 同记录形态）——
+// audit() 依赖的 now() 尚未初始化（TDZ），此处自带时间戳直落盘，保证时序不晚于嵌入降级本身。
 if (hfEnv) {
   hfEnv.cacheDir = process.env.LM_EMBED_CACHE || path.join(MEM_DIR, "models");
   // 双模型已在本地缓存时禁用远端访问：transformers.js 对缓存命中的模型仍可能发起远端清单请求，
@@ -197,8 +197,12 @@ if (hfEnv) {
   const bothCached = modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL);
   const remoteBlocked = process.env.LM_REMOTE_DISABLED === "1";
   hfEnv.allowRemoteModels = !bothCached && !remoteBlocked;
-  if (EMB_ENABLED && !bothCached && remoteBlocked)
-    pendingEmbedBlockedAudit = { reason: "LM_REMOTE_DISABLED=1 且本地无模型缓存，嵌入降级为纯词法（FTS/词面检索不受影响）" };
+  if (EMB_ENABLED && !bothCached && remoteBlocked) {
+    const blockedAudit = { ts: new Date().toISOString(), op: "embed_remote_blocked", by: "mcp:lm-memory",
+      reason: "LM_REMOTE_DISABLED=1 且本地无模型缓存，嵌入降级为纯词法（FTS/词面检索不受影响）" };
+    try { fs.appendFileSync(LOG_PATH, JSON.stringify(blockedAudit) + "\n"); } catch {}
+    console.error(`[memory] embed_remote_blocked ${JSON.stringify({ reason: blockedAudit.reason })}`);
+  }
 }
 let embedderEn = null;
 let embedderEnLoading = null;
@@ -300,7 +304,6 @@ function audit(op, data = {}) {
   try { fs.appendFileSync(LOG_PATH, JSON.stringify(rec) + "\n"); } catch {}
   console.error(`[memory] ${op} ${JSON.stringify(data)}`);
 }
-if (pendingEmbedBlockedAudit) audit("embed_remote_blocked", pendingEmbedBlockedAudit); // M0-A：启动期降级审计（见上挂起标记）
 // v0.10 记忆变更热流：区别于 log.jsonl 审计流（无内容），changes.jsonl 带内容摘要，
 // 供 dsh-lm-refresh 插件向「已开会话」实时推送记忆 delta（人脑式持续记忆流）。
 // v0.15.1 持久 outbox：事件与内容变更写入同一 SQLite 事务（commitMemoryTx 内 INSERT outbox 行），

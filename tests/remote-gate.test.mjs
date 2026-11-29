@@ -178,15 +178,15 @@ test('E5a 静态：hfEnv.allowRemoteModels 受 LM_REMOTE_DISABLED 治理，降�
 });
 
 async function runServer(memDir, env, waitMs, predicate) {
+  // stdin 持 open（pipe 且不关闭）防止 MCP 传输层读到 EOF 提前退出；审计在模块初始化期同步落盘（见 memory-server hfEnv 块）。
   const log = path.join(memDir, 'log.jsonl');
-  const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '1', ...env, LM_MEMORY_DIR: memDir }, stdio: 'ignore' });
+  const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '1', ...env, LM_MEMORY_DIR: memDir }, stdio: ['pipe', 'ignore', 'ignore'] });
   const t0 = Date.now();
+  let text = '';
   while (Date.now() - t0 < waitMs) {
-    let text = '';
     try { text = fs.readFileSync(log, 'utf8'); } catch {}
     if (predicate(text, Date.now() - t0)) break;
-    if (child.exitCode !== null) break;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 100)); // 纯轮询（不因子进程退出提前放行），以审计真实落盘为准
   }
   try { child.kill('SIGTERM'); } catch {}
   await new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); setTimeout(r, 2000); });
@@ -195,15 +195,15 @@ async function runServer(memDir, env, waitMs, predicate) {
 
 test('E5b 行为：禁远 + 无本地缓存 → 审计 embed_remote_blocked（嵌入降级纯词法）', async (t) => {
   const dir = temp(t, 'lm-gate-e5b-');
-  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 20000, (text) => text.includes('embed_remote_blocked'));
-  assert.match(log, /embed_remote_blocked/, '禁远且无缓存必须留降级审计');
+  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 2000, (text) => text.includes('embed_remote_blocked')); // 轮询上限 2s
+  assert.match(log, /embed_remote_blocked/, '禁远且无缓存必须在启动降级点真实落盘审计');
 });
 
 test('E5c 行为：禁远 + 双模型已缓存 → 不产生 embed_remote_blocked（有缓存可继续用）', async (t) => {
   const dir = temp(t, 'lm-gate-e5c-');
   for (const model of ['Xenova/bge-small-zh-v1.5', 'Xenova/bge-small-en-v1.5'])
     fs.mkdirSync(path.join(dir, 'models', ...model.split('/')), { recursive: true });
-  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 8000, (text, waited) => waited >= 6000);
+  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 5000, (text, waited) => waited >= 5000);
   assert.doesNotMatch(log, /embed_remote_blocked/, '双模型已本地缓存时禁远不影响使用');
 });
 
