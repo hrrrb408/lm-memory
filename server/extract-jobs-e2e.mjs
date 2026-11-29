@@ -28,7 +28,9 @@ const c = new Client({ name: "extract-jobs-e2e", version: "0.16" });
 await c.connect(new StdioClientTransport({
   command: process.execPath,
   args: [fileURLToPath(new URL("./memory-server.mjs", import.meta.url))],
-  env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0" },
+  // M0-A (T1)：测试显式授权 extract 路径（等价生产 shim 按授权注入 LM_REMOTE_PATHS）——
+  // 无授权 server 的 helper 会被 fail-closed 禁远（本套件多处依赖 helper 真实外呼 loopback stub）。
+  env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0", LM_REMOTE_PATHS: "extract" },
 }));
 const call = async (name, args = {}) => (await c.callTool({ name, arguments: args })).content[0].text;
 const db = () => new DatabaseSync(DB, { readOnly: true });

@@ -90,9 +90,10 @@ try {
   fs.rmSync(TMP, { recursive: true, force: true });
 }
 
-// ---- M0-A（E3/E4）：viewer 冲突复核/画像的显式授权门 ----
-// 未授权（无 settings.json allowRemote:true、无 LM_REMOTE_ALLOWED、未禁远的手动启动）→
+// ---- M0-A（E3/E4 + T1/T5）：viewer 冲突复核/画像的分路径显式授权门 ----
+// 未授权（settings.json 无 remoteAuthorizations、无 LM_REMOTE_PATHS 正向通道、未禁远的手动启动）→
 // GET /api/conflicts 只回规则候选（verdict 全 null），POST /api/profile/refresh 降级为空画像，零外呼。
+// 带 LM_REMOTE_ALLOWED=1 历史 env 残留同样不外呼（viewer 不消费该变量——T5 撤销语义）。
 // 本块仅在 M0-A 之后安全：旧版 viewer 会用本机真实凭据直连外网模型。
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lm-viewer-gate-"));
@@ -108,8 +109,8 @@ try {
     dbw.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at, emb) VALUES (1,'fact',?,'','agent','active',?,?,?)").run(content, at, at, vec);
   dbw.close();
   const port = 19400 + (process.pid % 400);
-  const env = { ...process.env, LM_MEMORY_DIR: dir };
-  delete env.LM_REMOTE_DISABLED; delete env.LM_REMOTE_ALLOWED; // 证明门由授权文件决定，而非仅继承禁远 flag
+  const env = { ...process.env, LM_MEMORY_DIR: dir, LM_REMOTE_ALLOWED: "1" }; // 历史授权 env 残留（T5 负样本）
+  delete env.LM_REMOTE_DISABLED; delete env.LM_REMOTE_PATHS; // 证明门由授权文件/正向通道决定，历史 LM_REMOTE_ALLOWED 不放行
   const vch = spawn(process.execPath, [fileURLToPath(new URL("./viewer.mjs", import.meta.url)), String(port)], { env, stdio: "ignore" });
   try {
     await poll(async () => fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(1000) }), (r) => r.ok, 10000);

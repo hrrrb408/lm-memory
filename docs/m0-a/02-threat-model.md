@@ -20,3 +20,8 @@
 - 不治理用户显式开启后的远程端点自身安全（TLS/端点可信属部署问题）；
 - 不做网络强制隔离产品化（测试证据层面处理，见 03 网络隔离方案）；
 - 不改变 GUI 宿主侧凭据存储（~/.dsh/.credentials.yaml 本身不动，只治理 lm-memory 对它的隐式使用）。
+
+## R2 整改补充边界（T4 实测，2026-11-30）
+
+- **HOME 剥离 ≠ OS 文件访问隔离**：子进程 env 白名单剥离 HOME/USERPROFILE 后，macOS `os.homedir()` 经 getpwuid 仍回退到真实用户目录（tests/remote-gate.test.mjs T4a 实测记录）——同 uid 进程在 OS 层对 `~/.dsh/.credentials.yaml` 保持读能力。结构性防线是「代码不读」（三处兜底直读已删除 + 合成随机凭据全值扫描零泄漏，T4d）；**OS 层强制隔离必须由沙箱/netns 强制层提供**（T8 证据：Linux netns `--network none` 下 IPv4/IPv6/DNS 全断、loopback 可用、子进程继承隔离；macOS SBPL 侧为功能回归证据，见 07 网络隔离证据与 10-linux-netns-evidence）。
+- **凭据扫描方法升级**：泄漏断言不再依赖已知密钥格式正则——T4d 以 64-hex 合成随机凭据注入 env/credentials.yaml 诱饵/完整提炼链路后做全落盘字节级 grep，覆盖「未知格式凭据」威胁面。

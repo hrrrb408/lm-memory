@@ -21,6 +21,13 @@
 
 ## 迁移机制
 
-- 读旧 settings.json：`allowRemote===true` 且无 grantedBy → 自动落盘 `grantedBy:"legacy-settings"`（视为设置页明确授权的历史延续）；
-- 无 settings.json + cordis 无显式 true → 不迁移任何授权，降级事件入审计流（changes.jsonl），提示开启方式；
-- 配置 schema version：缺失或 ≠1 → 按损坏处理（fail-closed），未来 schema 演进时在此分支做真实迁移。
+- 读旧 settings.json：`allowRemote===true` 且无 grantedBy → 启动期自动落盘 `grantedBy:"legacy-settings"`（视为设置页明确授权的历史延续）；迁移写入为原子替换（tmp+rename）、幂等（已标记即跳过，重复启动零写盘）、可审计（审计流 log.jsonl 事件 `remote_policy_migrated`，恰一次）。**默认生成值（allowRemote 缺失/false）、损坏文件、未知版本一律不迁移**（不得把默认生成值洗白成历史授权）；
+- 无 settings.json + cordis 无显式 true → 不迁移任何授权，降级事件入审计流（**log.jsonl**，事件 `remote_policy_degraded`），提示开启方式；
+- 配置 schema version：缺失或 ≠1 → 按损坏处理（fail-closed，含「迁移冲突」态：未来版本携带的授权字段不被静默采纳），未来 schema 演进时在此分支做真实迁移。
+
+## R2 一审整改增量（分路径授权 × 撤销）
+
+- **新增 `remoteAuthorizations` 分路径授权**（extract/conflictReview/profile/dream/embed/viewerRemote，per-path grantedBy/grantedAt/note）：旧 `allowRemote:true` 只映射 extract；其余路径默认拒绝、需各自显式开启——升级后此前「未禁远即外发」的 conflictReview（server）与 profile/conflictReview（viewer）一律转为默认禁止，需在 settings.json 写 `remoteAuthorizations.<path>:{enabled:true}` 开启；
+- **viewer/server 授权改为实时判定**（resolveRuntimePolicy）：撤销 settings.json 授权即时生效，无需重启；重启链路同样不继承失效授权（`dispatch_blocked_remote_disabled` 拦截、job 保留）；
+- **`LM_REMOTE_ALLOWED` 正向凭证废除**：viewer/server 不再消费；插件改注入 `LM_REMOTE_PATHS`（按 settings 接管后合成）——历史 env 残留不构成放行；
+- **撤销边界**：授权生效期间已外发的内容（已发送到远程模型的消息、已完成的模型下载）不可撤回——撤销只阻断后续外呼；审计流保留已发生外呼的事件供事后核对。

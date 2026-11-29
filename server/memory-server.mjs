@@ -36,6 +36,8 @@ import { withFileLock } from "./file-lock.mjs";
 import { checkSecret } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { resolveJobKeyEnv } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源
+// M0-A (T1/T5)：远程授权运行时判定（settings.json 实时 × LM_REMOTE_PATHS 正向通道；LM_REMOTE_DISABLED 全局刹车优先）
+import { migrateLegacyGrant, readSettings, resolveRuntimePolicy } from "../plugin/lib/settings.mjs";
 
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".lm-memory");
 const contentHash = (s) => createHash("sha256").update(String(s).normalize("NFKC").replace(/\s+/g," ").trim()).digest("hex");
@@ -202,14 +204,16 @@ if (hfEnv) {
   // 双模型已在本地缓存时禁用远端访问：transformers.js 对缓存命中的模型仍可能发起远端清单请求，
   // 代理/网络抖动会卡住首次嵌入 60s+（recall-eval 曾间歇性 Request timed out）。首装无缓存时仍允许联网下载。
   const modelCached = (m) => { try { return fs.existsSync(path.join(hfEnv.cacheDir, ...m.split("/"))); } catch { return false; } };
-  // M0-A (R1-2/E5, ADR-0001)：远端模型下载同受系统级禁外发治理 —— 旧版只看缓存不看禁远开关。
-  // LM_REMOTE_DISABLED=1 时一律 allowRemoteModels=false；禁远且无本地缓存 → 嵌入降级纯词法 + 审计 embed_remote_blocked。
+  // M0-A (R1-2/E5/T1/T6, ADR-0001)：远端模型下载挂接分路径授权门 embed ——
+  // 旧版只看缓存不看禁远开关；上一版只看 LM_REMOTE_DISABLED。现统一走 resolveRuntimePolicy：
+  // 全局禁远（LM_REMOTE_DISABLED）优先，其次 settings.json remoteAuthorizations.embed / LM_REMOTE_PATHS 正向授权。
+  // 未授权且无本地缓存 → 嵌入降级纯词法 + 审计 embed_remote_blocked（零网络下载尝试：allowRemoteModels=false）。
   const bothCached = modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL);
-  const remoteBlocked = process.env.LM_REMOTE_DISABLED === "1";
+  const remoteBlocked = !resolveRuntimePolicy(MEM_DIR, "embed").allowed;
   hfEnv.allowRemoteModels = !bothCached && !remoteBlocked;
   if (EMB_ENABLED && !bothCached && remoteBlocked) {
     const blockedAudit = { ts: new Date().toISOString(), op: "embed_remote_blocked", by: "mcp:lm-memory",
-      reason: "LM_REMOTE_DISABLED=1 且本地无模型缓存，嵌入降级为纯词法（FTS/词面检索不受影响）" };
+      reason: "embed 路径未获授权（未显式开启 remoteAuthorizations.embed 或全局禁远）且本地无模型缓存，嵌入降级为纯词法（FTS/词面检索不受影响）" };
     try { fs.appendFileSync(LOG_PATH, JSON.stringify(blockedAudit) + "\n"); } catch {}
     console.error(`[memory] embed_remote_blocked ${JSON.stringify({ reason: blockedAudit.reason })}`);
   }
@@ -314,6 +318,16 @@ function audit(op, data = {}) {
   try { fs.appendFileSync(LOG_PATH, JSON.stringify(rec) + "\n"); } catch {}
   console.error(`[memory] ${op} ${JSON.stringify(data)}`);
 }
+// M0-A (T1/T3)：启动期策略审计 —— ①旧授权迁移落盘（幂等：已标记即跳过，重复启动零写盘）；
+// ②settings degraded（读取异常/损坏/未知版本）fail-closed 必须留痕（04 矩阵「禁止+审计」承诺）。
+try {
+  const migrated = migrateLegacyGrant(MEM_DIR, audit);
+  if (migrated.migrated) console.error(`[memory] remote_policy_migrated grantedBy=legacy-settings`);
+} catch (e) { console.error(`[memory] policy migration skipped: ${e?.message ?? e}`); }
+try {
+  const bootState = readSettings(MEM_DIR);
+  if (bootState.degraded) audit("remote_policy_degraded", { reason: String(bootState.error).slice(0, 120) });
+} catch {}
 // v0.10 记忆变更热流：区别于 log.jsonl 审计流（无内容），changes.jsonl 带内容摘要，
 // 供 dsh-lm-refresh 插件向「已开会话」实时推送记忆 delta（人脑式持续记忆流）。
 // v0.15.1 持久 outbox：事件与内容变更写入同一 SQLite 事务（commitMemoryTx 内 INSERT outbox 行），
@@ -419,8 +433,10 @@ function spawnHelperJob(jobFile, owner, job = null) {
   // 仅宿主自身未禁远时按名转发；宿主禁远 → helper 必被注入 LM_REMOTE_DISABLED=1。
   let keyEnv;
   try { keyEnv = resolveJobKeyEnv(job ?? JSON.parse(fs.readFileSync(jobFile, "utf8"))); } catch {}
+  // M0-A (T1/T5)：helper 是否获准远程 = extract 路径授权判定（resolveRuntimePolicy：全局禁远优先，
+  // settings.json / LM_REMOTE_PATHS 正向授权合成）——不再把「宿主未禁远」当作放行。
   const env = childEnv(process.env, {
-    allowRemote: process.env.LM_REMOTE_DISABLED !== "1",
+    allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed,
     keyEnv,
     forward: ["LM_EMBED"],
     set: { LM_MEMORY_DIR: MEM_DIR, LM_JOB_OWNER: owner },
@@ -544,6 +560,10 @@ function resolveReviewKey() {
 async function reviewConflictsAsync(pairs) {
   if (!pairs?.length || pairs.length > 20) return;
   if (process.env.LM_REMOTE_DISABLED === "1") { audit("conflict_review_skipped_remote_disabled", { total: pairs.length }); return; } // v0.15.1 系统级禁外发
+  // M0-A (T1, ADR-0001 §4)：conflictReview 出口挂接分路径授权门 —— 未显式授权（remoteAuthorizations.conflictReview）
+  // 即使未禁远、有 key 也不外发（手动启动 server 的旧漏洞：未禁远=放行）。
+  const policy = resolveRuntimePolicy(MEM_DIR, "conflictReview");
+  if (!policy.allowed) { audit("conflict_review_blocked_unauthorized", { total: pairs.length, reason: policy.reason }); return; }
   const key = resolveReviewKey();
   if (!key) { audit("conflict_review_skipped_no_key", { total: pairs.length }); return; }
   const raw = await (async () => {

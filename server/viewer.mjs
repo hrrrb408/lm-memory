@@ -11,7 +11,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
-import { readSettings } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件
+import { resolveRuntimePolicy } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件（实时）
 
 const PORT = Number(process.argv[2] || 7640);
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
@@ -26,9 +26,9 @@ async function call(name, args) {
     mcp = new Client({ name: "viewer", version: "0.1" });
     await mcp.connect(new StdioClientTransport({
       command: process.execPath, args: [SERVER],
-      // M0-A (R2-3)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
-      // viewer 已显式授权时按名转发 ZAI key（server 冲突复核仍需 env 凭据）；未授权 → server 子进程被禁远。
-      env: childEnv(process.env, { allowRemote: remoteAuthorized(), keyEnv: "ZAI_CODING_CN_API_KEY", set: { LM_MEMORY_DIR: MEM_DIR } }),
+      // M0-A (R2-3/T1)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
+      // extract 路径授权实时判定（settings.json × LM_REMOTE_PATHS）；未授权 → server 子进程被禁远。
+      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", set: { LM_MEMORY_DIR: MEM_DIR } }),
     }));
   }
   try {
@@ -39,18 +39,17 @@ async function call(name, args) {
 }
 const ro = () => new DatabaseSync(DB_PATH, { readOnly: true });
 const rw = () => { const d = new DatabaseSync(DB_PATH); d.exec("PRAGMA busy_timeout=5000;"); return d; };
-// M0-A (R1-2/E3/E4, ADR-0001)：viewer 远程处理正向授权门 —— LM_REMOTE_DISABLED 仍是最外层刹车，
-// 但「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，旧版即恢复外发）：需显式授权，
-// 即 settings.json allowRemote:true（插件注入 LM_REMOTE_ALLOWED=1 时同样成立）。无授权 + 无 key 即不外呼。
-const remoteAuthorized = () => {
-  if (process.env.LM_REMOTE_DISABLED === "1") return false;
-  if (process.env.LM_REMOTE_ALLOWED === "1") return true;
-  try { return readSettings(MEM_DIR).settings.allowRemote === true; } catch { return false; }
-};
+// M0-A (R1-2/E3/E4 + T1/T5, ADR-0001)：viewer 远程处理分路径授权门 ——
+// LM_REMOTE_DISABLED 是最外层刹车；「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，
+// 旧版即恢复外发）。授权事实源 = settings.json（实时读，撤销即时生效）× 插件注入的 LM_REMOTE_PATHS 正向通道。
+// 不消费历史 LM_REMOTE_ALLOWED——env 残留不构成放行（T5：不得仅凭历史 env 继承失效授权）。
+// profile 与 conflictReview 是两条独立路径：Viewer 显式触发（POST /api/profile/refresh、GET /api/conflicts）
+// ≠授权——必须对应路径在 settings.json remoteAuthorizations 显式 enabled 才外呼（T1 六条第 6 条）。
+const remoteAuthorized = (path) => resolveRuntimePolicy(MEM_DIR, path).allowed;
 // M0-A (R2-1/2)：ZAI_KEY 去 ~/.dsh/.credentials.yaml 直读 —— 凭据仅 env 来源（未声明来源 = 无凭据 = 不外呼）。
 const ZAI_KEY = () => process.env.ZAI_CODING_CN_API_KEY;
-async function llm(prompt) {
-  if (!remoteAuthorized()) return ""; // M0-A：无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
+async function llm(prompt, path) {
+  if (!remoteAuthorized(path)) return ""; // M0-A：对应路径无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
   const key = ZAI_KEY(); if (!key) return "";
   for (let i = 0; i < 2; i++) {
     try {
@@ -76,7 +75,7 @@ async function genProfile() {
 - 结尾列 6-12 个关键词 chips（用、分隔）
 
 记忆库：
-${body}`);
+${body}`, "profile");
   const rec = { summary: out.trim(), generated_at: new Date().toISOString() };
   try { const d = rw(); d.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile', ?)").run(JSON.stringify(rec)); } catch {}
   return rec;
@@ -114,8 +113,8 @@ async function conflictCandidates() {
   const r = findConflictPairs(ro(), { maxPairs: 20 });
   const pairs = r.pairs.map((p) => ({ ...p, verdict: conflictReviewVerdict(p.old, p.new) }));
   const pending = pairs.filter((p) => p.verdict === null);
-  if (pending.length && llmAvailable()) {
-    const raw = await llm(buildReviewPrompt(pending));
+  if (pending.length && llmAvailable("conflictReview")) {
+    const raw = await llm(buildReviewPrompt(pending), "conflictReview");
     const verdicts = parseReview(raw, pending.length);
     if (verdicts) {
       // v.i 是模型答的候选下标（buildReviewPrompt 按 pending 顺序编号），
@@ -137,7 +136,7 @@ async function conflictCandidates() {
   };
 }
 // M0-A：授权门先行 —— 未显式授权时 GET /api/conflicts 只返回规则候选（verdict 全 null），绝不自动外呼复核。
-function llmAvailable() { if (!remoteAuthorized()) return false; try { return !!ZAI_KEY(); } catch { return false; } }
+function llmAvailable(path) { if (!remoteAuthorized(path)) return false; try { return !!ZAI_KEY(); } catch { return false; } }
 
 const KIND_META = {
   preference: ["偏好", "#c8402e"], fact: ["事实", "#2563eb"], procedure: ["经验", "#0f766e"],
