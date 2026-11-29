@@ -195,7 +195,8 @@ async function runServer(memDir, env, waitMs, predicate) {
 
 test('E5b 行为：禁远 + 无本地缓存 → 审计 embed_remote_blocked（嵌入降级纯词法）', async (t) => {
   const dir = temp(t, 'lm-gate-e5b-');
-  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 2000, (text) => text.includes('embed_remote_blocked')); // 轮询上限 2s
+  // 降级生效点在 transformers 动态 import 之后（冷缓存实测约 5s）——轮询上限 10s，以审计真实落盘为准
+  const log = await runServer(dir, { LM_REMOTE_DISABLED: '1' }, 10000, (text) => text.includes('embed_remote_blocked'));
   assert.match(log, /embed_remote_blocked/, '禁远且无缓存必须在启动降级点真实落盘审计');
 });
 
