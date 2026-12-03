@@ -10,7 +10,7 @@ import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
 import { confirmedOutcomes, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
-import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, pendingRevocationPath, policyWriteFailureActive, readSettings, REMOTE_PATHS, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
+import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, policyWriteFailureActive, readSettings, REMOTE_PATHS, resolveRemotePolicy, revocationUnconfirmedActive, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
 import { filterTextsForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -202,7 +202,8 @@ function registerSettingsApi(ctx, applied, opts = {}) {
       restricted: opts.restricted === true, // P1-05：受限状态可见（配置损坏 + 项目作用域无法确认）
       // R5 (P0-01)：授权不可确认态可见 —— 撤销/收紧写入失败（pending-revocation 标记在场）。
       // M0-A-R6 (B)：双写失败（标记自身写失败）→ 进程内授权写入失效态同样可见（不只以 marker 判断故障）。
-      policyWriteFailed: (() => { try { return fs.existsSync(pendingRevocationPath(MEM_DIR)) || policyWriteFailureActive(); } catch { return policyWriteFailureActive(); } })(),
+      // M0-A-R7 (B1)：DB meta 撤销状态同样可见（跨进程失效载体；宿主重载后 marker 已丢而 meta 载体仍在）。
+      policyWriteFailed: (() => { try { return revocationUnconfirmedActive(MEM_DIR); } catch { return policyWriteFailureActive(); } })(),
       applied: {
         projectMemory: applied.settings.projectMemory,
         confirmedOutcomes: applied.settings.confirmedOutcomes,
@@ -606,7 +607,11 @@ export default function apply(ctx, config) {
         ts: new Date().toISOString(), op: 'remote_policy_write_failed', by: 'plugin:lm-memory',
         target: configSourcePath(MEM_DIR), category: sourceWrite.category ?? 'unknown',
         tightening: sourceWrite.tightening === true, deniedPaths: sourceWrite.deniedPaths ?? [],
-        pendingRevocation: sourceWrite.pendingRevocation === true, error: sourceWrite.error,
+        pendingRevocation: sourceWrite.pendingRevocation === true,
+        // M0-A-R7 (B1)：跨进程失效载体可见（marker/meta；审计可核对双写失败时的兜底通道）
+        metaRevocationState: sourceWrite.metaRevocationState === true,
+        revocationCarrier: sourceWrite.revocationCarrier ?? null,
+        error: sourceWrite.error,
       }) + '\n'); } catch {}
     }
     if (!legacyCapture || legacyCapture.dir !== MEM_DIR) legacyCapture = captureStore(MEM_DIR);

@@ -182,6 +182,43 @@ reset 落盘语义从「删除 remoteAuthorizations 键（= 未声明）」收�
 宿主重放 apply 携带 YAML 新式分路径授权（含 allowRemote 兼容授予的 extract）不得在 reset 后
 回退生效；重新开启须显式逐路径保存。
 
+## R7 复验整改补充语义（基线 448784c；I1–I7 正文不变，以下为 R6 两项未决跨进程缺陷的定向收口）
+
+### R7-1 撤销意图的 DB meta 持久通道（对 I3 的跨进程补全）
+
+R6-2 的进程内失效态只覆盖发生写失败的进程；双写失败（事实源 rename EIO + 标记写 EIO）时盘上
+无 marker，独立子进程（真实 settings.mjs 全新模块实例）按陈旧事实源继续放行——外审 R7 复验
+实测复现。收口：收紧写入失败时撤销意图**同步持久化到 lm-memory 库 meta 表**
+（`<事实源目录>/memory.db`，键 `remote_policy_state`，值 `{"state":"revocation-unconfirmed","since":…}`）
+——与 JSON 事实源/标记文件**不同故障面**（不同文件 + SQLite 原生 VFS 不经 JS fs 写入层，
+rename EIO 注入面打不到）。不可确认态判定扩展为：进程内失效态 → pending marker → **DB meta
+撤销状态** → 正常裁决；一次成功写入清除 meta 状态（与 marker 同语义）。宿主可见性聚合
+`revocationUnconfirmedActive`（marker ‖ 进程内 ‖ meta）接入设置页 `policyWriteFailed` 与审计
+（`revocationCarrier` 记录 marker/meta 载体分布）。跨进程可见性行为级实证：真实独立子进程判定
+拒绝（R7-B1）；同一长驻 project backend 后续派发可靠拒绝 + loopback stub 零新增请求（R7-B1b）。
+接口核验结论（为何不选宿主级停止）：DSH `ctx.jobs`（JobRegistry.kill）只覆盖注册在宿主作业表
+内的作业，插件自产的 MCP backend / detached extract helper / viewer 子进程不在其中；
+插件自管 `project-backends.close()` 只覆盖 MCP backend（helper 是 detached spawn，且停止后
+新请求立即重 spawn）——停止均不构成可靠跨进程撤销，故选独立失效通道。
+
+### R7-2 revocation-unconfirmed 拦截前移到继承裁决之前（对 I2/R6-3 的顺序修正）
+
+外审 R7 复验反例：主 settings `allowRemote:false` + 陈旧事实源 `extract.enabled:true` + 项目无
+独立授权 + 事实源重写失败（marker 正常落盘）→ 主库自身拒 `policy-write-failed`，但继承分支
+`inherited.allowed`（陈旧事实源显式决策进入继承基线）的提前返回发生在不可确认态检查之前 →
+项目继承仍 allowed。收口：unconfirmed 拦截**前移为统一入口**（项目独立决策判定之后、主库
+settings 读取之前），继承分支整体覆盖——不可确认态下陈旧事实源承载的决策（sourceExtract）
+不得进入继承基线，只有 settings 自身可实时复现的决策可放行：项目独立显式决策（语义不变，
+`authorized`）、主库 settings 分路径决策（`authorized-inherited` / `inherited-denied`）、主库
+旧字段（经 `resolveRemotePolicy` settings-only 裁决）；其余一律 `policy-write-failed`。
+R6-3 的继承裁决规则与 R5 冻结的 reason 可区分性保持不变。
+
+### R7 实现级注意事项（跨进程元状态读取）
+
+meta 读路径**不缓存缺席态**：库文件可能由其他进程随后创建（B1b 实证：长驻 backend 在宿主建库
+前缓存缺席态会永久失明，撤销通道失效）；仅成功打开的连接按库路径缓存（autocommit SELECT
+每次判定可见最新已提交状态）。
+
 ## 边界（如实声明）
 
 - `remote-policy.json` 的新鲜度 = 最近一次插件 apply 成功。cordis 对配置变更重放 apply 是宿主契约；
@@ -189,19 +226,16 @@ reset 落盘语义从「删除 remoteAuthorizations 键（= 未声明）」收�
   普通写失败审计名 `remote_policy_write_failed`，R4 旧名 `remote_policy_source_write_failed` 已并入），
   子进程读到的是最近一次成功写入的声明。相较 env 快照（进程存续期内永不更新），本机制使「长驻期间
   YAML 修改」可实时生效；「宿主完全死亡且文件陈旧」是协同边界，由下一轮宿主启动收敛；
-  收紧写失败窗口由 §R5-1 的持久标记独立兜底。
+  收紧写失败窗口由 §R5-1 的持久标记独立兜底（R7 起另有 §R7-1 DB meta 跨进程通道）。
 - R6-2 边界（如实声明）：已发出的网络请求不可撤回——失效态只阻断「此后」的授权判定；
   进程内失效态只覆盖发生写失败的那个进程，跨进程传播依赖持久标记；不对任意 OS 级故障
   （如目录整体不可写、磁盘故障）提供无限保证——fail-closed 方向不劣化即为契约。
-
-- `remote-policy.json` 的新鲜度 = 最近一次插件 apply 成功。cordis 对配置变更重放 apply 是宿主契约；
-  apply 内写失败在插件日志与审计流留痕（R5 起：收紧写失败额外进入授权不可确认态，见 §R5-1；
-  普通写失败审计名 `remote_policy_write_failed`，R4 旧名 `remote_policy_source_write_failed` 已并入），
-  子进程读到的是最近一次成功写入的声明。相较 env 快照（进程存续期内永不更新），本机制使「长驻期间
-  YAML 修改」可实时生效；「宿主完全死亡且文件陈旧」是协同边界，由下一轮宿主启动收敛；
-  收紧写失败窗口由 §R5-1 的持久标记独立兜底。
+- R7-1 边界（如实声明）：DB meta 通道与 JSON 事实源/标记同为盘上持久态——JS fs 与 SQLite
+  同盘同介质整盘故障时无持久载体，只剩进程内语义（跨进程不保证）；已发出的网络请求不可撤回
+  （只阻断此后判定）；meta 读取故障回退 marker/进程内语义（不因 meta 故障放大拒绝面），
+  meta 值非法 JSON 按 fail-closed 记为不可确认（直到一次成功写入清除）。
 - `LM_POLICY_SOURCE` 指向的文件与 settings.json 同在库目录治理下：能写该文件的主体本就能写
-  settings.json，威胁模型内不新增攻击面。
+  settings.json（meta 表在库目录 memory.db 内，同一边界内，不新增攻击面）。
 - 测试纪律：行为断言一律走真实函数执行 / 真实 spawn / 真实 fetch stub（loopback + 合成数据）；
   静态字符串匹配仅作辅助证据，不单独证明安全行为；测试不得注入 `LM_REMOTE_DISABLED`
   掩盖分路径授权缺陷。

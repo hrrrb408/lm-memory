@@ -372,10 +372,86 @@ export const pendingRevocationForSource = sourceFile => path.join(path.dirname(s
 // 持久标记（子进程无法感知宿主进程的内存态）；不对任意 OS 级故障提供无限保证（见 14-r6 报告边界节）。
 let inProcessPolicyWriteFailure = false;
 export const policyWriteFailureActive = () => inProcessPolicyWriteFailure; // 宿主设置页/审计复用
-// 不可确认态判定 = 持久标记在场 ‖ 进程内授权写入失效态（B：不得仅以 marker 是否存在判断故障）。
+// ===== M0-A-R7 (B1)：撤销意图的 DB meta 持久通道（跨进程失效载体） =====
+// 外审复现（R6-B 残留面）：事实源 rename EIO + 标记写 EIO 双写失败 → 盘上无 marker，进程内失效态
+// （模块级标志）只覆盖发生写失败的进程 → 独立子进程（真实 settings.mjs 全新模块实例）按陈旧事实源
+// 继续放行。通道选择（接口核验结论，详见 docs/m0-a 15-r7 报告）：DSH 宿主级停止（ctx.jobs 的
+// JobRegistry.kill 只覆盖注册在宿主作业表内的作业；插件自产的 MCP backend/extract helper/viewer
+// 子进程不在其中）与插件自管停止（project-backends close() 只覆盖 MCP backend，helper 是 detached
+// spawn 且停止后新请求立即重spawn——均不构成可靠的跨进程撤销）→ 采用**独立失效通道**：撤销意图
+// 持久化到 lm-memory 库 meta 表（<事实源目录>/memory.db，node:sqlite）——与 JSON 事实源/标记文件
+// **不同故障面**（不同文件 + 不同 API：SQLite 原生 VFS 不经 JS fs 写入层，rename EIO 注入面打不到）。
+// 写侧：收紧写入失败时同步写 meta remote_policy_state='revocation-unconfirmed'（带时间戳）；
+// 清除：一次成功写入清除（与 marker 同语义）。读取顺序（revocationUnconfirmed）：进程内失效态 →
+// pending marker → DB meta（独立子进程可见）→ 正常裁决。
+// 边界（如实声明）：JS fs 与 SQLite 同盘同介质整盘故障时无持久载体，只剩进程内语义（跨进程不保证）
+// ——不对任意 OS 级故障提供无限保证（与 R6 声明一致，fail-closed 方向不劣化即为契约）。
+const REMOTE_POLICY_META_KEY = 'remote_policy_state'; // meta 表键名（库级单例状态）
+const REMOTE_POLICY_STATE_UNCONFIRMED = 'revocation-unconfirmed';
+let _DatabaseSync = null;
+try { ({ DatabaseSync: _DatabaseSync } = await import('node:sqlite')); } catch {} // Host 无 node:sqlite → meta 通道不可用（回退 marker/进程内语义）
+const _metaDbCache = new Map(); // <库目录>/memory.db → DatabaseSync | null（null = 打开失败，避免反复重试）
+const metaDbPath = dir => path.join(dir, 'memory.db');
+// 打开库连接（缓存）。create:false 读路径（库不在场即无状态，不因读而创建库文件）；
+// create:true 写路径（撤销状态必须落库，允许创建）。busy_timeout 与 server 侧并发写共存。
+function metaDb(dir, { create = false } = {}) {
+  if (!_DatabaseSync) return null;
+  const file = metaDbPath(dir);
+  const hit = _metaDbCache.get(file);
+  if (hit) return hit; // 有效连接直接复用
+  // 缺席/打开失败一律不缓存（含 create:false）——库文件可能由其他进程随后创建（R7-B1b 实证：
+  // 长驻 backend 在宿主建库前缓存缺席态会永久失明，跨进程撤销通道失效）；仅成功连接入缓存。
+  let db = null;
+  try {
+    if (!create && !fs.existsSync(file)) return null;
+    db = new _DatabaseSync(file);
+    db.exec('PRAGMA busy_timeout=2000');
+    if (create) db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  } catch { db = null; }
+  if (db) _metaDbCache.set(file, db);
+  return db;
+}
+const evictMetaDb = dir => _metaDbCache.delete(metaDbPath(dir));
+// 读撤销状态；仅 'revocation-unconfirmed' 视为不可确认（为未来状态留枚举位）。任何异常 → 无状态
+// （回退 marker/进程内语义，不因 meta 读取故障放大拒绝面）；value 非法 JSON 按 fail-closed 记为不可确认。
+function readRemotePolicyMetaState(dir) {
+  const db = metaDb(dir);
+  if (!db) return null;
+  try {
+    const raw = db.prepare('SELECT value FROM meta WHERE key=?').get(REMOTE_POLICY_META_KEY)?.value;
+    if (raw == null) return null;
+    try { return JSON.parse(raw)?.state ?? null; } catch { return REMOTE_POLICY_STATE_UNCONFIRMED; }
+  } catch { evictMetaDb(dir); return null; }
+}
+function persistRevocationMeta(dir, payload) {
+  const db = metaDb(dir, { create: true });
+  if (!db) return false;
+  try {
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(REMOTE_POLICY_META_KEY,
+      JSON.stringify({ state: REMOTE_POLICY_STATE_UNCONFIRMED, since: new Date().toISOString(), ...payload }));
+    return true;
+  } catch { evictMetaDb(dir); return false; }
+}
+function clearRevocationMeta(dir) {
+  const db = metaDb(dir); // 库不在场即无状态可清（清除路径绝不创建库文件）；无库 = 已清（幂等）
+  if (!db) return true;
+  try { db.prepare('DELETE FROM meta WHERE key=?').run(REMOTE_POLICY_META_KEY); return true; }
+  catch { evictMetaDb(dir); return false; }
+}
+// 不可确认态判定 = 持久标记在场 ‖ 进程内授权写入失效态 ‖ DB meta 撤销状态（R7-B1：独立子进程
+// 可见的跨进程失效载体；读取顺序：进程内 → marker → meta）。
 const revocationUnconfirmed = (sourceFile) => {
+  if (inProcessPolicyWriteFailure) return true;
   try { if (fs.existsSync(pendingRevocationForSource(sourceFile))) return true; } catch {}
-  return inProcessPolicyWriteFailure;
+  return readRemotePolicyMetaState(dirOf(sourceFile)) === REMOTE_POLICY_STATE_UNCONFIRMED;
+};
+// R7 (B1)：宿主可见性聚合（设置页 policyWriteFailed 等）——marker ‖ 进程内失效态 ‖ DB meta 状态。
+// 与 revocationUnconfirmed 的差异：以库目录为锚（宿主视角无 LM_POLICY_SOURCE 重定向），覆盖
+// 「宿主重载后 marker 已丢但 meta 载体仍在」的可见性。
+export const revocationUnconfirmedActive = (memoryDir) => {
+  if (inProcessPolicyWriteFailure) return true;
+  try { if (fs.existsSync(pendingRevocationPath(memoryDir))) return true; } catch {}
+  return readRemotePolicyMetaState(memoryDir) === REMOTE_POLICY_STATE_UNCONFIRMED;
 };
 // resolveRuntimePolicy 的 path 形参遮蔽 node:path —— 目录运算一律经模块级助手（防逐字踩坑）。
 const dirOf = file => path.dirname(file);
@@ -418,11 +494,14 @@ export function writeConfigSource(memoryDir, yamlConfig) {
     fs.renameSync(temp, file); // 原子替换：无撕裂窗口
     try { if (fs.existsSync(marker)) fs.rmSync(marker, { force: true }); } catch {} // 重写成功 → 清除不可确认态
     inProcessPolicyWriteFailure = false; // M0-A-R6 (B)：一次成功写入清除进程内授权失效态
-    return { ok: true, tightening, deniedPaths, clearedPendingRevocation: true };
+    const clearedRevocationMeta = clearRevocationMeta(path.dirname(file)); // M0-A-R7 (B1)：同步清除 DB meta 撤销状态
+    return { ok: true, tightening, deniedPaths, clearedPendingRevocation: true, clearedRevocationMeta };
   } catch (error) {
     const message = String(error?.message ?? error).slice(0, 160);
     const category = String(error?.code ?? 'unknown');
     let pendingRevocation = false;
+    let metaRevocationState = false;
+    let revocationCarrier = null; // 持久失效载体（marker/meta），审计与设置页可见
     if (tightening) {
       // M0-A-R6 (B)：收紧写入失败 → 同时置进程内授权失效态（先置位：即便标记落盘成功，
       // 本进程后续判定也走不可确认态直至成功写入——与「直到一次成功写入清除」语义一致）。
@@ -433,11 +512,17 @@ export function writeConfigSource(memoryDir, yamlConfig) {
           version: 1, pendingSince: new Date().toISOString(), target: file, category, deniedPaths, error: message,
         }) + '\n', { mode: 0o600 });
         pendingRevocation = true;
+        revocationCarrier = 'marker';
       } catch (markerError) {
         try { fs.appendFileSync(path.join(path.dirname(marker), 'log.jsonl'), JSON.stringify({ ts: new Date().toISOString(), op: 'remote_policy_write_failed', by: 'plugin:lm-memory', target: file, category: 'marker-write-failed', error: String(markerError?.message ?? markerError).slice(0, 120) }) + '\n'); } catch {}
       }
+      // M0-A-R7 (B1)：撤销意图同步持久化到 DB meta（跨进程失效载体）——标记写失败（双写失败）时
+      // 由此兜底跨进程可见性；标记写成功时同样写入（双通道冗余，故障面互不覆盖）。
+      metaRevocationState = persistRevocationMeta(path.dirname(file), { target: file, category, deniedPaths, error: message });
+      if (metaRevocationState && revocationCarrier !== 'marker') revocationCarrier = 'meta';
+      else if (metaRevocationState) revocationCarrier = 'marker+meta';
     }
-    return { ok: false, error: message, category, tightening, deniedPaths, pendingRevocation };
+    return { ok: false, error: message, category, tightening, deniedPaths, pendingRevocation, metaRevocationState, revocationCarrier };
   }
 }
 
@@ -492,7 +577,9 @@ export function readConfigSource(memoryDir, env = process.env) {
 // 继承拒绝/允许使用可区分 reason：authorized-inherited / inherited-denied / inherited-unconfirmed——
 // 「主库撤销继承权限」与「项目独立授权」在审计流中不混淆。
 // M0-A-R6 (C)：继承基线复用主库同一 resolveRemotePolicy 裁决（主事实源显式决策先于旧字段兼容层，
-// 不在继承逻辑里重新实现旧字段放行规则）；(B)：不可确认态 = 持久标记 ‖ 进程内授权写入失效态。
+// 不在继承逻辑里重新实现旧字段放行规则）；(B)：不可确认态 = 持久标记 ‖ 进程内授权写入失效态；
+// M0-A-R7 (B1)：‖ DB meta 撤销状态（独立子进程可见的跨进程失效载体）；(B2)：unconfirmed 拦截
+// 前移到继承裁决之前（统一入口，事实源承载决策不得进入继承基线，继承分支自然被覆盖）。
 export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
   if (env.LM_REMOTE_DISABLED === '1') return { allowed: false, grantedBy: null, reason: 'remote-disabled' }; // ①层：全局禁远只收紧
   if (!REMOTE_PATHS.includes(path)) return { allowed: false, grantedBy: null, reason: 'unknown-path' }; // ⑥层：白名单外拒绝
@@ -510,6 +597,15 @@ export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
       return projectDecision.enabled === true
         ? { allowed: true, grantedBy: projectDecision.grantedBy ?? 'user-settings', reason: 'authorized' }
         : { allowed: false, grantedBy: null, reason: 'explicit-denied' };
+    // M0-A-R7 (B2)：revocation-unconfirmed 拦截前移（统一入口，继承分支整体覆盖）——
+    // 外审反例：主 settings allowRemote:false + 陈旧事实源 extract.enabled:true + 项目无独立授权 +
+    // 事实源重写失败（marker 在场）→ 主库自身拒 policy-write-failed，但继承分支按陈旧事实源
+    // extract 显式决策提前放行（inherited.allowed 的提前返回发生在不可确认态检查之前）。
+    // 语义：不可确认态下，主库事实源（陈旧）承载的一切授权决策不得进入继承基线；只有「settings
+    // 自身可实时复现」的决策可以放行——项目独立决策（上方，⑥语义不变）与主库 settings 实时决策
+    // （mainDecision / mainOnly 旧字段，下方）都不经陈旧事实源，不受影响（与主库自身 settings-only
+    // 例外一致，R5-P01-b ②冻结语义）。
+    const unconfirmed = revocationUnconfirmed(source.file);
     // 主库 settings 实时读（与事实源同目录；degraded/unreadable → 继承授权失效，fail-closed）
     let mainState = null;
     try { mainState = readSettings(dirOf(source.file)); }
@@ -529,23 +625,25 @@ export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
         // 主 YAML remoteAuthorizations.extract.enabled:false → 主库自身 resolveRemotePolicy=explicit-denied，
         // 旧实现跳过事实源显式决策层、直接按旧字段放行 → authorized-inherited（裁决不一致）。
         // 主 settings 未声明本路径时旧字段接管语义保持：显式 false 仍拒绝（settingsOverrideOff）。
+        // M0-A-R7 (B2)：不可确认态（拦截已前移）→ sourceExtract（陈旧事实源承载）不得进入继承基线。
         const mainOnly = { allowRemote: mainState.settings.allowRemote === true };
         if (mainState.settings.remoteAuthorizations !== undefined) mainOnly.remoteAuthorizations = mainState.settings.remoteAuthorizations;
-        const sourceExtract = source.valid ? source.remoteAuthorizations?.extract : null;
+        const sourceExtract = source.valid && !unconfirmed ? source.remoteAuthorizations?.extract : null;
         const baseline = sourceExtract ? { allowRemote: mainOnly.allowRemote, remoteAuthorizations: { extract: sourceExtract } } : mainOnly;
         const inherited = resolveRemotePolicy(baseline, mainState, path);
         if (inherited.allowed)
           return { allowed: true, grantedBy: inherited.grantedBy, reason: inherited.grantedBy === 'explicit-config' ? 'authorized' : 'authorized-inherited' };
-        // M0-A-R6 (B)：不可确认态（持久标记 ‖ 进程内授权写入失效态）——主 settings 自身可实时复现的
-        // 允许已在上方放行，其余事实源承载决策一律拒绝（与主库自身 marker 语义一致）。
-        if (revocationUnconfirmed(source.file))
+        // M0-A-R6 (B)/R7 (B2)：不可确认态（持久标记 ‖ 进程内授权写入失效态 ‖ DB meta 撤销状态）——
+        // 拦截已前移至此处之前（sourceExtract 已被排除），settings 自身可实时复现的允许已在上方放行，
+        // 其余一律拒绝（与主库自身 marker 语义一致）。
+        if (unconfirmed)
           return { allowed: false, grantedBy: null, reason: 'policy-write-failed' };
         return { allowed: false, grantedBy: null, reason: 'inherited-denied' };
       }
     }
-    // R5 (P0-01)/R6 (B)：授权不可确认态（撤销写入失败的持久标记 ‖ 进程内授权写入失效态）——
-    // 事实源承载的路径一律拒绝（B：不得仅以 marker 是否存在判断故障）。
-    if (revocationUnconfirmed(source.file))
+    // R5 (P0-01)/R6 (B)/R7 (B2)：授权不可确认态（撤销写入失败的持久标记 ‖ 进程内授权写入失效态 ‖
+    // DB meta 撤销状态）——事实源承载的路径一律拒绝（B：不得仅以 marker 是否存在判断故障）。
+    if (unconfirmed)
       return { allowed: false, grantedBy: null, reason: 'policy-write-failed' };
     // 沿用主库 YAML（事实源逐路径决策 + allowRemote 兼容授予仅 extract；项目未声明时 YAML 允许即沿用）
     if (!source.valid && !state.present)

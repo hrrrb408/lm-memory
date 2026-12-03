@@ -5,6 +5,7 @@
 // 整改 commit 绑定：5c0979c（T7 commit 绑定要求，沿用 R2/R3 两段式）。
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；R5 用例随整改 commit 3a9b00d 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 // 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；R6 用例随整改 commit eeb4dfe 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
+// 绑定：分支 m0-a，R7 六审复验整改批（基线 448784c；R7 用例随整改 commit 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1212,4 +1213,239 @@ test('R6-D reset = 六条路径有效权限明确关闭：新式 YAML 分路径�
     assert.equal(r.reason, 'explicit-denied', `${p} 拒绝原因 = settings 明确关闭（explicit-denied）`);
   }
   assert.deepEqual(resolveRuntimePolicy(dir, 'dream', {}), { allowed: false, grantedBy: null, reason: 'explicit-denied' }, '全路径显式关闭逐路径生效');
+});
+
+// ======================================================================
+// M0-A 第七轮外审复验整改（R7，基线 448784c）——先红灯复现，后修复绿灯。
+// 外审复现的两个未决缺陷（R6-B/R6-C 的残留跨进程面）：
+// B1 跨进程撤销通道：父进程双写失败（事实源 rename EIO + 标记写 EIO）→ 盘上无 marker，
+//    进程内失效态（模块级标志）只覆盖本进程 → 独立子进程（真实 settings.mjs 全新模块实例）
+//    按陈旧事实源继续放行 → 撤销意图持久化到 lm-memory DB meta（remote_policy_state，
+//    memory.db 与 JSON 事实源/标记不同故障面：不同文件 + SQLite 原生 VFS 不经 JS fs 写入层）。
+// B2 继承拦截顺序：主 settings allowRemote:false + YAML extract.enabled:true + 项目无独立授权
+//    + 注入事实源 rename EIO（marker 正常落盘）→ 主库拒 policy-write-failed，但继承分支
+//    inherited.allowed 的提前返回发生在 revocation-unconfirmed 检查之前 → 项目继承仍 allowed
+//    → unconfirmed 拦截前移到继承裁决之前（统一入口，事实源承载决策不得进入继承基线）。
+// ======================================================================
+
+// 真实独立子进程判定（跨进程可见性实测锚）：spawn 全新 node 进程 import 真实 settings.mjs——
+// 模块级失效态/连接缓存绝不与父进程共享；env 最小白名单（无 LM_POLICY_SOURCE → 走库目录默认事实源，
+// 与 legacy/同库生产形态同构；无 LM_REMOTE_DISABLED/历史 env 注入）。
+function spawnSettingsVerdict(t, dir, pathName = 'extract') {
+  const script = `const { resolveRuntimePolicy } = await import(${JSON.stringify(new URL('../plugin/lib/settings.mjs', import.meta.url).href)});
+    console.log(JSON.stringify(resolveRuntimePolicy(${JSON.stringify(dir)}, ${JSON.stringify(pathName)}, {})));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8', timeout: 20000, cwd: ROOT,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir },
+  });
+  assert.equal(r.status, 0, `独立子进程应正常退出：${r.stderr?.slice(0, 300)}`);
+  return JSON.parse((r.stdout ?? '').trim().split('\n').pop());
+}
+
+// DB meta 撤销状态直证（不经被测代码，直接读库验证持久化形态；meta 表缺失 = 无状态 = null）
+async function readMetaRow(dir) {
+  const { DatabaseSync } = await import('node:sqlite');
+  let db;
+  try { db = new DatabaseSync(path.join(dir, 'memory.db')); } catch { return null; }
+  try { return db.prepare('SELECT value FROM meta WHERE key=?').get('remote_policy_state') ?? null; }
+  catch { return null; }
+  finally { try { db.close(); } catch {} }
+}
+
+test('R7-B1 跨进程撤销：父进程双写失败（盘上无 marker）→ 独立子进程再次判定必须拒绝（DB meta 通道）', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, pendingRevocationPath } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r7-b1-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true }); // 旧事实源：YAML 允许 extract
+  // ① 真实独立子进程正向对照：全新 settings.mjs 模块实例按事实源允许
+  const before = spawnSettingsVerdict(t, dir);
+  assert.deepEqual(before, { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '① 正向对照：独立子进程 extract 允许');
+  // ② 父进程注入双写失败：事实源原子替换（rename EIO）+ 标记落盘（writeFileSync EIO）
+  const realRename = fs.renameSync, realWrite = fs.writeFileSync;
+  const eio = (what) => { const e = new Error(`EIO: injected ${what} failure`); e.code = 'EIO'; return e; };
+  fs.renameSync = (a, b) => { if (String(b).endsWith('remote-policy.json')) throw eio('rename'); return realRename(a, b); };
+  fs.writeFileSync = (f, ...rest) => { if (String(f).endsWith('remote-policy.pending-revocation')) throw eio('marker-write'); return realWrite(f, ...rest); };
+  t.after(() => { fs.renameSync = realRename; fs.writeFileSync = realWrite; });
+  const r = writeConfigSource(dir, { allowRemote: false }); // 宿主 apply：YAML 撤销 + 双写失败
+  fs.renameSync = realRename; fs.writeFileSync = realWrite; // 解除注入（meta 通道验证与恢复写入需真实 fs/独立 API 面）
+  assert.equal(r.ok, false);
+  assert.equal(r.tightening, true, '② 撤销 = 收紧（R5/R6 判定一致）');
+  assert.equal(r.pendingRevocation, false, '② 标记自身写失败 → 无 marker 载体（外审反例前提）');
+  assert.equal(fs.existsSync(pendingRevocationPath(dir)), false, '② 盘上确无 marker');
+  // ③ 撤销意图同步持久化到 DB meta（跨进程失效载体；不同故障面：memory.db + SQLite API，不经 JS fs 写入层）
+  assert.equal(r.metaRevocationState, true, '③ writeConfigSource 结果如实上报 meta 载体置位');
+  const metaRow = await readMetaRow(dir);
+  assert.ok(metaRow, '③ memory.db meta 表 remote_policy_state 行在场（直读库验证）');
+  const metaValue = JSON.parse(metaRow.value);
+  assert.equal(metaValue.state, 'revocation-unconfirmed', '③ meta 状态 = revocation-unconfirmed（带时间戳）');
+  assert.ok(metaValue.since, '③ meta 携带 since 时间戳');
+  // ④ 独立子进程再次判定：必须拒绝（跨进程可见性实测——子进程无父进程的模块内失效态）
+  const after = spawnSettingsVerdict(t, dir);
+  assert.equal(after.allowed, false, '外审反例位：旧实现此处 allowed=true（独立子进程无进程内失效态、盘上无 marker → 陈旧事实源放行）');
+  assert.equal(after.reason, 'policy-write-failed', '④ 拒绝原因 = 撤销不可确认态（policy-write-failed）');
+  // ⑤ 恢复：成功写入清除全部失效载体 → 独立子进程回到常规裁决语义（合法链路恢复）
+  const ok = writeConfigSource(dir, { allowRemote: false });
+  assert.equal(ok.ok, true, '⑤ 写入恢复后成功');
+  assert.equal(ok.clearedRevocationMeta, true, '⑤ 成功写入清除 meta 撤销状态');
+  assert.equal(await readMetaRow(dir), null, '⑤ meta 行已清除（直读库验证）');
+  const recovered = spawnSettingsVerdict(t, dir);
+  assert.equal(recovered.allowed, false, '⑤ 按新事实源正常拒绝');
+  assert.equal(recovered.reason, 'no-explicit-grant', '⑤ 拒绝原因回归常规裁决语义（不再是 policy-write-failed）');
+});
+
+test('R7-B2 拦截前移：主 settings allowRemote:false + 陈旧 YAML extract 允许 + 不可确认态 → 项目继承必须拒绝', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings, pendingRevocationPath } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const base = temp(t, 'lm-r7-b2-base-');
+  const proj = temp(t, 'lm-r7-b2-proj-');
+  fs.mkdirSync(base, { recursive: true }); fs.mkdirSync(proj, { recursive: true });
+  // 外审四步复现：
+  // ① 主库事实源：YAML extract 显式允许（此后将保持陈旧允许态——外审 B2 的「YAML extract.enabled:true」）
+  writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } });
+  const env = { LM_POLICY_SOURCE: path.join(base, 'remote-policy.json') };
+  assert.deepEqual(resolveRuntimePolicy(proj, 'extract', env), { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '① 前置对照：项目继承允许');
+  // ② 主 settings 显式关闭 allowRemote（声明即接管，无分路径声明——外审 B2 组合）
+  saveSettings(base, { allowRemote: false });
+  // ③ 注入事实源 rename EIO（marker 正常落盘——外审 B2 场景只挂事实源）+ apply 撤销
+  const restoreEIO = withRenameEIO(t);
+  const r = writeConfigSource(base, { allowRemote: false });
+  assert.equal(r.ok, false);
+  assert.equal(r.tightening, true, '③ 撤销 = 收紧');
+  assert.equal(r.pendingRevocation, true, '③ marker 正常落盘（外审 B2 前提）');
+  assert.equal(fs.existsSync(pendingRevocationPath(base)), true, '③ 持久标记在场');
+  // ④ 主库自身拒绝 policy-write-failed（外审复现前提）
+  const mainSelf = resolveRuntimePolicy(base, 'extract', {});
+  assert.equal(mainSelf.allowed, false, '④ 主库自身拒绝');
+  assert.equal(mainSelf.reason, 'policy-write-failed');
+  // ⑤ 项目继承：外审反例位 —— inherited.allowed（陈旧事实源 extract 显式决策进入继承基线）
+  //    提前返回发生在 revocation-unconfirmed 检查之前 → 旧实现仍 allowed
+  const inherited = resolveRuntimePolicy(proj, 'extract', env);
+  assert.equal(inherited.allowed, false, '外审反例位：旧实现此处 allowed=true（陈旧事实源承载的允许压过不可确认态拦截）');
+  assert.equal(inherited.reason, 'policy-write-failed', '⑤ 继承分支同样进入不可确认态拒绝（拦截前移覆盖）');
+  // ⑥ 恢复正常写入 + 明确授权 → 合法继承链路恢复（验收⑦）
+  restoreEIO();
+  const ok = writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } });
+  assert.equal(ok.ok, true, '⑥ 写入恢复后成功');
+  assert.equal(fs.existsSync(pendingRevocationPath(base)), false, '⑥ 重写成功清除 marker');
+  assert.equal(await readMetaRow(base), null, '⑥ meta 撤销状态同步清除');
+  const inheritedOk = resolveRuntimePolicy(proj, 'extract', env);
+  assert.deepEqual(inheritedOk, { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '⑥ 恢复后合法继承链路恢复（authorized，非不可确认态）');
+});
+
+test('R7-B2b 语义区分：项目独立有效授权不受主库不可确认态影响；主库 settings 实时决策继承不误伤', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const base = temp(t, 'lm-r7-b2b-base-');
+  fs.mkdirSync(base, { recursive: true });
+  writeConfigSource(base, { allowRemote: true });
+  const env = { LM_POLICY_SOURCE: path.join(base, 'remote-policy.json') };
+  // 置主库进入不可确认态（收紧写入失败：marker 落盘 + meta 置位）
+  const restoreEIO = withRenameEIO(t);
+  writeConfigSource(base, { allowRemote: false });
+  restoreEIO();
+  assert.equal(resolveRuntimePolicy(base, 'extract', {}).reason, 'policy-write-failed', '前置对照：主库自身不可确认态');
+  // ⑥ 项目独立有效授权：项目自己 settings 的显式决策不受主库失效态影响（语义不变，验收⑥）
+  const projA = temp(t, 'lm-r7-b2b-projA-');
+  fs.mkdirSync(projA, { recursive: true });
+  saveSettings(projA, { remoteAuthorizations: { extract: { enabled: true } } });
+  const own = resolveRuntimePolicy(projA, 'extract', env);
+  assert.deepEqual(own, { allowed: true, grantedBy: 'user-settings', reason: 'authorized' }, '项目独立显式授权照常允许（reason=authorized，非继承）');
+  // 主库 settings 自身实时决策（enabled:true 在场）→ 继承照常放行（settings 决策不经陈旧事实源，非事实源承载）
+  saveSettings(base, { remoteAuthorizations: { extract: { enabled: true } } });
+  const projB = temp(t, 'lm-r7-b2b-projB-'); // 无独立 settings → 继承形态
+  fs.mkdirSync(projB, { recursive: true });
+  const viaMainSettings = resolveRuntimePolicy(projB, 'extract', env);
+  assert.deepEqual(viaMainSettings, { allowed: true, grantedBy: 'user-settings', reason: 'authorized-inherited' }, '主库 settings 实时决策的继承允许不受不可确认态误伤');
+  // 主库 settings 显式拒绝（enabled:false）→ 继承拒绝照常（live 决策，reason=inherited-denied 可区分）
+  saveSettings(base, { remoteAuthorizations: { extract: { enabled: false } } });
+  const deniedByMain = resolveRuntimePolicy(projB, 'extract', env);
+  assert.deepEqual(deniedByMain, { allowed: false, grantedBy: null, reason: 'inherited-denied' }, '主库 settings 明确拒绝的继承裁决保持（非 policy-write-failed）');
+  // 恢复链路：成功重写清除不可确认态后，回到外审 B2 组合（主 settings 缺失、事实源显式允许）→ 继承合法恢复
+  const ok = writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } });
+  assert.equal(ok.ok, true);
+  fs.rmSync(path.join(base, 'settings.json')); // 主 settings 回到缺失态（未声明）——纯事实源继承形态
+  const carried = resolveRuntimePolicy(projB, 'extract', env);
+  assert.deepEqual(carried, { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '不可确认态清除后事实源承载的继承授权合法恢复（对照 R7-B2 拒绝态）');
+});
+
+test('R7-B1b 行为级（长驻 backend × loopback stub）：双写失败跨进程撤销 → 同一长驻进程后续派发可靠拒绝、stub 零新增请求；恢复+明确授权后合法链路恢复', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const http = await import('node:http');
+  // 主库：YAML 允许 extract（事实源承载）；项目库无独立 settings → 继承形态
+  const base = temp(t, 'lm-r7-b1b-base-');
+  fs.mkdirSync(base, { recursive: true });
+  writeConfigSource(base, { allowRemote: true });
+  const policySource = path.join(base, 'remote-policy.json');
+  // loopback stub（合成数据 + 命中计数 = 零新增网络请求的行为锚）
+  let hits = 0;
+  const stub = http.createServer((req, res) => { req.resume(); hits++; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[]' } }] })); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const stubURL = `http://127.0.0.1:${stub.address().port}/v1`;
+  process.env.LM_R7_B1B_KEY = 'r7-b1b-synthetic-key';
+  t.after(() => { delete process.env.LM_R7_B1B_KEY; });
+  // ① 长驻项目 backend（生产同构 env：LM_MEMORY_DIR=项目库 × LM_POLICY_SOURCE=主库事实源）
+  const proj = temp(t, 'lm-r7-b1b-proj-');
+  fs.mkdirSync(proj, { recursive: true });
+  plantBackendJob(t, proj, 's-r7b1b-a', stubURL, 'LM_R7_B1B_KEY', 'r7-b1b-synthetic-key');
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: proj, LM_EMBED: '0', LM_POLICY_SOURCE: policySource, LM_R7_B1B_KEY: 'r7-b1b-synthetic-key' };
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+  const projLog = path.join(proj, 'log.jsonl');
+  const waitFor = async (predicate, ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      let text = ''; try { text = fs.readFileSync(projLog, 'utf8'); } catch {}
+      if (predicate(text)) return text;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    let text = ''; try { text = fs.readFileSync(projLog, 'utf8'); } catch {}
+    return text;
+  };
+  const started = await waitFor((x) => x.includes('"op":"server_started"'), 15000);
+  assert.match(started, /"op":"server_started"/, '① backend 已启动');
+  const pid = child.pid;
+  const log1 = await waitFor((x) => x.includes('"op":"job_dispatched"'), 15000);
+  assert.match(log1, /"op":"job_dispatched"/, '① 继承授权：backend 派发 extract 任务');
+  const hitDeadline = Date.now() + 10000;
+  while (Date.now() < hitDeadline && hits === 0) await new Promise((r) => setTimeout(r, 200));
+  const hitsAfterForward = hits;
+  assert.ok(hitsAfterForward >= 1, `① 正向对照：stub 收到真实外呼（${hitsAfterForward} 次）`);
+  // ② 父进程（宿主 apply 位）注入双写失败：事实源 rename EIO + 标记写 EIO → 撤销收紧失败
+  const realRename = fs.renameSync, realWrite = fs.writeFileSync;
+  const eio = (what) => { const e = new Error(`EIO: injected ${what} failure`); e.code = 'EIO'; return e; };
+  fs.renameSync = (a, b) => { if (String(b).endsWith('remote-policy.json')) throw eio('rename'); return realRename(a, b); };
+  fs.writeFileSync = (f, ...rest) => { if (String(f).endsWith('remote-policy.pending-revocation')) throw eio('marker-write'); return realWrite(f, ...rest); };
+  t.after(() => { fs.renameSync = realRename; fs.writeFileSync = realWrite; });
+  const r = writeConfigSource(base, { allowRemote: false });
+  fs.renameSync = realRename; fs.writeFileSync = realWrite; // 解除注入（meta 载体经 SQLite API，不受 JS fs 注入影响）
+  assert.equal(r.ok, false);
+  assert.equal(r.tightening, true);
+  assert.equal(r.pendingRevocation, false, '② 标记写失败 → 无 marker（外审 B1 前提）');
+  assert.equal(r.metaRevocationState, true, '② DB meta 撤销状态置位（跨进程失效载体）');
+  // ③ 同一长驻 backend（PID 不变、零重启收敛）后续派发必须可靠拒绝 + stub 零新增请求
+  plantBackendJob(t, proj, 's-r7b1b-b', stubURL, 'LM_R7_B1B_KEY', 'r7-b1b-synthetic-key');
+  await callRememberViaStdin(child, 'memory_recall', { query: 'R7B1B 触发派发复核' });
+  const log3 = await waitFor((x) => x.includes('"op":"dispatch_blocked_unauthorized"'), 12000);
+  assert.match(log3, /"op":"dispatch_blocked_unauthorized"/, '③ 长驻 backend 派发被拒（跨进程撤销经 DB meta 生效）');
+  assert.match(log3, /"reason":"policy-write-failed"/, '③ 拒绝原因 = 撤销不可确认态（非 inherited-denied——marker 不在场，唯一载体是 meta）');
+  assert.equal(child.pid, pid, '③ 受控进程未重启：同一长驻进程内收敛（可靠拒绝）');
+  await new Promise((r2) => setTimeout(r2, 1500));
+  assert.equal(hits, hitsAfterForward, `④ stub 零新增网络请求（撤销前 ${hitsAfterForward}，撤销后 ${hits}）`);
+  // ⑤ 恢复正常写入 + 明确授权 → 合法链路恢复（stub 重新收到外呼）
+  const ok = writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } });
+  assert.equal(ok.ok, true, '⑤ 写入恢复后成功');
+  plantBackendJob(t, proj, 's-r7b1b-c', stubURL, 'LM_R7_B1B_KEY', 'r7-b1b-synthetic-key');
+  await callRememberViaStdin(child, 'memory_recall', { query: 'R7B1B 恢复后派发' });
+  const log5 = await waitFor((x) => x.includes('"op":"job_dispatched"') && x.lastIndexOf('s-r7b1b-c') >= 0, 15000);
+  assert.match(log5, /"op":"job_dispatched"/, '⑤ 恢复+明确授权后继承链路合法恢复');
+  const recDeadline = Date.now() + 10000;
+  while (Date.now() < recDeadline && hits <= hitsAfterForward) await new Promise((r2) => setTimeout(r2, 200));
+  assert.ok(hits > hitsAfterForward, `⑤ stub 重新收到外呼（恢复后新增 ${hits - hitsAfterForward} 次）`);
 });
