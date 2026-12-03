@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import apply from '../plugin/lib/index.js';
 import { REMOTE_PATHS } from '../plugin/lib/settings.mjs'; // M0-A-R6 (D)：reset 显式全路径关闭断言
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；P0-03 真实客户端协议用例随整改 commit 3a9b00d 入库）。
-// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；reset 显式全路径关闭断言随 R6 整改 commit 入库，最终 hash 见 git log -- tests/settings-route.test.mjs）。
+// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；reset 显式全路径关闭断言随 R6 整改 commit eeb4dfe 入库，最终 hash 见 git log -- tests/settings-route.test.mjs）。
 
 function harness(memoryDir) {
   const routes = new Map();

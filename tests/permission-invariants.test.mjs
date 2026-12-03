@@ -4,7 +4,7 @@
 // 静态字符串匹配仅辅助，不单独证明安全行为；本文件全部用例不得注入 LM_REMOTE_DISABLED 掩盖分路径缺陷。
 // 整改 commit 绑定：5c0979c（T7 commit 绑定要求，沿用 R2/R3 两段式）。
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；R5 用例随整改 commit 3a9b00d 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
-// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；R6 用例随整改 commit 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
+// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；R6 用例随整改 commit eeb4dfe 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
