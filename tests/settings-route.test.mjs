@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import apply from '../plugin/lib/index.js';
+// 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；P0-03 真实客户端协议用例随整改 commit 3a9b00d 入库）。
 
 function harness(memoryDir) {
   const routes = new Map();
