@@ -10,7 +10,7 @@ import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
 import { confirmedOutcomes, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
-import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, pendingRevocationPath, readSettings, REMOTE_PATHS, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
+import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, pendingRevocationPath, policyWriteFailureActive, readSettings, REMOTE_PATHS, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
 import { filterTextsForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -201,7 +201,8 @@ function registerSettingsApi(ctx, applied, opts = {}) {
       revision: current.revision, // P1-01：单调版本号（每次落盘 +1；无可用版本为 null）
       restricted: opts.restricted === true, // P1-05：受限状态可见（配置损坏 + 项目作用域无法确认）
       // R5 (P0-01)：授权不可确认态可见 —— 撤销/收紧写入失败（pending-revocation 标记在场）。
-      policyWriteFailed: (() => { try { return fs.existsSync(pendingRevocationPath(MEM_DIR)); } catch { return false; } })(),
+      // M0-A-R6 (B)：双写失败（标记自身写失败）→ 进程内授权写入失效态同样可见（不只以 marker 判断故障）。
+      policyWriteFailed: (() => { try { return fs.existsSync(pendingRevocationPath(MEM_DIR)) || policyWriteFailureActive(); } catch { return policyWriteFailureActive(); } })(),
       applied: {
         projectMemory: applied.settings.projectMemory,
         confirmedOutcomes: applied.settings.confirmedOutcomes,
@@ -234,10 +235,13 @@ function registerSettingsApi(ctx, applied, opts = {}) {
           if (readSettings(MEM_DIR).degraded === true && body.confirmRecovery !== true)
             return Response.json({ error: "设置文件损坏（degraded）：恢复写入需显式确认（confirmRecovery:true）", degraded: true }, { status: 409 });
           if (typeof body.reset === "boolean") {
-            // P1-01：reset 纯净重写 —— 不含 remoteAuthorizations / grantedBy 键（明确清空全部远程授权）。
+            // P1-01：reset 纯净重写。M0-A-R6 (D)：reset 语义 = 六条路径有效权限**明确关闭**——
+            // 显式写入 allowRemote:false + 全路径 remoteAuthorizations{enabled:false}（声明即接管，
+            // 之后 YAML 显式授权不得在 reset 后回退生效），不保留旧 remoteAuthorizations。
             const reset = mutateSettingsTx(MEM_DIR, () => ({ next: {
               version: SETTINGS_VERSION, projectMemory: false, confirmedOutcomes: false, allowRemote: false,
               taskRecall: { enabled: false, sessionIds: [] },
+              remoteAuthorizations: Object.fromEntries(REMOTE_PATHS.map((p) => [p, { enabled: false }])),
             } }), { expectedRevision });
             if (!reset.ok) return Response.json({ error: reset.error, fields: reset.fields }, { status: reset.reason === 'conflict' ? 409 : 400 });
             return Response.json(state());

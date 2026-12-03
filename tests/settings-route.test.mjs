@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import apply from '../plugin/lib/index.js';
+import { REMOTE_PATHS } from '../plugin/lib/settings.mjs'; // M0-A-R6 (D)：reset 显式全路径关闭断言
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；P0-03 真实客户端协议用例随整改 commit 3a9b00d 入库）。
+// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；reset 显式全路径关闭断言随 R6 整改 commit 入库，最终 hash 见 git log -- tests/settings-route.test.mjs）。
 
 function harness(memoryDir) {
   const routes = new Map();
@@ -78,7 +80,9 @@ test('the settings page reads and writes switches through the owner-only bridge'
   const malformed = await route.fetch(new Request('http://host/api/lm-memory-settings', { method: 'POST', body: 'not json' }));
   assert.equal(malformed.status, 400);
 
-  // P1-01 (I5)：reset 同样必须提交 expectedRevision，且明确清空全部远程授权（不保留旧 remoteAuthorizations）
+  // P1-01 (I5)：reset 同样必须提交 expectedRevision，且明确清空全部远程授权。
+  // M0-A-R6 (D)：reset 语义升级为「六条路径有效权限明确关闭」——显式写入全路径 remoteAuthorizations{enabled:false}，
+  // 不再是「无声明」（无声明会让 YAML 显式授权在 reset 后回退生效，外审反例）。
   const noRevReset = await route.fetch(new Request('http://host/api/lm-memory-settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reset: true }),
   }));
@@ -94,9 +98,10 @@ test('the settings page reads and writes switches through the owner-only bridge'
   assert.equal(reset.settings.projectMemory, false);
   assert.deepEqual(reset.settings.taskRecall.sessionIds, []);
   assert.equal('grantedBy' in reset.settings, false); // M0-A: 关闭授权即清除来源标记
-  assert.equal('remoteAuthorizations' in reset.settings, false, 'P1-01：reset 不保留旧 remoteAuthorizations（明确清空全部远程授权）');
+  // M0-A-R6 (D)：reset 显式全路径关闭（enabled:false 都是明确拒绝，YAML 授权不得回退）
+  assert.deepEqual(reset.settings.remoteAuthorizations, Object.fromEntries(REMOTE_PATHS.map((p) => [p, { enabled: false }])), 'R6-D：reset 显式写入全路径 remoteAuthorizations{enabled:false}');
   const onDisk = JSON.parse(writeFileSync2ReadBack(dir));
-  assert.equal('remoteAuthorizations' in onDisk, false, '落盘文件同样不含 remoteAuthorizations 键（不是仅响应层隐藏）');
+  assert.deepEqual(onDisk.remoteAuthorizations, reset.settings.remoteAuthorizations, 'R6-D：落盘文件同样显式全路径关闭（不只响应层）');
 });
 
 // helper：读回 settings.json 原始字节（断言落盘形态，不只看 API 响应）
@@ -210,11 +215,14 @@ test('R5-P03-d reset 清空全部远程授权后不得重新继承 YAML（宿主
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reset: true, expectedRevision: savedRa.revision }),
   })).json();
-  assert.equal('remoteAuthorizations' in reset.settings, false, 'reset 清空 remoteAuthorizations');
+  assert.equal('grantedBy' in reset.settings, false);
+  // M0-A-R6 (D)：reset 显式全路径关闭（不再是无声明）
+  assert.deepEqual(reset.settings.remoteAuthorizations, Object.fromEntries(REMOTE_PATHS.map((p) => [p, { enabled: false }])), 'R6-D：reset 显式写入全路径 remoteAuthorizations{enabled:false}');
   // 宿主重放 apply：YAML 重新声明 allowRemote:true → 事实源重写为允许态
   const { writeConfigSource, resolveRuntimePolicy } = await import('../plugin/lib/settings.mjs');
   writeConfigSource(dir, { allowRemote: true });
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'remote-policy.json'), 'utf8')).allowRemote, true, '事实源已是 YAML 允许态');
   const r = resolveRuntimePolicy(dir, 'extract', {});
-  assert.equal(r.allowed, false, 'reset 后 settings 在场（allowRemote:false）接管 → YAML 允许不得重新继承');
+  assert.equal(r.allowed, false, 'reset 后 settings 显式关闭接管 → YAML 允许不得重新继承');
+  assert.equal(r.reason, 'explicit-denied', 'R6-D：拒绝原因 = settings 明确关闭（显式拒绝优先）');
 });

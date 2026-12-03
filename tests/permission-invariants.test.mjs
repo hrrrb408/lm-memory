@@ -4,6 +4,7 @@
 // 静态字符串匹配仅辅助，不单独证明安全行为；本文件全部用例不得注入 LM_REMOTE_DISABLED 掩盖分路径缺陷。
 // 整改 commit 绑定：5c0979c（T7 commit 绑定要求，沿用 R2/R3 两段式）。
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；R5 用例随整改 commit 3a9b00d 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
+// 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；R6 用例随整改 commit 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1065,4 +1066,150 @@ test('R5-P104h 行为级：helper 对「声明端点缺凭据声明」的 job �
   assert.match(text, /"op":"extract_endpoint_binding_rejected"/, '绑定拒绝留审计');
   assert.match(text, /"reason":"custom-endpoint-keyenv-missing"/, '拒绝原因=缺失 keyEnv 成对声明（不从 job 补足）');
   assert.equal(fs.existsSync(jobPath), true, 'job 保留');
+});
+
+// ======================================================================
+// M0-A 第六轮外审定向收尾（R6，基线 21f79a9）——先红灯复现，后修复绿灯。
+// 四反例：A 收紧识别错误（writeConfigSource 收紧判定）；B 双写失败（事实源+标记均 EIO）
+// → 无 marker 仍允许；C 项目继承裁决不一致（主 allowRemote:true + 主 YAML 明确拒绝）；
+// D reset 后 YAML 分路径授权回退。修复语义见 14-r6-remediation-report.md。
+// ======================================================================
+
+test('R6-A 收紧识别复用真实有效权限裁决：allowRemote:true + 新式明确拒绝（extract.enabled:false）= 收紧', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r6-a-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true }); // 旧事实源：allowRemote:true → extract 有效允许
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, true, '前置对照：旧事实源承载 extract 授权');
+  const restoreEIO = withRenameEIO(t);
+  // 对照：非收紧失败（内容不变的重写失败）不进入不可确认态（R5-P01-c 语义保持）
+  const noop = writeConfigSource(dir, { allowRemote: true });
+  assert.equal(noop.ok, false);
+  assert.equal(noop.tightening, false, '有效权限不变的重写失败不是收紧');
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, true, '非收紧失败：旧事实源按原语义继续裁决');
+  // 外审反例：新声明 allowRemote:true + remoteAuthorizations.extract.enabled:false（新式明确拒绝）
+  const r = writeConfigSource(dir, { allowRemote: true, remoteAuthorizations: { extract: { enabled: false } } });
+  assert.equal(r.ok, false, '注入 rename EIO → 事实源重写失败');
+  assert.equal(r.tightening, true, '外审反例位：旧实现 tightening=false（declaredAllowedPaths 只数 enabled:true 条目，识别不了新式明确拒绝）');
+  assert.deepEqual(r.deniedPaths, ['extract'], '被收紧路径清单按有效权限变化计算');
+  assert.equal(r.pendingRevocation, true, 'pending 标记落盘与收紧判定一致化（收紧失败必须置位）');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), true, '持久标记落盘');
+  const after = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(after.allowed, false, '外审反例位：旧实现此处 allowed=true（陈旧事实源继续放行）');
+  assert.equal(after.reason, 'policy-write-failed');
+  restoreEIO(); // 解除注入 + 成功重写，清除不可确认态（不污染后续用例）
+  assert.equal(writeConfigSource(dir, { allowRemote: true }).ok, true);
+});
+
+test('R6-B 双写失败（事实源 rename EIO + 标记写 EIO）→ 进程内授权失效态兜底，直到成功写入清除', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r6-b-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true });
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, true, '前置对照：旧事实源承载授权');
+  // 双写失败注入：事实源原子替换（rename）与标记落盘（writeFileSync）同时 EIO
+  const realRename = fs.renameSync, realWrite = fs.writeFileSync;
+  const eio = (what) => { const e = new Error(`EIO: injected ${what} failure`); e.code = 'EIO'; return e; };
+  fs.renameSync = (a, b) => { if (String(b).endsWith('remote-policy.json')) throw eio('rename'); return realRename(a, b); };
+  fs.writeFileSync = (f, ...rest) => { if (String(f).endsWith('remote-policy.pending-revocation')) throw eio('marker-write'); return realWrite(f, ...rest); };
+  t.after(() => { fs.renameSync = realRename; fs.writeFileSync = realWrite; });
+  const r = writeConfigSource(dir, { allowRemote: false });
+  assert.equal(r.ok, false);
+  assert.equal(r.tightening, true, '撤销 = 收紧（R6-A 判定一致）');
+  assert.equal(r.pendingRevocation, false, '外审反例位：标记自身写失败 → 无任何失效载体');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), false, '盘上确无标记（双写失败成立）');
+  const after = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(after.allowed, false, '外审反例位：旧实现无 marker 即按陈旧事实源放行 → 此处 allowed=true');
+  assert.equal(after.reason, 'policy-write-failed', '进程内授权失效态兜底（不只以 marker 是否存在判断故障）');
+  // 一次成功写入清除进程内失效态 → 回到常规裁决语义（settings 未声明、事实源全关 → no-explicit-grant，
+  // 若失效态未清除此处将是 policy-write-failed——两种原因可区分）
+  fs.renameSync = realRename; fs.writeFileSync = realWrite;
+  const ok = writeConfigSource(dir, { allowRemote: false });
+  assert.equal(ok.ok, true, '写入恢复后成功');
+  const cleared = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(cleared.allowed, false);
+  assert.equal(cleared.reason, 'no-explicit-grant', '成功写入清除失效态 → 拒绝原因回到常规裁决语义');
+  // 再置失效态：settings 实时决策不受进程内失效态误伤（marker 语义一致：只覆盖事实源承载的路径）
+  fs.renameSync = realRename; fs.writeFileSync = realWrite;
+  writeConfigSource(dir, { allowRemote: false, remoteAuthorizations: { extract: { enabled: true } } }); // 成功写入：事实源承载 extract 授权
+  fs.renameSync = (a, b) => { if (String(b).endsWith('remote-policy.json')) throw eio('rename'); return realRename(a, b); };
+  fs.writeFileSync = (f, ...rest) => { if (String(f).endsWith('remote-policy.pending-revocation')) throw eio('marker-write'); return realWrite(f, ...rest); };
+  const r2 = writeConfigSource(dir, { allowRemote: false }); // 撤销 = 收紧 + 双写失败 → 失效态再置位
+  assert.equal(r2.ok, false);
+  assert.equal(r2.tightening, true);
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).reason, 'policy-write-failed', '失效态再置位（前置对照）');
+  saveSettings(dir, { remoteAuthorizations: { extract: { enabled: true } } });
+  const viaSettings = resolveRuntimePolicy(dir, 'extract', {});
+  assert.deepEqual(viaSettings, { allowed: true, grantedBy: 'user-settings', reason: 'authorized' }, 'settings 显式授权实时可读，失效态不连带拒绝');
+  // 收尾：解除注入 + 成功重写，清除进程内失效态（不污染后续用例）
+  fs.renameSync = realRename; fs.writeFileSync = realWrite;
+  writeConfigSource(dir, { allowRemote: false });
+});
+
+test('R6-C 项目继承复用主库实际裁决：主 allowRemote:true + 主 YAML extract 明确拒绝 → 继承拒绝（不再 authorized-inherited）', async (t) => {
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings } = await settings();
+  withGlobalRemote(t); noStaleEnv(t);
+  const base = temp(t, 'lm-r6-c-base-');
+  const proj = temp(t, 'lm-r6-c-proj-');
+  fs.mkdirSync(base, { recursive: true }); fs.mkdirSync(proj, { recursive: true });
+  // 主库：YAML 事实源新式明确拒绝 extract；主 settings 仅旧字段 allowRemote:true（无分路径声明）
+  writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: false } } });
+  saveSettings(base, { allowRemote: true });
+  // 对照：主库自身裁决 = 明确拒绝（外审复现前提）
+  const mainSelf = resolveRuntimePolicy(base, 'extract', {});
+  assert.deepEqual(mainSelf, { allowed: false, grantedBy: null, reason: 'explicit-denied' }, '主库自身明确拒绝（前置对照）');
+  // 项目继承：不得重新实现旧字段放行规则绕过主库明确拒绝
+  const env = { LM_POLICY_SOURCE: path.join(base, 'remote-policy.json') };
+  const inherited = resolveRuntimePolicy(proj, 'extract', env);
+  assert.equal(inherited.allowed, false, '外审反例位：旧实现此处 authorized-inherited（继承逻辑里旧字段放行压过主 YAML 明确拒绝）');
+  assert.equal(inherited.reason, 'inherited-denied', '继承拒绝 reason=inherited-denied（与主库 explicit-denied 可区分）');
+  // 对照（层次冻结）：主 YAML extract 显式允许时，显式决策先于旧字段兼容层（YAML 层沿用 reason=authorized）
+  writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true } } });
+  const inheritedAllow = resolveRuntimePolicy(proj, 'extract', env);
+  assert.deepEqual(inheritedAllow, { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '主 YAML 显式允许 → 继承沿用（显式决策先于旧字段兼容层）');
+  // 项目独立授权语义保留：项目显式 enabled:true 在自己作用域开启
+  saveSettings(proj, { remoteAuthorizations: { extract: { enabled: true } } });
+  const own = resolveRuntimePolicy(proj, 'extract', env);
+  assert.deepEqual(own, { allowed: true, grantedBy: 'user-settings', reason: 'authorized' }, '项目显式授权独家裁决自己声明的路径（语义保留）');
+});
+
+test('R6-D reset = 六条路径有效权限明确关闭：新式 YAML 分路径授权不得在 reset 后回退', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy, REMOTE_PATHS } = mod;
+  const apply = (await import('../plugin/lib/index.js')).default;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r6-d-');
+  fs.mkdirSync(dir, { recursive: true });
+  const routes = new Map();
+  const ctx = {
+    on() {}, provide() {},
+    inject(names, cb) { if (names.includes('connection')) cb({ connection: { fetch: { register: (v) => { routes.set(v.path, v); return Promise.resolve(() => {}); } } }, effect: (fn) => fn() }); },
+    effect(fn) { fn(); },
+  };
+  apply(ctx, { memoryDir: dir, allowRemote: false });
+  const route = routes.get('/api/lm-memory-settings');
+  const fetchFn = (url, init) => route.fetch(new Request('http://host' + url, init));
+  const st0 = await (await fetchFn('/api/lm-memory-settings')).json();
+  const reset = await (await fetchFn('/api/lm-memory-settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reset: true, expectedRevision: st0.revision }),
+  })).json();
+  // reset 落盘形态：allowRemote:false + 全路径 remoteAuthorizations{enabled:false}（明确关闭，非「无声明」）
+  assert.equal(reset.settings.allowRemote, false);
+  assert.deepEqual(reset.settings.remoteAuthorizations, Object.fromEntries(REMOTE_PATHS.map((p) => [p, { enabled: false }])),
+    '外审反例位：旧实现 reset 后 settings 无 remoteAuthorizations 字段（= 未声明，YAML 授权得以回退）');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.deepEqual(onDisk.remoteAuthorizations, reset.settings.remoteAuthorizations, '落盘文件同样是显式全路径关闭（不只响应层）');
+  // 宿主重放 apply：YAML 新式分路径明确允许 extract+profile → reset 后仍拒绝（不回退 YAML 授权）
+  writeConfigSource(dir, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true }, profile: { enabled: true } } });
+  for (const p of ['extract', 'profile']) {
+    const r = resolveRuntimePolicy(dir, p, {});
+    assert.equal(r.allowed, false, `外审反例位：旧实现 reset 后 YAML 允许的 ${p} 仍 allowed=true`);
+    assert.equal(r.reason, 'explicit-denied', `${p} 拒绝原因 = settings 明确关闭（explicit-denied）`);
+  }
+  assert.deepEqual(resolveRuntimePolicy(dir, 'dream', {}), { allowed: false, grantedBy: null, reason: 'explicit-denied' }, '全路径显式关闭逐路径生效');
 });

@@ -150,7 +150,49 @@ reset 明确清空全部远程授权（含 remoteAuthorizations），宿主重�
 「当前可信配置」的自定义端点声明必须 **baseURL + apiKeyEnv 成对在场**；缺失 keyEnv 字段 →
 拒绝（`custom-endpoint-keyenv-missing`），绝不从历史 Job 的自选凭据补足。
 
+## R6 定向收尾补充语义（基线 21f79a9；I1–I7 正文不变，以下为对既有不变量的实现级澄清与收紧）
+
+### R6-1 收紧识别复用真实有效权限裁决（对 I3 的实现修正）
+
+`writeConfigSource` 的收紧判定不再按「enabled:true 条目集合」差集，而是复用 `resolveRemotePolicy`
+语义逐路径比较：旧事实源解析出的**有效权限** vs 新声明将产生的**有效权限**，任何路径 允许→不允许
+即 `tightening=true`（自然覆盖「旧 allowRemote 授权 + 新式明确拒绝」的组合）；pending 标记落盘
+逻辑与同一 tightening 判定一致化。全局禁远 `LM_REMOTE_DISABLED` 是运行时刹车，不参与收紧判定。
+
+### R6-2 双写失败 → 进程内授权失效态（对 I3 的扩展收紧）
+
+事实源写入失败**且** `remote-policy.pending-revocation` 标记自身写失败（双写失败）时，不得仅以
+marker 是否存在判断故障：进程内置**模块级授权写入失效态**——本进程内事实源承载的路径视为不可确认
+→ 拒绝（`policy-write-failed`），直到一次成功写入清除；settings 自身可实时复现的允许不受影响
+（与 §R5-1 marker 语义一致）。宿主可见性复用 R5 机制（审计流 `remote_policy_write_failed` +
+console.error + 设置页 `policyWriteFailed`）。
+
+### R6-3 项目继承复用主库实际裁决（对 I2 的修正）
+
+项目继承的 extract 分支不再重新实现旧字段放行规则：主 settings 未声明本路径时，继承基线 =
+主库同一 `resolveRemotePolicy` 对「主 settings × 主事实源」的逐层合并裁决——主事实源 extract
+显式决策（enabled:true/false 都是决策）**先于**旧字段 allowRemote 兼容层。外审反例：主
+settings `allowRemote:true` + 主 YAML `extract.enabled:false` → 主库 explicit-denied，继承
+不得返回 `authorized-inherited`。项目独立授权语义保留（项目显式 enabled:true 在自己作用域开启）。
+
+### R6-4 reset = 六条路径有效权限明确关闭（对 I2 的收紧）
+
+reset 落盘语义从「删除 remoteAuthorizations 键（= 未声明）」收紧为**显式全路径关闭**：
+`allowRemote:false` + 全部六条路径 `remoteAuthorizations{enabled:false}`（声明即接管）。此后
+宿主重放 apply 携带 YAML 新式分路径授权（含 allowRemote 兼容授予的 extract）不得在 reset 后
+回退生效；重新开启须显式逐路径保存。
+
 ## 边界（如实声明）
+
+- `remote-policy.json` 的新鲜度 = 最近一次插件 apply 成功。cordis 对配置变更重放 apply 是宿主契约；
+  apply 内写失败在插件日志与审计流留痕（R5 起：收紧写失败额外进入授权不可确认态，见 §R5-1；
+  普通写失败审计名 `remote_policy_write_failed`，R4 旧名 `remote_policy_source_write_failed` 已并入），
+  子进程读到的是最近一次成功写入的声明。相较 env 快照（进程存续期内永不更新），本机制使「长驻期间
+  YAML 修改」可实时生效；「宿主完全死亡且文件陈旧」是协同边界，由下一轮宿主启动收敛；
+  收紧写失败窗口由 §R5-1 的持久标记独立兜底。
+- R6-2 边界（如实声明）：已发出的网络请求不可撤回——失效态只阻断「此后」的授权判定；
+  进程内失效态只覆盖发生写失败的那个进程，跨进程传播依赖持久标记；不对任意 OS 级故障
+  （如目录整体不可写、磁盘故障）提供无限保证——fail-closed 方向不劣化即为契约。
 
 - `remote-policy.json` 的新鲜度 = 最近一次插件 apply 成功。cordis 对配置变更重放 apply 是宿主契约；
   apply 内写失败在插件日志与审计流留痕（R5 起：收紧写失败额外进入授权不可确认态，见 §R5-1；
