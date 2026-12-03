@@ -1147,11 +1147,11 @@ document.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click',
   if (LIVE && current && (act === 'pin' || act === 'forget' || act === 'correct')) {
     try {
       if (act === 'pin') {
-        await api('/api/lifecycle', { id: current.id, action: current.pinned ? 'unpin' : 'pin' });
+        await api('/api/lifecycle', { id: current.id, action: current.pinned ? 'unpin' : 'pin', expected_version: current.version }); // M0-B B8：乐观并发必填
         toast(current.pinned ? '已取消置顶' : '已置顶');
       } else if (act === 'forget') {
         if (!confirm('逻辑删除 #' + current.id + '？删除后默认召回不再返回，可审计。')) return;
-        await api('/api/forget', { id: current.id });
+        await api('/api/forget', { id: current.id, expected_version: current.version }); // M0-B B8：乐观并发必填
         toast(ACTIONS.forget);
       } else {
         const text = prompt('修正 #' + current.id + ' 的内容（生成新版本）：', current.content);

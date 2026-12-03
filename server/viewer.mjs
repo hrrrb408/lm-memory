@@ -768,12 +768,20 @@ http.createServer(async (req, res) => {
         return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
       }
       if (u.pathname === "/api/forget") {
-        const r = await call("memory_forget", { id: body.id, reason: "viewer" });
-        return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
+        // M0-B B-A（B8/D-17）：viewer 写路径必须携带 expected_version——缺失 400；不符由 server 侧写锁事务内 CAS 拒绝 → VERSION_CONFLICT → 409
+        const ev = Number(body.expected_version);
+        if (!Number.isSafeInteger(ev) || ev <= 0) return json({ ok: false, msg: "缺少/非法 expected_version（乐观并发必填，请刷新页面）" }, 400);
+        const r = await call("memory_forget", { id: body.id, reason: "viewer", expected_version: ev });
+        const msg = String(r).slice(0, 80);
+        return json({ ok: msg.includes("OK"), msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 200);
       }
       if (u.pathname === "/api/lifecycle") {
-        const r = await call("memory_pin", { id: body.id, action: body.action, reason: "viewer" });
-        return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
+        // M0-B B-A（B8/D-17）：同上——pin/wake/unpin 全部经 expected_version 乐观并发（server 侧 IB-1 事务内 CAS）
+        const ev = Number(body.expected_version);
+        if (!Number.isSafeInteger(ev) || ev <= 0) return json({ ok: false, msg: "缺少/非法 expected_version（乐观并发必填，请刷新页面）" }, 400);
+        const r = await call("memory_pin", { id: body.id, action: body.action, reason: "viewer", expected_version: ev });
+        const msg = String(r).slice(0, 80);
+        return json({ ok: msg.includes("OK"), msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 200);
       }
       if (u.pathname === "/api/conflict/resolve") {
         // v0.19.4 复审加固：判定白名单、候选对重校验、乐观并发、写后审计。
@@ -796,19 +804,25 @@ http.createServer(async (req, res) => {
           return json({ ok: false, msg: `旧条版本已变化（当前 v${oldRow.version}），请刷新后重试` }, 409);
         if (expectNew !== newRow.version)
           return json({ ok: false, msg: `新条版本已变化（当前 v${newRow.version}），请刷新后重试` }, 409);
-        if (verdict === "superseded") {
-          // 版本校验下沉：expected_version 由 memory_forget 在写锁事务内原子比对；
-          // 版本冲突对客户端是 409（0.19.6 外审：失败不能伪装成 200）
-          const r = await call("memory_forget", { id: oldRow.id, reason: "conflict-adopt", expected_version: oldRow.version });
-          const msg = String(r).slice(0, 140);
-          if (!r.includes("OK")) return json({ ok: false, msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 502);
-          saveConflictReview(oldRow, newRow, verdict);
-          auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict: "superseded" });
-          return json({ ok: true, msg: "已采纳新说法，旧条转为历史（审计可查；默认召回不再返回）" });
+        // M0-B R-4：adopt/keep/unrelated 统一走 memory_resolve_conflict 双记录裁决事务（经常驻 MCP 子进程）——
+        // 双方版本 CAS（adopt 另含旧条 deleted + suppression）+ 结构化裁决记录（conflict_resolutions：
+        // verdict/ids/versions/epoch/reason 独立列）+ outbox conflict_resolve 同事务；任何一方失配整体回滚（零部分写入）。
+        // 旧实现「只调 memory_forget(old) + meta 缓存 + viewer 文件审计」的审计双流断口（D-09）由此关闭：
+        // 裁决审计唯一事实源 = conflict_resolutions 行 + outbox 事件（同事务），viewer 文件审计降级 best-effort（IB-5 ③ v1.1）。
+        const r = await call("memory_resolve_conflict", {
+          oldId: oldRow.id, newId: newRow.id, verdict: body.verdict,
+          oldExpectedVersion: expectOld, newExpectedVersion: expectNew,
+          pairKey: `conflict:${Math.min(oldRow.id, newRow.id)}:${Math.max(oldRow.id, newRow.id)}`,
+          reason: String(body.reason ?? "viewer").slice(0, 500),
+        });
+        const msg = String(r);
+        if (!msg.includes("OK")) {
+          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS"].some((k) => msg.startsWith(k));
+          return json({ ok: false, msg: msg.slice(0, 140) }, conflict409 ? 409 : 502);
         }
-        saveConflictReview(oldRow, newRow, verdict);
-        auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict });
-        return json({ ok: true, msg: verdict === "related" ? "已记录：两条都保留" : "已记录：判为无关，不再提示" });
+        saveConflictReview(oldRow, newRow, verdict); // meta 缓存（可由重扫重建，非审计事实源）
+        try { auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict: body.verdict }); } catch {} // best-effort（IB-5 ③：不伪装失败，不作为审计依据）
+        return json({ ok: true, msg: verdict === "superseded" ? "已采纳新说法，旧条转为历史（结构化裁决记录可查；默认召回不再返回）" : verdict === "related" ? "已记录：两条都保留" : "已记录：判为无关，不再提示" });
       }
       if (u.pathname === "/api/sleep") {
         const r = await call("memory_sleep", {});

@@ -38,6 +38,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 | `memory_list` | 按种类列出最近记忆 |
 | `memory_pin` | 置顶 / 取消置顶 / 唤醒休眠 |
 | `memory_sleep` | 手动跑一轮休眠整理 + 冲突扫描 |
+| `memory_resolve_conflict` | 双记录冲突裁决事务（M0-B）：双方版本同事务校验，adopt 转 deleted + 结构化裁决记录；viewer 冲突裁决专用，不进 project backend 会话白名单 |
 | `memory_feedback` | `{id, useful: true}` 更新续租统计。曝光不算使用 |
 | `memory_source` | 查自动条目的原文来源（脱敏窗口 + 消息序号） |
 | `memory_batch_remember` | 批量写入（≤50 条），逐条过完整防线 |
@@ -47,7 +48,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 ```
 你的 Agent（DSH / Claude Code / 其他 MCP 宿主）
    │
-   ├── MCP server（独立进程）：10 个记忆工具 + 统一提交入口 + outbox + 任务账本
+   ├── MCP server（独立进程）：11 个记忆工具 + 统一提交入口 + outbox + 任务账本
    │
    └── [仅 DSH] dsh-lm-capture 插件
          会话结束 → 采集卡 + 提炼 job 文件 + 待派发通知（不直接 spawn）

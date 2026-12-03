@@ -10,7 +10,9 @@ const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-suite-'));
 const suites = ['sleep-e2e','dream-e2e','graph-e2e','current-md-e2e','refresh-e2e','viewer-e2e','e2e-test','recall-eval','conflict-e2e','lifecycle-e2e','candidates-e2e','locomo-smoke','extract-jobs-e2e'];
 const results = [];
 for (const suite of ['contracts', ...suites, 'fixed-regression']) {
-  const args = suite === 'contracts' ? ['--test', ...fs.readdirSync(path.join(root,'tests')).filter(f => f.endsWith('.test.mjs')).map(f => `tests/${f}`)]
+  const args = suite === 'contracts' ? ['--test', ...fs.readdirSync(path.join(root,'tests')).filter(f => f.endsWith('.test.mjs') && f !== 'm0b-concurrency-red.test.mjs').map(f => `tests/${f}`)]
+    // M0-B：m0b-concurrency-red.test.mjs 是红灯取证文件（缺陷复现证明），修复后其 fail = 缺陷消除证据，
+    // 不进常规套件（否则 contracts 恒 FAIL）；取证时显式运行：node --test tests/m0b-concurrency-red.test.mjs
     : suite === 'fixed-regression' ? ['scripts/eval/recall-regression.mjs']
     : suite === 'locomo-smoke' ? ['scripts/eval/locomo-smoke.mjs'] : [`server/${suite}.mjs`];
   const start = performance.now();

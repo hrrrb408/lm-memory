@@ -185,6 +185,18 @@ let embedderLoading = null;
 try { db.exec("ALTER TABLE memories ADD COLUMN emb BLOB"); } catch {}
 try {
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  // M0-B B-A（R-4/Q7）：结构化冲突裁决记录——verdict/ids/versions/epoch/reason 独立列，
+  // 裁决审计唯一事实源（viewer 文件审计降级 best-effort）；幂等建表，旧库升级自动补建。
+  db.exec(`CREATE TABLE IF NOT EXISTS conflict_resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pair_key TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('adopt','keep','unrelated')),
+    old_id INTEGER, old_version INTEGER, old_status_before TEXT,
+    new_id INTEGER, new_version INTEGER,
+    epoch INTEGER,
+    reason TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL
+  )`);
   if ((db.prepare("SELECT value FROM meta WHERE key='emb_model'").get()?.value ?? EMB_MODEL) !== EMB_MODEL) {
     db.exec("UPDATE memories SET emb = NULL"); // 换模型时作废旧向量
     db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('emb_model', ?)").run(EMB_MODEL);
@@ -690,45 +702,60 @@ function regenerateCurrentMdLocked() {
 // helper 直连 SQLite 用旧 schema INSERT，绕过凭据拦截/嵌入/current.md/热流/图谱。
 // 现在所有写入都收敛到 commitMemoryTx()（事务内落行 + announce），
 // 提炼 helper 降级为「只产候选文件」，由 server 消费。嵌入/索引/图谱在批次后统一刷新。
-function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision }) {
+function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision, dedupeKey }) {
   const c = String(content ?? "").trim().slice(0, 2000);
-  if (c.length < 3) return { ok: false, reason: "too_short" };
+  if (c.length < 3) { if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "too_short" }; } // R-5：终态出口穷举——事务外出口同样标 dedupeKey
   const pat = checkSecret(c);
-  if (pat) { audit("commit_rejected", { reason: "secret-like", pattern: pat.slice(0, 30), source }); return { ok: false, reason: "secret" }; }
+  if (pat) { audit("commit_rejected", { reason: "secret-like", pattern: pat.slice(0, 30), source }); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "secret" }; }
+  // M0-B B-A（R-5）：提供 dedupeKey 时「候选采纳/终态拒绝」与 cand: 标记同事务——杜绝「提交成功但标记丢失→重放重复处理」
+  // 与「标记成功但提交失败→幽灵标记」。COMMIT 路径标记在事务内；ROLLBACK 返回路径在回滚后立即补记（单语句原子），七个终态出口全覆盖。
   let id;
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { db.exec("ROLLBACK"); return {ok:false, reason:"suppressed"}; }
-    if (supersedesId && validityOf(supersedesId)) { db.exec('ROLLBACK'); return { ok: false, reason: 'dated_requires_explicit_update' }; }
+    if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return {ok:false, reason:"suppressed"}; }
+    if (supersedesId && validityOf(supersedesId)) { db.exec('ROLLBACK'); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: 'dated_requires_explicit_update' }; }
     // Exact text first (indexed), then the same atomic claim in other punctuation or
     // width. Both lookups are kind-scoped: the same sentence stored as a fact and as
     // a procedure are two different memories (v0.19.4 复审实锤：跨类型被误判 EXISTS).
     const dup = db.prepare("SELECT id FROM memories WHERE status='active' AND kind=? AND content = ?").get(kind, c) ?? sameFact(kind, c);
     if (dup) {
       const corroborated = recordCorroboration(dup.id, evidence, sessionId, revision);
+      if (dedupeKey) markDedupe(dedupeKey); // COMMIT 路径：标记与 corroboration 同原子区
       db.exec("COMMIT");
       audit("commit_dedup", { id: dup.id, source, corroborated });
       return { ok: false, reason: "exists", id: dup.id, corroborated };
     }
     const t = now();
     const ed = eventDate || localDate(); // v0.16：默认日期取本地时区（此前取 UTC ISO 截断，凌晨差一天）；显式 eventDate 优先
-    id = Number(db.prepare(
-      "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
-    ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId ?? null).lastInsertRowid);
+    if (supersedesId != null) {
+      // M0-B B-A（I-B/R-7，关闭 D-03）：supersede 提交必须事务内 fresh 复检目标行仍 active——
+      // 用户已 correct/forget 的旧目标不得被迟到候选建链；并发 correct 抢先取代时 changes=0 整体回滚。
+      // supersedes_conflict = 终态拒绝（不可重试）：目标行已被用户动作永久移出 active 链（R-7 终态语义）。
+      const fresh = db.prepare("SELECT id, status, content, version FROM memories WHERE id=?").get(supersedesId);
+      if (!fresh || fresh.status !== "active") { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "supersedes_conflict" }; }
+      id = Number(db.prepare(
+        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
+      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId).lastInsertRowid);
+      const upd = db.prepare("UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND status='active'").run(t, supersedesId);
+      if (upd.changes !== 1) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "supersedes_conflict" }; } // IMMEDIATE 内理论不可达，防御纵深
+      db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(fresh.content), t);
+    } else {
+      id = Number(db.prepare(
+        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
+      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId ?? null).lastInsertRowid);
+    }
     if (validFrom) db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(id, validFrom);
     if (Array.isArray(evidence) && evidence.length) db.prepare("INSERT INTO provenance (memory_id,session_id,revision,evidence) VALUES (?,?,?,?)").run(id, sessionId ?? null, revision ?? null, JSON.stringify(evidence));
-    if (supersedesId) {
-      const prior = db.prepare("SELECT content FROM memories WHERE id=?").get(supersedesId);
-      if (prior) db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(prior.content), t);
-    }
-    if (supersedesId) db.prepare("UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND status='active'").run(t, supersedesId); // 同事务取代旧行
     // 事件与内容同事务持久（outbox）：COMMIT 后二者要么都在、要么都不在
     db.prepare("INSERT INTO outbox (eid, ts, op, payload) VALUES (?,?,?,?)").run(randomUUID(), t, announceOp, JSON.stringify({ id, kind, content: clip200(c), tags: String(tags), source })); // v0.16.1：事务内事件也带 eid（复核实锤：主路径 remember 事件一直 eid=null，重放重复注入）
+    if (dedupeKey) markDedupe(dedupeKey); // 成功路径：标记在提交事务内（R-5）
     db.exec("COMMIT");
   } catch (e) { db.exec("ROLLBACK"); throw e; }
   flushOutbox(); // 事务外尽力投递；失败留队，后续补发（不回滚已提交内容）
   return { ok: true, id };
 }
+// R-5：dedupeKey 标记（B-A 值 '1'；B-B 升级 jobKey）——单语句原子，事务内 COMMIT 路径与事务外终态出口共用
+function markDedupe(key) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(key); }
 async function commitEmbed(id, content) {
   await embedPassages(id,content);
   const v = await embed(content);
@@ -740,6 +767,14 @@ function commitFlush() { // v0.16：派生视图失败不阻断主流程（DB �
   try { regenerateCurrentMd(); } catch (e) { console.error("[memory] regenerateCurrentMd failed:", e.message); audit("current_md_write_failed", { error: String(e.message).slice(0, 80) }); }
   try { rebuildEdgesSafe(); } catch (e) { console.error("[memory] rebuildEdges failed:", e.message); }
 }
+// M0-B B-A（R-6/D-12）：管理操作事务提交后的尾段统一收口——
+//   审计先行（safeAudit：文件审计 best-effort，失败不阻断工具返回、不伪装失败）；
+//   派生视图 safeRefreshViews（失败留痕，启动期与下次变更自愈——任何正确性不依赖 COMMIT 后进程继续执行）。
+const safeAudit = (fn) => { try { fn(); } catch (e) { console.error("[memory] audit write failed (best-effort):", e.message); } };
+const safeRefreshViews = () => {
+  try { regenerateCurrentMd(); } catch (e) { console.error("[memory] regenerateCurrentMd failed:", e.message); safeAudit(() => audit("current_md_write_failed", { error: String(e.message).slice(0, 80) })); }
+  try { rebuildEdgesSafe(); } catch (e) { console.error("[memory] rebuildEdges failed:", e.message); }
+};
 
 // 队列消费协议（故障不变量：任何失败路径都保留最后一份可恢复输入，复核实锤旧版并回失败仍删快照）：
 // ① 恢复：.processing 并回主文件——并回失败则原样保留 .processing 并返回，绝不删除未落盘数据
@@ -812,9 +847,9 @@ function ingestCandidates() {
         const candRev = String(rec.capturedAt || "");
         if (candRev && oldRev && candRev <= oldRev) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(metaKey); return true; }
       }
-      const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id });
-      if (c.ok || ["exists", "secret", "too_short", "suppressed"].includes(c.reason)) db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(metaKey); // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）
-      return c.ok || c.reason === "exists" || c.reason === "secret" || c.reason === "too_short" || c.reason === "suppressed";
+      const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey }); // R-5：cand: 标记在提交事务内（dedupeKey）
+      // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
+      return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict"].includes(c.reason);
     }
     let supersedesId;
     if (Number.isInteger(rec.supersedesId)) {
@@ -827,9 +862,11 @@ function ingestCandidates() {
       }
       supersedesId = old.id;
     }
-    const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, supersedesId });
-    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update'].includes(c.reason);
-    if (terminal) db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(metaKey); // settleLedger verifies the complete receipt
+    const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, supersedesId, dedupeKey: metaKey }); // R-5：cand: 标记在提交事务内（dedupeKey）
+    // M0-B B-A（R-7）：supersedes_conflict = 终态拒绝（目标行已被用户动作移出 active 链，迟到候选重试永不可能成功）——
+    // 标记与审计由 commitMemoryTx 终态出口负责；此处审计消费端视角（终态丢弃）
+    if (c.reason === "supersedes_conflict") audit("candidate_supersedes_conflict", { eid: rec.eid, supersedesId });
+    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update', 'supersedes_conflict'].includes(c.reason);
     return terminal;
   });
   if (r.read) audit("ingest_candidates", r);
@@ -1118,9 +1155,12 @@ server.registerTool("memory_feedback", {
   title: "记忆使用反馈", description: "仅在记忆被实际使用且有帮助时续租；返回/曝光不再续租。错误或无关不续租。",
   inputSchema: {id:z.number().int().positive(), useful:z.boolean()},
 }, async ({id,useful}) => {
-  if (useful) db.prepare("UPDATE memories SET used_count=used_count+1,last_used_at=? WHERE id=? AND status='active'").run(now(),id);
-  audit("feedback",{id,useful});
-  return ok("OK");
+  // M0-B B-A（B6/IB-1）：changes=0 必须可区分于成功续租（非 active：不存在/已删除/已休眠/已被取代）——
+  // 旧实现无条件 OK，调用方无法发现「对已删记忆续租」。
+  let changes = 0;
+  if (useful) changes = db.prepare("UPDATE memories SET used_count=used_count+1,last_used_at=? WHERE id=? AND status='active'").run(now(),id).changes;
+  safeAudit(() => audit("feedback",{id,useful,applied:changes===1}));
+  return changes === 1 ? ok("OK: 续租已记录。") : ok(`SKIP: id=${id} 非 active（不存在/已删除/已休眠/已被取代），未续租。`);
 });
 
 server.registerTool("memory_source", {
@@ -1183,13 +1223,15 @@ server.registerTool("memory_correct", {
   }
   const newId = newIdNum;
   flushOutbox();
-  const cvec = await embed(content.trim());
-  if (cvec) db.prepare("UPDATE memories SET emb = ? WHERE id = ?").run(Buffer.from(cvec.buffer, cvec.byteOffset, cvec.byteLength), newId);
-  const cvecEn = await embedEn(content.trim());
-  if (cvecEn) db.prepare("UPDATE memories SET emb_en = ? WHERE id = ?").run(Buffer.from(cvecEn.buffer, cvecEn.byteOffset, cvecEn.byteLength), newId);
-  await embedPassages(newId,content.trim());
-  regenerateCurrentMd(); rebuildEdgesSafe();
-  audit("correct", { old_id: id, new_id: Number(newId), version: row.version + 1, reason: reason.slice(0, 80) });
+  try { // R-6/D-12：embed 链失败不阻断工具返回（向量由 backfill 12h 自愈；正确性不依赖 COMMIT 后进程继续执行）
+    const cvec = await embed(content.trim());
+    if (cvec) db.prepare("UPDATE memories SET emb = ? WHERE id = ?").run(Buffer.from(cvec.buffer, cvec.byteOffset, cvec.byteLength), newId);
+    const cvecEn = await embedEn(content.trim());
+    if (cvecEn) db.prepare("UPDATE memories SET emb_en = ? WHERE id = ?").run(Buffer.from(cvecEn.buffer, cvecEn.byteOffset, cvecEn.byteLength), newId);
+    await embedPassages(newId,content.trim());
+  } catch (e) { console.error("[memory] correct embed chain failed (backfill will heal):", e.message); }
+  safeAudit(() => audit("correct", { old_id: id, new_id: Number(newId), version: row.version + 1, reason: reason.slice(0, 80) })); // R-6：审计先行，best-effort
+  safeRefreshViews(); // R-6/D-12：派生视图失败留痕自愈，不伪装失败（embed 链为向量补全，失败由 backfill 自愈）
   return ok(`OK: 新版本 id=${Number(newId)} v${row.version + 1}（取代 id=${id}）`);
 });
 
@@ -1227,8 +1269,8 @@ server.registerTool("memory_forget", {
       db.exec("COMMIT");
     } catch (e) { db.exec("ROLLBACK"); throw e; }
     flushOutbox();
-    audit("forget", { id, reason: reason.slice(0, 80), hard: true, was: wasStatus }); // 0.19.6 复审：审计需能还原删除前状态
-    regenerateCurrentMd(); rebuildEdgesSafe();
+    safeAudit(() => audit("forget", { id, reason: reason.slice(0, 80), hard: true, was: wasStatus })); // 0.19.6 复审：审计需能还原删除前状态；R-6：先行 + best-effort
+    safeRefreshViews();
     return ok(`OK: id=${id} 已物理擦除。范围：仅此行（版本链其它行/队列/历史热流摘要不在本次范围）。`);
   }
   db.exec("BEGIN IMMEDIATE");
@@ -1249,9 +1291,30 @@ server.registerTool("memory_forget", {
     db.exec("COMMIT");
   } catch (e) { db.exec("ROLLBACK"); throw e; }
   flushOutbox();
-  regenerateCurrentMd(); rebuildEdgesSafe();
-  audit("forget", { id, reason: reason.slice(0, 80) });
+  safeAudit(() => audit("forget", { id, reason: reason.slice(0, 80) }));
+  safeRefreshViews();
   return ok(`OK: id=${id} 已删除（逻辑），不再出现在召回与 current.md；需彻底擦除可再次 forget 并 hard=true。`);
+});
+
+server.registerTool("memory_resolve_conflict", {
+  title: "冲突裁决",
+  description: "双记录冲突裁决事务（M0-B R-4）：双方版本在同一事务校验，任何一方失配整体回滚。adopt=旧条转 deleted 并写结构化裁决记录；keep/unrelated 仅记录不改记忆。裁决事实入 conflict_resolutions 表与 outbox（同事务）。",
+  inputSchema: {
+    oldId: z.number().int().positive(),
+    newId: z.number().int().positive(),
+    verdict: z.enum(["adopt", "keep", "unrelated"]),
+    oldExpectedVersion: z.number().int().positive(),
+    newExpectedVersion: z.number().int().positive(),
+    pairKey: z.string().max(200).optional(),
+    reason: z.string().max(500).default(""),
+  },
+}, async ({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason }) => {
+  const r = resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason });
+  if (!r.ok) { // 结构化冲突枚举 → 用户可读文本（统一 CAS 冲突语义，R-7：与 correct/supersedes 同族）
+    const cur = r.current ? `（old v${r.current.old?.version ?? "?"}/${r.current.old?.status ?? "?"} × new v${r.current.new?.version ?? "?"}）` : "";
+    return ok(`${r.conflict}: 裁决未执行${cur}。请刷新候选对后重试。`);
+  }
+  return ok(`OK: 裁决已记录（resolutionId=${r.resolutionId}）${verdict === "adopt" ? "，旧条转 deleted，默认召回不再返回" : ""}。`);
 });
 
 server.registerTool("memory_list", {
@@ -1264,45 +1327,110 @@ server.registerTool("memory_list", {
   return ok(rows.length ? JSON.stringify(rows, null, 1) : "[]");
 });
 
+// M0-B B-A（R-4/Q7，M0-01 双记录冲突裁决事务）：viewer adopt 不得只调 memory_forget(old)——
+// 双方版本/状态校验、旧条转换、结构化裁决记录、outbox 事件在同一 BEGIN IMMEDIATE 内完成，
+// 任何一方失配整体回滚（零部分写入）。verdict 白名单 adopt/keep/unrelated 沿用 viewer 枚举；
+// keep/unrelated 不写 memories，仅落裁决记录与事件。
+// epoch 快照（Q7）：经 provenance 反查目标提炼任务代次；B-A 阶段 extract_jobs 尚无 lease_epoch 列
+// （B-B 加列），查询容错列不存在 → NULL（非提炼来源同样 NULL）。
+function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason = "" }) {
+  if (!["adopt", "keep", "unrelated"].includes(verdict)) return { ok: false, conflict: "BAD_VERDICT", current: null };
+  const oV = Number(oldExpectedVersion), nV = Number(newExpectedVersion);
+  if (!Number.isSafeInteger(oV) || !Number.isSafeInteger(nV)) return { ok: false, conflict: "BAD_VERSION", current: null };
+  const key = String(pairKey ?? `conflict:${Math.min(oldId, newId)}:${Math.max(oldId, newId)}`);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const o = db.prepare("SELECT id, version, status, kind, content FROM memories WHERE id=?").get(oldId);
+    const n = db.prepare("SELECT id, version, status FROM memories WHERE id=?").get(newId);
+    if (!o || !n) { db.exec("ROLLBACK"); return { ok: false, conflict: "NOT_FOUND", current: { old: o ?? null, new: n ?? null } }; }
+    if (o.version !== oV || n.version !== nV) { // R-4：任何一方版本失配 → 整体回滚，零部分写入
+      db.exec("ROLLBACK");
+      return { ok: false, conflict: "VERSION_CONFLICT", current: { old: o, new: n } };
+    }
+    let oldStatusBefore = o.status;
+    if (verdict === "adopt") { // adopt = 旧条转 deleted（I-C 吸收态）；不改 new.supersedes（链语义冻结不动）
+      if (o.status !== "active" && o.status !== "dormant") { db.exec("ROLLBACK"); return { ok: false, conflict: "STATUS_CONFLICT", current: o }; }
+      const upd = db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND version=? AND status IN ('active','dormant')").run(now(), oldId, oV);
+      if (upd.changes !== 1) { db.exec("ROLLBACK"); return { ok: false, conflict: "CAS_MISS", current: null }; }
+      db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(o.content), now()); // 对齐 forget soft 语义（召回/重放双层拦截）
+    }
+    // Q7：结构化裁决记录——verdict/ids/versions/epoch 独立列，用户 reason 单独字段
+    let epoch = null;
+    try {
+      const prov = db.prepare("SELECT session_id, revision FROM provenance WHERE memory_id=?").get(newId);
+      if (prov) epoch = db.prepare("SELECT lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?").get(prov.session_id, prov.revision)?.lease_epoch ?? null;
+    } catch { epoch = null; } // B-A：extract_jobs 无 lease_epoch 列（B-B 加列）→ NULL，不阻断裁决
+    const ins = db.prepare("INSERT INTO conflict_resolutions (pair_key, verdict, old_id, old_version, old_status_before, new_id, new_version, epoch, reason, decided_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run(key, verdict, oldId, o.version, oldStatusBefore, newId, n.version, epoch, String(reason).slice(0, 500), now());
+    outboxInsert("conflict_resolve", { pairKey: key, verdict, old: { id: oldId, version: o.version, statusBefore: oldStatusBefore }, new: { id: newId, version: n.version }, epoch, reason: String(reason).slice(0, 80) }); // R-6：裁决事实同事务
+    db.exec("COMMIT");
+    return { ok: true, resolutionId: Number(ins.lastInsertRowid) };
+  } catch (e) { db.exec("ROLLBACK"); throw e; }
+}
+
 server.registerTool("memory_pin", {
   title: "生命周期",
-  description: "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。",
+  description: "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。expected_version 提供即校验（乐观并发）。",
   inputSchema: {
     id: z.number().int().positive(),
     action: z.enum(["pin", "unpin", "wake"]),
     reason: z.string().max(500).default(""),
+    expected_version: z.number().int().positive().optional().describe("乐观并发：提供时与当前 version 不符则拒绝（M0-B IB-1）"),
   },
-}, async ({ id, action, reason }) => {
+}, async ({ id, action, reason, expected_version }) => {
+  // M0-B B-A（IB-1/I-A 统一 CAS，关闭审计 D-01 P0/D-08/D-10-pin）：三路径统一为
+  // BEGIN IMMEDIATE + 事务内 fresh 复检 + WHERE 前置状态守卫 + changes 校验——
+  // 权威裁决在写锁事务内完成；事务外检查仅作快速路径提示，不再是安全判据。
+  // 跨进程反例（D-01）：wake 事务外读到 dormant → 另一进程 forget 置 deleted →
+  // 旧实现 deferred BEGIN + 无守卫 UPDATE 把 deleted 行改回 active（已删记忆复活）。
+  const wantVersion = Number.isInteger(expected_version) && expected_version > 0;
+  const versionConflict = (fresh) => ok(`VERSION_CONFLICT: id=${id} 当前 v${fresh?.version ?? "?"} ≠ 期望 v${expected_version}。请刷新后重试。`);
   const row = db.prepare("SELECT id, status, pinned, kind, content FROM memories WHERE id=?").get(id);
   if (!row) return ok(`ERROR: id=${id} 不存在。`);
+  const pinFail = (fresh) => { // changes=0 的事务内重读：区分 tombstone 吸收态（消息必须能暴露「对尸体操作」）
+    const st = fresh?.status ?? "missing";
+    if (st === "deleted" || st === "superseded") return ok(`ERROR: id=${id} 状态为 ${st}（保留供审计），已删除/被取代的记忆不可${action === "wake" ? "唤醒" : isPin ? "置顶" : "取消置顶"}。`);
+    if (st === "dormant" && action === "wake") return ok(`SKIP: id=${id} 已在休眠馆（无重复唤醒必要）。`);
+    return ok(`ERROR: id=${id} 状态已变为 ${st}，操作未执行。`);
+  };
   if (action === "wake") {
-    if (row.status !== "dormant") return ok(`SKIP: id=${id} 状态为 ${row.status}，无需唤醒。`);
-    db.exec("BEGIN");
+    if (row.status !== "dormant") return ok(`SKIP: id=${id} 状态为 ${row.status}，无需唤醒。`); // 快速路径，仅提示
+    db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare("UPDATE memories SET status='active', updated_at=? WHERE id=?").run(now(), id);
-      outboxInsert("wake", { id, kind: row.kind, content: clip200(row.content), reason: reason.slice(0, 80) }); // v0.15.2：状态变更与事件同事务
+      const fresh = db.prepare("SELECT status, kind, content, version FROM memories WHERE id=?").get(id);
+      if (wantVersion && fresh?.version !== expected_version) { db.exec("ROLLBACK"); return versionConflict(fresh); }
+      const r = db.prepare("UPDATE memories SET status='active', updated_at=? WHERE id=? AND status='dormant'").run(now(), id);
+      if (r.changes !== 1) { db.exec("ROLLBACK"); return pinFail(fresh); } // I-C：deleted/superseded 吸收态，wake 只允许 dormant→active
+      outboxInsert("wake", { id, kind: fresh.kind, content: clip200(fresh.content), reason: reason.slice(0, 80), version: fresh.version }); // 状态变更与事件同事务（v0.15.2）+ version 补齐（R-6）
       db.exec("COMMIT");
     } catch (e) { db.exec("ROLLBACK"); throw e; }
     flushOutbox();
-    regenerateCurrentMd(); rebuildEdgesSafe();
-    audit("wake", { id, reason: reason.slice(0, 80) });
+    safeAudit(() => audit("wake", { id, reason: reason.slice(0, 80) })); // R-6：文件审计 best-effort，不阻断工具返回
+    safeRefreshViews();
     return ok(`OK: id=${id} 已唤醒，重新参与召回并重置衰减时钟。`);
   }
   const isPin = action === "pin";
   if (row.status !== "active" && !(isPin && row.status === "dormant"))
-    return ok(`ERROR: id=${id} 状态为 ${row.status}，不可${isPin ? "置顶" : "取消置顶"}。`);
+    return ok(`ERROR: id=${id} 状态为 ${row.status}，不可${isPin ? "置顶" : "取消置顶"}。`); // 快速路径
   const wakeByPin = isPin && row.status === "dormant"; // 置顶休眠记忆 = 同时唤醒（重置时钟）
-  db.exec("BEGIN");
+  db.exec("BEGIN IMMEDIATE");
   try {
-    if (wakeByPin) db.prepare("UPDATE memories SET pinned=1, status='active', updated_at=? WHERE id=?").run(now(), id);
-    else db.prepare("UPDATE memories SET pinned=? WHERE id=?").run(isPin ? 1 : 0, id); // pin/unpin 是管理操作，不重置衰减时钟
-    outboxInsert(action, { id, kind: row.kind, content: clip200(row.content), reason: reason.slice(0, 80) }); // v0.15.2：状态变更与事件同事务
+    const fresh = db.prepare("SELECT status, kind, content, version, pinned FROM memories WHERE id=?").get(id);
+    if (wantVersion && fresh?.version !== expected_version) { db.exec("ROLLBACK"); return versionConflict(fresh); }
+    // CAS 守卫（I-A 状态机表）：pin(active)=active 行置顶；pin(dormant)=dormant→active+pinned；unpin=仅 active/dormant 行（D-08：tombstone 不可翻转 pinned 位）
+    // 语义保留（v0.x 冻结）：wake/pin-dormant 重置衰减时钟（updated_at）；纯 pin/unpin 是管理操作，不重置时钟
+    let r;
+    if (wakeByPin) r = db.prepare("UPDATE memories SET pinned=1, status='active', updated_at=? WHERE id=? AND status='dormant'").run(now(), id);
+    else if (isPin) r = db.prepare("UPDATE memories SET pinned=1 WHERE id=? AND status='active'").run(id);
+    else r = db.prepare("UPDATE memories SET pinned=0 WHERE id=? AND status IN ('active','dormant') AND pinned=1").run(id);
+    if (r.changes !== 1) { db.exec("ROLLBACK"); return pinFail(fresh); }
+    outboxInsert(action, { id, kind: fresh.kind, content: clip200(fresh.content), reason: reason.slice(0, 80), version: fresh.version }); // 状态变更与事件同事务 + version 补齐（R-6）
     db.exec("COMMIT");
   } catch (e) { db.exec("ROLLBACK"); throw e; }
   flushOutbox();
-  regenerateCurrentMd(); rebuildEdgesSafe();
-  audit(action, { id, reason: reason.slice(0, 80) });
-  return ok(`OK: id=${id} ${isPin ? "已置顶（永不休眠" + (row.status === "dormant" ? "，并唤醒" : "") + "）" : "已取消置顶"}。`);
+  safeAudit(() => audit(action, { id, reason: reason.slice(0, 80) }));
+  safeRefreshViews();
+  return ok(`OK: id=${id} ${isPin ? "已置顶（永不休眠" + (wakeByPin ? "，并唤醒" : "") + "）" : "已取消置顶"}。`);
 });
 
 server.registerTool("memory_sleep", {

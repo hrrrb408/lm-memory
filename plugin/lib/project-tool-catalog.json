@@ -302,7 +302,7 @@
   },
   {
     "name": "memory_pin",
-    "description": "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。",
+    "description": "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。expected_version 提供即校验（乐观并发）。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -322,6 +322,11 @@
           "type": "string",
           "maxLength": 500,
           "default": ""
+        },
+        "expected_version": {
+          "type": "integer",
+          "description": "乐观并发：提供时与当前 version 不符则拒绝（M0-B IB-1）",
+          "exclusiveMinimum": 0
         }
       },
       "required": [

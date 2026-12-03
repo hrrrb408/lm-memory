@@ -91,7 +91,7 @@ export function rebuildEdges(db, { simThreshold = 0.82, tagDfMax = 20, maxDeg = 
   }
 
   // 5) 事务写回
-  db.exec("BEGIN");
+  db.exec("BEGIN IMMEDIATE"); // M0-B B-A（D-10）：写锁先行——deferred BEGIN 先读后写会被并发提交打爆 BUSY_SNAPSHOT（busy_timeout 不重试快照冲突）→ 整轮图谱静默丢失；计算留事务外（O(n²) 不持写锁），edges 为派生表全删全插无 CAS 目标行
   try {
     db.exec("DELETE FROM edges");
     const ins = db.prepare("INSERT OR REPLACE INTO edges (src, dst, rel, weight) VALUES (?,?,?,?)");

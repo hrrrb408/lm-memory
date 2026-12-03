@@ -93,7 +93,7 @@ test("the generated stdio shim advertises the manifest version and documented to
     const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     assert.equal(client.getServerVersion().version, manifest.version);
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 10);
+    assert.equal(tools.length, 11); // M0-B B-A：+memory_resolve_conflict（管理工具，不进 project backend 会话白名单）
     const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8");
     assert.match(readme, new RegExp(`${tools.length} 个记忆工具`));
     assert.ok(readme.includes(`dsh-lm-memory-${manifest.version}.tgz`));
