@@ -2,7 +2,7 @@
 // 对应契约：docs/m0-a/10-permission-invariants.md（先冻结契约，后整改代码）。
 // 纪律：行为断言走真实函数执行 / 真实 spawn / 真实 fetch stub（loopback + 合成数据）；
 // 静态字符串匹配仅辅助，不单独证明安全行为；本文件全部用例不得注入 LM_REMOTE_DISABLED 掩盖分路径缺陷。
-// 整改 commit 绑定：见本文件所在 commit 的 message（R4 两段式提交）。
+// 整改 commit 绑定：5c0979c（T7 commit 绑定要求，沿用 R2/R3 两段式）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
