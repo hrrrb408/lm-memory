@@ -10,7 +10,7 @@ import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
 import { confirmedOutcomes, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
-import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, readSettings, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
+import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, pendingRevocationPath, readSettings, REMOTE_PATHS, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
 import { filterTextsForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -200,6 +200,8 @@ function registerSettingsApi(ctx, applied, opts = {}) {
       error: current.error,
       revision: current.revision, // P1-01：单调版本号（每次落盘 +1；无可用版本为 null）
       restricted: opts.restricted === true, // P1-05：受限状态可见（配置损坏 + 项目作用域无法确认）
+      // R5 (P0-01)：授权不可确认态可见 —— 撤销/收紧写入失败（pending-revocation 标记在场）。
+      policyWriteFailed: (() => { try { return fs.existsSync(pendingRevocationPath(MEM_DIR)); } catch { return false; } })(),
       applied: {
         projectMemory: applied.settings.projectMemory,
         confirmedOutcomes: applied.settings.confirmedOutcomes,
@@ -227,6 +229,10 @@ function registerSettingsApi(ctx, applied, opts = {}) {
           const expectedRevision = body.expectedRevision;
           if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
             return Response.json({ error: "更新必须提交 expectedRevision（先 GET 获取当前值）" }, { status: 400 });
+          // R5 (P0-03, I5)：损坏（degraded）设置下的受控恢复 —— POST 必须显式 confirmRecovery:true，
+          // 防止过期/不知情客户端在损坏态盲目覆盖；恢复成功后 revision 正常化（null→0 起点→1）。
+          if (readSettings(MEM_DIR).degraded === true && body.confirmRecovery !== true)
+            return Response.json({ error: "设置文件损坏（degraded）：恢复写入需显式确认（confirmRecovery:true）", degraded: true }, { status: 409 });
           if (typeof body.reset === "boolean") {
             // P1-01：reset 纯净重写 —— 不含 remoteAuthorizations / grantedBy 键（明确清空全部远程授权）。
             const reset = mutateSettingsTx(MEM_DIR, () => ({ next: {
@@ -522,6 +528,22 @@ export function projectServerEnv(processEnv, { allowRemote, keyEnv, embed, polic
   return childEnv(processEnv, { allowRemote, keyEnv, embed, set: policySource ? { LM_POLICY_SOURCE: policySource } : {} });
 }
 
+// M0-A-R5 (P1-01, I1 澄清)：项目 backend 授权计划 —— 区分「全局禁远」与「单路径未授权」。
+// 外审反例：startProjectTools 以 extract 权限决定 childEnv 全局禁远 → 仅授权 embed 时 backend 被注入
+// LM_REMOTE_DISABLED=1，embed 正向也不可用。修复语义：
+//   · allowRemote = 存在任一授权路径（零授权才注入全局禁远；LM_REMOTE_DISABLED 依旧只收紧，其缺席永不等于放行）；
+//   · keyEnv 仅随 extract 授权转发（单路径未授权 ≠ 全局禁远；分路径门 resolveRuntimePolicy 在子进程实时裁决）；
+//   · I6 不变：凭据存在性与凭据-端点绑定仍在每次实际外呼前重验。
+export function projectBackendRemotePlan(config, state = null) {
+  const allowed = (p) => resolveRemotePolicy(config, state, p).allowed;
+  const extractAllowed = allowed('extract');
+  return {
+    allowRemote: REMOTE_PATHS.some(allowed),
+    extractAllowed,
+    keyEnv: extractAllowed ? config?.llm?.apiKeyEnv : undefined,
+  };
+}
+
 function startProjectTools(ctx, config, signal) {
   signal.throwIfAborted();
   const base = path.resolve(config.memoryDir || process.env.LM_MEMORY_DIR || path.join(os.homedir(), '.lm-memory'));
@@ -529,10 +551,9 @@ function startProjectTools(ctx, config, signal) {
   if (!command) return;
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const router = createProjectRouter(base);
-  // M0-A：项目模式默认禁止保持不变（黑名单式放行）；projectServerEnv 白名单收窄见上。
-  // M0-A-R3（需求7）：project 与 legacy 同一授权解析契约 —— 派发/子进程授权统一走 resolveRemotePolicy
-  //（含 settings 接管、degraded fail-closed、分路径语义），不再各自手写 allowRemote 判定。
-  const allowRemote = resolveRemotePolicy(config, appliedSettingsState, 'extract').allowed;
+  // M0-A-R3（需求7）：project 与 legacy 同一授权解析契约；M0-A-R5 (P1-01)：授权计划区分全局禁远与
+  // 单路径未授权（embed-only → backend 不注入 LM_REMOTE_DISABLED，embed 正向可用、extract 分路径门拒绝）。
+  const plan = projectBackendRemotePlan(config, appliedSettingsState);
   // M0-A-R4 (P0-01)：项目 backend 子进程的 YAML 授权事实源 = 主库 remote-policy.json（位置显式注入）。
   // 主库 YAML 撤销 → 插件重新 apply 重写事实源 → 长驻项目 backend 实时拒绝（需求 P0-01 场景④）。
   const policySource = configSourcePath(base);
@@ -540,14 +561,14 @@ function startProjectTools(ctx, config, signal) {
   // 关闭时语义召回、emb 相似度冲突发现与图谱 similar 边都不可用（FTS 字面检索仍在）。
   const embed = config.projectEmbed === true && process.env.LM_EMBED !== '0';
   const backends = createProjectBackends({ command, server: path.join(libDir(), '../../server/memory-server.mjs'),
-    env: projectServerEnv(process.env, { allowRemote, keyEnv: config.llm?.apiKeyEnv, embed, policySource }) });
+    env: projectServerEnv(process.env, { allowRemote: plan.allowRemote, keyEnv: plan.keyEnv, embed, policySource }) });
   const close = () => { void backends.close(); };
   signal.addEventListener('abort', close, { once: true });
   try {
     const unregister = registerScopedTools(ctx, router, backends, signal);
     if (signal.aborted) { unregister(); return; }
     signal.addEventListener('abort', unregister, { once: true });
-    registerProjectLifecycle(ctx, router, { ...config, allowRemote }, signal);
+    registerProjectLifecycle(ctx, router, { ...config, allowRemote: plan.extractAllowed }, signal);
     log('scoped memory tools loaded');
   } catch (error) {
     close();
@@ -571,9 +592,19 @@ export default function apply(ctx, config) {
     // M0-A-R4 (P0-01, I1/I3)：YAML 授权事实源实时重写 —— cordis config 变化 → 宿主重放 apply →
     // remote-policy.json 更新 → 长驻子进程每次判定实时读取确认（env 快照通道已废除）。
     // 用原始 config（未经 settings 接管），接管语义由子进程 resolveRuntimePolicy 与插件侧同一契约执行。
-    // 写失败留痕（I3 边界：事实源新鲜度=最近一次成功 apply，插件日志/审计可见）。
+    // M0-A-R5 (P0-01, I3 扩展)：撤销/收紧写入失败 → 授权不可确认态（持久标记由 writeConfigSource 落盘，
+    // 子进程 resolveRuntimePolicy 对事实源承载路径一律拒绝，直到重写成功清除）：审计留痕（目标路径+失败类别）
+    // + console.error + 设置页 policyWriteFailed（宿主与用户可见）。已发出的网络请求不可撤回，仅阻断后续判定。
     const sourceWrite = writeConfigSource(MEM_DIR, config ?? {});
-    if (!sourceWrite.ok) log(`remote_policy_source_write_failed: ${sourceWrite.error}`);
+    if (!sourceWrite.ok) {
+      log(`remote_policy_write_failed: ${sourceWrite.error}`);
+      try { fs.appendFileSync(path.join(MEM_DIR, 'log.jsonl'), JSON.stringify({
+        ts: new Date().toISOString(), op: 'remote_policy_write_failed', by: 'plugin:lm-memory',
+        target: configSourcePath(MEM_DIR), category: sourceWrite.category ?? 'unknown',
+        tightening: sourceWrite.tightening === true, deniedPaths: sourceWrite.deniedPaths ?? [],
+        pendingRevocation: sourceWrite.pendingRevocation === true, error: sourceWrite.error,
+      }) + '\n'); } catch {}
+    }
     if (!legacyCapture || legacyCapture.dir !== MEM_DIR) legacyCapture = captureStore(MEM_DIR);
     config = mergeConfig(config ?? {}, state);
     // M0-A-R4 (P1-05, 不变量 I7)：settings 损坏且项目作用域无法确认（YAML 未显式 projectMemory:true）

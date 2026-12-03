@@ -119,10 +119,26 @@ async function llm(prompt) {
 // M0-A-R4 (P1-04, 不变量 I6)：带绑定校验的 POST —— 重定向不得绕过凭据-端点绑定。
 // redirect:'manual' 手动跟随；只允许「同源重定向」（origin = scheme+host+port 与绑定端点一致，
 // 凭据发往的仍是已通过绑定校验的服务器）；跨源重定向一律拒绝（凭据不跟随、不二次授权）。
+// M0-A-R5 (P1-02, I6)：每一跳重发前实时重验授权与绑定 —— 首跳后撤销（settings/事实源）→
+// 后续重定向不外发（外审反例：旧实现跳间不重验，同源重定向链整段发出）。
 async function postWithBoundRedirects(url, bodyObj, maxHops = 2) {
   const baseOrigin = url.origin;
   let current = url;
   for (let hop = 0; hop <= maxHops; hop++) {
+    if (hop > 0) {
+      const hopPolicy = resolveRuntimePolicy(MEM_DIR, "extract");
+      if (!hopPolicy.allowed) {
+        audit("extract_revoked_mid_run", { sessionId: job.sessionId, stage: "redirect-hop", hop, reason: hopPolicy.reason });
+        console.error(`[extract] ${job.sessionId}: 重定向第 ${hop} 跳前授权复核被拒（${hopPolicy.reason}），终止外呼（job 保留）`);
+        throw new Error("redirect hop unauthorized");
+      }
+      const hopBinding = resolveEndpointBinding({ baseURL: BASE, apiKeyEnv: KEY_ENV, configLlm: readConfigSource(MEM_DIR).llm });
+      if (!hopBinding.ok) {
+        audit("extract_endpoint_binding_rejected", { sessionId: job.sessionId, stage: "redirect-hop", hop, reason: hopBinding.reason });
+        console.error(`[extract] ${job.sessionId}: 重定向第 ${hop} 跳前绑定复核被拒（${hopBinding.reason}），终止外呼（job 保留）`);
+        throw new Error("redirect hop binding rejected");
+      }
+    }
     const r = await fetch(current, {
       method: "POST",
       signal: AbortSignal.timeout(45000),

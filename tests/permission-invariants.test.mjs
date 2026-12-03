@@ -583,3 +583,485 @@ test('R4-P105b YAML 显式项目模式 + 损坏 settings → 不 restricted（�
   const p105bLog = fs.existsSync(path.join(dir, 'log.jsonl')) ? fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8') : '';
   assert.doesNotMatch(p105bLog, /"op":"remote_policy_restricted"/, '项目作用域可确认 → 不进入 restricted');
 });
+
+// ======================================================================
+// M0-A 第五轮外审定向整改（R5，基线 29347ef）——先红灯复现，后修复绿灯。
+// ======================================================================
+
+// ---------- R5 P0-01（I3 扩展）：撤销/收紧写入失败 → 授权不可确认态（policy-write-failed） ----------
+// 外审反例：注入 renameSync EIO → writeConfigSource 返回 ok:false → 旧事实源残留仍有效
+// → resolveRuntimePolicy 仍 allowed:true。修复语义见 docs/m0-a/10-permission-invariants.md §R5。
+
+// fs.renameSync 定向 EIO 注入：仅对 remote-policy.json 的原子替换失败（其余 rename 照常，不掩盖无关缺陷）。
+// 返回 restore()：测试中途解除注入（宿主重载/重写恢复段需要真实 rename）。
+const withRenameEIO = (t, targetSuffix = 'remote-policy.json') => {
+  const real = fs.renameSync;
+  fs.renameSync = (a, b) => {
+    if (String(b).endsWith(targetSuffix)) { const e = new Error("EIO: injected rename failure"); e.code = 'EIO'; throw e; }
+    return real(a, b);
+  };
+  const restore = () => { fs.renameSync = real; };
+  t.after(restore);
+  return restore;
+};
+
+test('R5-P01-a 外审反例：撤销写入失败（rename EIO）→ 陈旧事实源残留不得继续放行（policy-write-failed）', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r5-p01a-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true }); // 旧事实源：YAML 允许 extract
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, true, '前置对照：旧事实源承载授权');
+  withRenameEIO(t);
+  const r = writeConfigSource(dir, { allowRemote: false }); // 宿主重新 apply：YAML 撤销 + 写入失败
+  assert.equal(r.ok, false, '注入 rename EIO → 事实源重写失败');
+  assert.equal(r.tightening, true, '撤销 = 授权收紧，必须被识别为 tightening');
+  assert.deepEqual(r.deniedPaths, ['extract'], '被收紧的路径清单可见（含全局兼容授予的 extract）');
+  // 陈旧事实源文件仍在盘上且仍允许 —— 此后判定必须拒绝（授权不可确认态），绝不按残留内容放行
+  const after = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(after.allowed, false, '外审反例：旧实现此处 allowed=true（陈旧事实源继续放行）');
+  assert.equal(after.reason, 'policy-write-failed');
+  // 持久标记文件在场：宿主重载后仍拒绝的载体
+  assert.equal(typeof mod.pendingRevocationPath, 'function', '必须提供 pendingRevocationPath（标记文件位置）');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), true, '持久标记 remote-policy.pending-revocation 落盘');
+});
+
+test('R5-P01-b 重写成功清除标记（恢复后正常裁决）；宿主重载再失败标记持久；settings 承载的实时决策不受标记误伤', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r5-p01b-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true });
+  const restoreEIO = withRenameEIO(t);
+  assert.equal(writeConfigSource(dir, { allowRemote: false }).ok, false);
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), true, '标记在场');
+  // ① 宿主重载（apply 重放）仍失败 → 标记持久，仍拒绝
+  const r2 = writeConfigSource(dir, { allowRemote: false });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.pendingRevocation, true, '重写失败时持久标记被置位');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), true, '重载写失败 → 标记持久（重载后仍拒绝）');
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).reason, 'policy-write-failed');
+  // ② settings 自身对路径有显式决策（实时可读）→ 不依赖陈旧事实源 → 不受标记误伤（对照库）
+  const dir2 = temp(t, 'lm-r5-p01b2-');
+  fs.mkdirSync(dir2, { recursive: true });
+  writeConfigSource(dir2, { allowRemote: true });
+  assert.equal(writeConfigSource(dir2, { allowRemote: false }).ok, false, '对照库同样置入不可确认态');
+  saveSettings(dir2, { remoteAuthorizations: { extract: { enabled: true } } });
+  const viaSettings = resolveRuntimePolicy(dir2, 'extract', {});
+  assert.equal(viaSettings.allowed, true, 'settings 显式授权实时可读，marker 不得连带拒绝（标记只覆盖事实源承载的路径）');
+  assert.equal(viaSettings.reason, 'authorized');
+  saveSettings(dir2, { remoteAuthorizations: { extract: { enabled: false } } });
+  assert.equal(resolveRuntimePolicy(dir2, 'extract', {}).allowed, false, 'settings 显式拒绝照常裁决');
+  // ③ 重写成功 → 清除标记 → 回到正常裁决语义（解除注入：真实 rename 恢复）
+  restoreEIO();
+  const ok = writeConfigSource(dir, { allowRemote: false });
+  assert.equal(ok.ok, true, '写入恢复后成功');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), false, '重写成功必须清除标记');
+  const normal = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(normal.allowed, false, '清除后按事实源正常拒绝');
+  assert.equal(normal.reason, 'no-explicit-grant', '拒绝原因回到常规语义（不再是 policy-write-failed）');
+});
+
+test('R5-P01-c 非收紧写入失败（新增授权失败）不进入不可确认态：旧事实源按原语义裁决，误标即为缺陷', async (t) => {
+  const mod = await settings();
+  const { writeConfigSource, resolveRuntimePolicy } = mod;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r5-p01c-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: false }); // 旧事实源：全关
+  withRenameEIO(t);
+  const r = writeConfigSource(dir, { allowRemote: false, remoteAuthorizations: { profile: { enabled: true } } }); // 只加授权
+  assert.equal(r.ok, false);
+  assert.equal(r.tightening, false, '新增授权不是收紧');
+  assert.equal(fs.existsSync(mod.pendingRevocationPath(dir)), false, '非收紧失败不得置标记');
+  assert.notEqual(resolveRuntimePolicy(dir, 'profile', {}).reason, 'policy-write-failed', '旧事实源未声明 profile → 常规拒绝（config 语义），非不可确认态');
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, false);
+});
+
+test('R5-P01-d 宿主与用户可见：apply 写失败 → 审计流 remote_policy_write_failed（目标路径+失败类别）+ 设置页 policyWriteFailed:true + console.error', async (t) => {
+  const mod = await settings();
+  const apply = (await import('../plugin/lib/index.js')).default;
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r5-p01d-');
+  fs.mkdirSync(dir, { recursive: true });
+  mod.writeConfigSource(dir, { allowRemote: true }); // 旧事实源允许 → 本次 apply 撤销 = 收紧
+  const routes = new Map();
+  const errs = [];
+  const realConsoleError = console.error;
+  console.error = (...a) => { errs.push(a.map(String).join(' ')); try { realConsoleError(...a); } catch {} };
+  t.after(() => { console.error = realConsoleError; });
+  const restoreD = withRenameEIO(t);
+  const ctx = {
+    on() {}, provide() {},
+    inject(names, cb) { if (names.includes('connection')) cb({ connection: { fetch: { register: (v) => { routes.set(v.path, v); return Promise.resolve(() => {}); } } }, effect: (fn) => fn() }); },
+    effect(fn) { fn(); },
+  };
+  apply(ctx, { memoryDir: dir, allowRemote: false }); // 撤销 apply + 写失败注入
+  console.error = realConsoleError;
+  const logText = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.match(logText, /"op":"remote_policy_write_failed"/, '审计流留痕 remote_policy_write_failed');
+  assert.match(logText, /remote-policy\.json/, '审计含目标路径');
+  assert.match(logText, /"category":"/, '审计含失败原因类别');
+  assert.ok(errs.some((l) => l.includes('remote_policy_write_failed')), 'console.error 可见');
+  const route = routes.get('/api/lm-memory-settings');
+  const state = await (await route.fetch(new Request('http://host/api/lm-memory-settings'))).json();
+  assert.equal(state.policyWriteFailed, true, '设置页 state 携带 policyWriteFailed:true');
+  // 写入恢复后重放 apply → 标记清除 → 状态复位（解除注入）
+  restoreD();
+  const r = mod.writeConfigSource(dir, { allowRemote: false });
+  assert.equal(r.ok, true);
+  const state2 = await (await route.fetch(new Request('http://host/api/lm-memory-settings'))).json();
+  assert.equal(state2.policyWriteFailed, false, '重写成功清除标记 → policyWriteFailed 复位');
+});
+
+// ---------- R5 P0-02（I2 继承层）：主库 settings 撤销实时传播至项目 backend（继承授权关系） ----------
+// 外审反例：主库 YAML 允许 extract、主 settings 明确撤销 → 主库拒，但无独立 settings 的项目库仍允许
+//（项目 backend 只读事实源=陈旧 YAML 授权，从不合并主库 settings 的当前决策）。
+// 六步实测（同一长驻 backend，PID 不变）：①启动项目 backend → ②继承授权完成合成 stub 正向请求 →
+// ③经真实设置 API（POST 带 expectedRevision）撤销主库授权 → ④确认 PID 不变 →
+// ⑤再触发任务 → stub 零新增请求 → ⑥主库配置异常（degraded）→ 继承授权失效。
+
+test('R5-P102 六步实测：主 settings 撤销经真实设置 API 实时收敛到同一长驻项目 backend', async (t) => {
+  const mod = await settings();
+  const pluginIndex = await import('../plugin/lib/index.js');
+  withGlobalRemote(t); noStaleEnv(t);
+  const http = await import('node:http');
+  // 主库：cordis YAML 允许 extract（事实源承载）；settings.json 初始不存在（撤销只经设置 API 落盘）
+  const base = temp(t, 'lm-r5-p102-base-');
+  fs.mkdirSync(base, { recursive: true });
+  const policySource = path.join(base, 'remote-policy.json');
+  // 真实设置 API（宿主桥 harness，与 settings-route.test.mjs 同一形态）
+  const routes = new Map();
+  const ctx = {
+    on() {}, provide() {},
+    inject(names, cb) { if (names.includes('connection')) cb({ connection: { fetch: { register: (v) => { routes.set(v.path, v); return Promise.resolve(() => {}); } } }, effect: (fn) => fn() }); },
+    effect(fn) { fn(); },
+  };
+  pluginIndex.default(ctx, { memoryDir: base, allowRemote: false }); // harness YAML（apply 会以 harness 配置重写事实源）
+  mod.writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { embed: { enabled: true } } }); // 重种 YAML 授权态（撤销前事实源保持允许）
+  const settingsRoute = routes.get('/api/lm-memory-settings');
+  assert.ok(settingsRoute, '真实设置路由在位');
+  // loopback stub（合成数据 + 命中计数 = 零新增请求的行为锚）
+  let hits = 0;
+  const stub = http.createServer((req, res) => { req.resume(); hits++; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[]' } }] })); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const stubURL = `http://127.0.0.1:${stub.address().port}/v1`;
+
+  // ① 启动项目 backend（生产 projectServerEnv 构造 env；此后全程同一进程）
+  const proj = temp(t, 'lm-r5-p102-proj-');
+  fs.mkdirSync(proj, { recursive: true });
+  process.env.LM_R5_P102_KEY = 'r5-p102-synthetic-key';
+  t.after(() => { delete process.env.LM_R5_P102_KEY; });
+  const backendEnv = pluginIndex.projectServerEnv(process.env, { allowRemote: true, keyEnv: 'LM_R5_P102_KEY', embed: false, policySource });
+  backendEnv.LM_MEMORY_DIR = proj;
+  plantBackendJob(t, proj, 's-r5p102-a', stubURL, 'LM_R5_P102_KEY', 'r5-p102-synthetic-key'); // 启动即消费（ingestAll）
+  const child = spawn(process.execPath, [SERVER], { env: backendEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+  const projLog = path.join(proj, 'log.jsonl');
+  const waitFor = async (predicate, ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      let text = ''; try { text = fs.readFileSync(projLog, 'utf8'); } catch {}
+      if (predicate(text)) return text;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    let text = ''; try { text = fs.readFileSync(projLog, 'utf8'); } catch {}
+    return text;
+  };
+  const startedLog = await waitFor((x) => x.includes('"op":"server_started"'), 15000);
+  assert.match(startedLog, /"op":"server_started"/, '① 项目 backend 已启动');
+  const pid = child.pid;
+  assert.equal(Number.isInteger(pid), true);
+
+  // ② 继承授权完成合成 stub 正向请求（项目库无独立 settings → 沿用主库 YAML 授权）
+  const log2 = await waitFor((x, el) => el > 1000 && x.includes('"op":"job_dispatched"'), 12000);
+  assert.match(log2, /"op":"job_dispatched"/, '② 继承授权：backend 派发 extract 任务');
+  const hitDeadline = Date.now() + 10000;
+  while (Date.now() < hitDeadline && hits === 0) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(hits >= 1, `② stub 收到真实外呼（${hits} 次）——继承授权正向链路完成`);
+
+  // ③ 经真实设置 API 撤销主库授权（POST 带 expectedRevision；此后不重放 apply——事实源保持 YAML 允许态）
+  const st = await (await settingsRoute.fetch(new Request('http://host/api/lm-memory-settings'))).json();
+  const revoke = await settingsRoute.fetch(new Request('http://host/api/lm-memory-settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectMemory: false, confirmedOutcomes: false, allowRemote: false, taskRecall: { enabled: false, sessionIds: [] }, expectedRevision: st.revision }),
+  }));
+  assert.equal(revoke.status, 200, '③ 撤销经真实设置 API 落盘');
+  const revokedState = await (await settingsRoute.fetch(new Request('http://host/api/lm-memory-settings'))).json();
+  assert.equal(revokedState.settings.allowRemote, false, '③ 主 settings 明确撤销（事实源 YAML 仍是允许态——这正是外审反例的陈旧组合）');
+  const baseSource = JSON.parse(fs.readFileSync(policySource, 'utf8'));
+  assert.equal(baseSource.allowRemote, true, '事实源未被重写（撤销不经 apply 重放——继承层必须实时合并主库 settings）');
+
+  // ④ backend PID 不变（同一长驻进程内收敛，不是重启收敛）
+  assert.equal(child.pid, pid, '④ PID 不变');
+  assert.equal(child.exitCode, null, '④ backend 未退出');
+  const starts = (await waitFor((x) => x.length > 0, 200)).split('\n').filter((l) => l.includes('"op":"server_started"')).length;
+  assert.equal(starts, 1, '④ 全程恰好一次 server_started（无重启收敛）');
+
+  // ⑤ 再触发任务 → stub 零新增请求
+  const before5 = hits;
+  plantBackendJob(t, proj, 's-r5p102-b', stubURL, 'LM_R5_P102_KEY', 'r5-p102-synthetic-key');
+  await callRememberViaStdin(child, 'memory_recall', { query: 'R5P102 触发派发复核' });
+  const log5 = await waitFor((x) => x.includes('"op":"dispatch_blocked_unauthorized"'), 10000);
+  assert.match(log5, /"op":"dispatch_blocked_unauthorized"/, '⑤ 同一长驻 backend 派发被拒');
+  assert.match(log5, /"reason":"inherited-denied"/, '⑤ 拒绝原因=主库 settings 明确撤销的继承裁决（不混淆项目独立授权）');
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(hits, before5, `⑤ stub 零新增请求（撤销前 ${before5}，撤销后 ${hits}）`);
+
+  // ⑥ 主库配置异常（degraded）→ 继承授权失效
+  fs.writeFileSync(path.join(base, 'settings.json'), '{"version":1,corrupt'); // 主库 settings 损坏
+  plantBackendJob(t, proj, 's-r5p102-c', stubURL, 'LM_R5_P102_KEY', 'r5-p102-synthetic-key');
+  await callRememberViaStdin(child, 'memory_recall', { query: 'R5P102 degraded 复核' });
+  const log6 = await waitFor((x) => x.includes('"reason":"inherited-unconfirmed"'), 10000);
+  assert.match(log6, /"reason":"inherited-unconfirmed"/, '⑥ 主库配置异常 → 继承授权失效（fail-closed）');
+  const before6 = before5;
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(hits, before6, '⑥ stub 零新增请求');
+});
+
+test('R5-P102b 继承裁决单测：项目独立声明只覆盖自己声明的路径；主撤销≠项目独立授权（reason 可区分）', async (t) => {
+  const { writeConfigSource, resolveRuntimePolicy, saveSettings } = await settings();
+  withGlobalRemote(t); noStaleEnv(t);
+  // 主库：YAML 允许 extract+embed；主 settings 明确撤销 extract（enabled:false）、未声明 embed
+  const base = temp(t, 'lm-r5-p102b-base-');
+  fs.mkdirSync(base, { recursive: true });
+  writeConfigSource(base, { allowRemote: true, remoteAuthorizations: { extract: { enabled: true }, embed: { enabled: true } } });
+  saveSettings(base, { remoteAuthorizations: { extract: { enabled: false } } });
+  // 项目库：独立声明 embed:true（只覆盖自己声明的路径），extract 未声明
+  const proj = temp(t, 'lm-r5-p102b-proj-');
+  fs.mkdirSync(proj, { recursive: true });
+  saveSettings(proj, { remoteAuthorizations: { embed: { enabled: true } } });
+  const env = { LM_POLICY_SOURCE: path.join(base, 'remote-policy.json') };
+  const embed = resolveRuntimePolicy(proj, 'embed', env);
+  assert.deepEqual(embed, { allowed: true, grantedBy: 'user-settings', reason: 'authorized' }, '项目独立授权：reason=authorized（非 inherited），独家裁决自己声明的路径');
+  const extract = resolveRuntimePolicy(proj, 'extract', env);
+  assert.equal(extract.allowed, false, '项目未声明 extract → 继承主库明确拒绝');
+  assert.equal(extract.reason, 'inherited-denied', '继承拒绝 reason=inherited-denied（与项目独立 explicit-denied 可区分，审计不混淆）');
+  // 主库 settings 允许（enabled:true）→ 继承允许 reason=authorized-inherited（与 YAML 层 explicit-config 可区分）
+  saveSettings(base, { remoteAuthorizations: { extract: { enabled: true } } });
+  const inheritedAllow = resolveRuntimePolicy(proj, 'extract', env);
+  assert.deepEqual(inheritedAllow, { allowed: true, grantedBy: 'user-settings', reason: 'authorized-inherited' });
+  // 主 settings 撤销 extract 后，未声明 embed → 主库 YAML 的 embed 允许沿用
+  saveSettings(base, { remoteAuthorizations: { extract: { enabled: false } } });
+  saveSettings(proj, {});
+  const proj2 = temp(t, 'lm-r5-p102b-proj2-');
+  fs.mkdirSync(proj2, { recursive: true });
+  const yamlCarried = resolveRuntimePolicy(proj2, 'embed', env);
+  assert.deepEqual(yamlCarried, { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, '主库 YAML 允许 + 项目/主 settings 未声明 → 沿用（I2 逐路径语义）');
+  const extracted = resolveRuntimePolicy(proj2, 'extract', env);
+  assert.equal(extracted.reason, 'inherited-denied', '同库内 extract 仍继承主库明确拒绝');
+  // legacy 同库形态不受影响：无 LM_POLICY_SOURCE → 原 R4 语义（settings 声明即接管）
+  const legacy = resolveRuntimePolicy(base, 'profile', {});
+  assert.equal(legacy.allowed, false, '同库：主 settings 接管（ra 声明在册）→ 事实源 profile 不穿透（R4-P01-d 语义保持）');
+});
+
+// ---------- R5 P1-01（I1 澄清）：「全局禁远」≠「单路径未授权」 ----------
+// 外审反例：startProjectTools 以 extract 权限决定 childEnv 全局禁远 → 仅授权 embed 时 backend 被注入
+// LM_REMOTE_DISABLED=1 → embed 正向也不可用。修复：区分两级——零授权路径才全局禁远；
+// 任一路径授权 → 子进程不禁远，分路径门（resolveRuntimePolicy）实时裁决各路径。
+// 凭据转发仍只随 extract 授权（I6：凭据存在性与绑定在每次外呼前重验）。
+
+test('R5-P101-a projectBackendRemotePlan：仅授权 embed → 不注入全局禁远、不转发 extract 凭据；零授权 → 全局禁远', async (t) => {
+  const pluginIndex = await import('../plugin/lib/index.js');
+  withGlobalRemote(t); noStaleEnv(t);
+  assert.equal(typeof pluginIndex.projectBackendRemotePlan, 'function', '必须导出项目 backend 授权计划（当前实现缺失 = 红灯）');
+  const absent = (await settings()).readSettings(temp(t, 'lm-r5-p101a-'));
+  // 仅 embed：全局不禁远（LM_REMOTE_DISABLED 不注入），extract 未授权 → keyEnv 不转发
+  const embedOnly = pluginIndex.projectBackendRemotePlan({ allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } }, absent);
+  assert.deepEqual(embedOnly, { allowRemote: true, extractAllowed: false, keyEnv: undefined }, 'embed-only：allowRemote=true（分路径门继续裁决），凭据不透传');
+  // extract+embed：allowRemote=true 且 keyEnv 转发
+  const withExtract = pluginIndex.projectBackendRemotePlan({ allowRemote: false, llm: { apiKeyEnv: 'LM_R5_P101_KEY' }, remoteAuthorizations: { embed: { enabled: true }, extract: { enabled: true } } }, absent);
+  assert.deepEqual(withExtract, { allowRemote: true, extractAllowed: true, keyEnv: 'LM_R5_P101_KEY' });
+  // 零授权：全局禁远（唯一可注入 LM_REMOTE_DISABLED 的形态）
+  const none = pluginIndex.projectBackendRemotePlan({ allowRemote: false }, absent);
+  assert.deepEqual(none, { allowRemote: false, extractAllowed: false, keyEnv: undefined });
+});
+
+test('R5-P101-b 行为级：仅授权 embed 时经生产 projectServerEnv 启动 backend → embed 正向可用、extract 保持拒绝', async (t) => {
+  const mod = await settings();
+  const pluginIndex = await import('../plugin/lib/index.js');
+  withGlobalRemote(t); noStaleEnv(t);
+  const http = await import('node:http');
+  const base = temp(t, 'lm-r5-p101b-base-');
+  fs.mkdirSync(base, { recursive: true });
+  mod.writeConfigSource(base, { allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } }); // 主库 YAML 仅授 embed
+  const proj = temp(t, 'lm-r5-p101b-proj-');
+  fs.mkdirSync(proj, { recursive: true });
+  const absent = mod.readSettings(temp(t, 'lm-r5-p101b-state-'));
+  const plan = pluginIndex.projectBackendRemotePlan({ allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } }, absent);
+  // 生产 projectServerEnv + 计划输出 → 真实 backend env（生产链路同构）
+  const env = pluginIndex.projectServerEnv(process.env, { allowRemote: plan.allowRemote, keyEnv: plan.keyEnv, embed: true, policySource: path.join(base, 'remote-policy.json') });
+  assert.equal(env.LM_REMOTE_DISABLED, undefined, 'embed-only 不得注入全局禁远（外审反例位：旧实现注入 1 → embed 也不可用）');
+  env.LM_MEMORY_DIR = proj;
+  const probe = path.join(proj, 'mock-probe.jsonl');
+  const log = path.join(proj, 'log.jsonl');
+  env.LM_MOCK_PROBE = probe;
+  env.NODE_OPTIONS = `--import=${MOCK_HOOK}`; // 仅测试进程显式注入 mock（本测试直接 spawn，不经 childEnv 白名单）
+  const stubHits = { n: 0 };
+  const stub = http.createServer((req, res) => { req.resume(); stubHits.n++; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[]' } }] })); });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+  const deadline = Date.now() + 15000;
+  let text = '';
+  while (Date.now() < deadline) {
+    try { text = fs.readFileSync(log, 'utf8'); } catch {}
+    if (text.includes('"op":"server_started"')) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.match(text, /"op":"server_started"/, 'backend 启动');
+  // embed 正向可用：hfPipeline 门复核 allowRemoteModels=true（mock 编码器，零真实网络）
+  await callRememberViaStdin(child, 'memory_remember', { kind: 'fact', content: 'R5-P101 embed 正向探针条目' });
+  const probes = fs.existsSync(probe) ? fs.readFileSync(probe, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  assert.ok(probes.length >= 1, 'embed 初始化已尝试（门开启后到达工厂）');
+  assert.ok(probes.every((p) => p.allowRemoteModels === true), `embed 门实时复核 allowRemoteModels=true（实际 ${JSON.stringify(probes)}）`);
+  // extract 保持拒绝：派发层拦截 + stub 零命中（不注入 LM_REMOTE_DISABLED 掩盖分路径缺陷）
+  plantBackendJob(t, proj, 's-r5p101', `http://127.0.0.1:${stub.address().port}/v1`, 'LM_R5_P101_UNUSED', 'r5-unused-key');
+  await callRememberViaStdin(child, 'memory_recall', { query: 'R5P101 触发派发' });
+  const deadline2 = Date.now() + 10000;
+  while (Date.now() < deadline2 && !text.includes('"op":"dispatch_blocked_unauthorized"')) {
+    try { text = fs.readFileSync(log, 'utf8'); } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.match(text, /"op":"dispatch_blocked_unauthorized"/, 'extract 分路径门保持拒绝');
+  assert.match(text, /"reason":"(no-explicit-grant|path-requires-remoteAuthorizations|explicit-denied|inherited-denied)"/, '拒绝原因是分路径裁决（非全局禁远 remote-disabled）');
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(stubHits.n, 0, 'stub 零新增请求（extract 零外呼）');
+});
+
+// ---------- R5 P1-02（I6）：重定向逐跳重验 + server conflictReview 禁重定向 ----------
+
+test('R5-P104e 同源重定向逐跳重验：首跳后撤销 → 后续重定向不外发（零第二跳）', async (t) => {
+  const { writeConfigSource } = await settings();
+  withGlobalRemote(t); noStaleEnv(t);
+  const http = await import('node:http');
+  const dir = temp(t, 'lm-r5-p104e-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true });
+  let hits = 0;
+  const stub = http.createServer((req, res) => {
+    req.resume(); hits++;
+    if (hits === 1) {
+      writeConfigSource(dir, { allowRemote: false }); // 首跳后撤销（事实源实时重写）
+      res.writeHead(302, { Location: '/v1/chat/completions?hop=2' }); // 同源重定向
+      return res.end();
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[]' } }] }));
+  });
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => stub.close(r)));
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-r5p104e.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-r5p104e', rev: '2026-12-01T08:00:00.000Z', date: '2026-12-01', cwd: '',
+    texts: ['R5-P104e 消息甲', 'R5-P104e 消息乙'],
+    llm: { model: 'mock', baseURL: `http://127.0.0.1:${stub.address().port}/v1`, apiKeyEnv: 'LM_P104_KEY' },
+  }), { mode: 0o600 });
+  const code = await runHelper(t, dir, jobPath, { LM_P104_KEY: 'p104-synthetic-key' });
+  const text = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.notEqual(code, 0, '撤销后外呼失败 → job 保留非零退出');
+  assert.equal(hits, 1, `首跳后撤销 → 第二跳零外发（外审反例位：旧实现 ${hits} 跳全部发出）`);
+  assert.match(text, /"op":"extract_revoked_mid_run"/, '逐跳重验拦截留审计');
+  assert.match(text, /"stage":"redirect-hop"/, '拦截发生在重定向跳（redirect-hop）');
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留');
+});
+
+test('R5-P104f server conflictReview fetch：redirect manual，3xx 一律拒绝（零跟随、凭据零二次命中）', async (t) => {
+  const { writeConfigSource } = await settings();
+  withGlobalRemote(t); noStaleEnv(t);
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = temp(t, 'lm-r5-p104f-');
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: false, remoteAuthorizations: { conflictReview: { enabled: true } } });
+  const dbPath = path.join(dir, 'memory.db');
+  // ① bootstrap schema：短启动一次 server（建表/迁移）后即杀
+  const boot = spawn(process.execPath, [SERVER], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: 'ignore' });
+  const bootDeadline = Date.now() + 15000;
+  while (Date.now() < bootDeadline) {
+    try { if (fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8').includes('"op":"server_started"')) break; } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  try { boot.kill('SIGKILL'); } catch {}
+  await new Promise((r) => setTimeout(r, 400));
+  // ② 植入一对「显式引用取代」候选（emb 显式给正交向量：零语义相似，纯 explicit_ref 信号）
+  const db = new DatabaseSync(dbPath);
+  const blob = (arr) => Buffer.from(new Float32Array(arr).buffer);
+  db.prepare("INSERT INTO memories (id, kind, content, tags, status, created_at, updated_at, emb) VALUES (1, 'fact', ?, '', 'active', '2026-12-01T00:00:00Z', '2026-12-01', ?)")
+    .run('配置项 A 使用旧值 X（第一轮部署）', blob([1, 0]));
+  db.prepare("INSERT INTO memories (id, kind, content, tags, status, created_at, updated_at, emb) VALUES (2, 'fact', ?, '', 'active', '2026-12-02T00:00:00Z', '2026-12-02', ?)")
+    .run('旧方案 id=1 已下线不再使用，配置项 A 改用新值 Y', blob([0, 1]));
+  db.close();
+  // ③ 复核出口指向 loopback stub：首跳 302 → 另一个本地端口（目标命中计数 = 是否违规跟随的行为锚）
+  const http = await import('node:http');
+  let targetHits = 0, targetAuth = null;
+  const target = http.createServer((req, res) => { req.resume(); targetHits++; targetAuth = req.headers.authorization ?? null; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[1]' } }] })); });
+  await new Promise((r) => target.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => target.close(r)));
+  let mainHits = 0;
+  const main = http.createServer((req, res) => { req.resume(); mainHits++; res.writeHead(302, { Location: `http://127.0.0.1:${target.address().port}/v1/chat/completions` }); res.end(); });
+  await new Promise((r) => main.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => main.close(r)));
+  const log = path.join(dir, 'log.jsonl');
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_LLM_BASE: `http://127.0.0.1:${main.address().port}`, ZAI_CODING_CN_API_KEY: 'r5-synthetic-key' };
+  const child = spawn(process.execPath, [SERVER], { env, stdio: 'ignore' });
+  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+  const deadline = Date.now() + 15000;
+  let text = '';
+  while (Date.now() < deadline) {
+    try { text = fs.readFileSync(log, 'utf8'); } catch {}
+    if (text.includes('"op":"conflict_review"') || text.includes('"op":"conflict_review_parse_failed"') || text.includes('"op":"conflict_review_redirect_rejected"')) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.match(text, /"op":"conflict_sweep"/, '冲突扫描真实发生（候选对在库）');
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.match(text, /"op":"conflict_review_redirect_rejected"/, '3xx 重定向被显式拒绝并留审计（外审反例位：旧实现无此事件）');
+  assert.equal(targetHits, 0, `重定向目标零命中（凭据零二次外泄，实际 ${targetHits}）`);
+  assert.equal(targetAuth, null);
+  assert.equal(mainHits >= 1, true, '首跳已发生（loopback 绑定成立，拒绝发生在重定向处）');
+});
+
+// ---------- R5 P1-03（I2/I6）：绑定 = 当前可信配置的 endpoint + keyEnv 成对声明 ----------
+
+test('R5-P104g configLlm 未声明 apiKeyEnv → 拒绝 Job 自选自定义凭据（缺失字段拒绝，不从历史 Job 补足）', async (t) => {
+  const { resolveEndpointBinding } = await import('../server/llm-providers.mjs');
+  // 外审反例位：声明了端点但未声明 keyEnv → 旧实现 ok:true（任意 job 自选凭据放行）
+  const r = resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_JOB_CHOSEN_KEY', configLlm: { allowCustomEndpoint: true, baseURL: 'https://gw.corp.example/v1' } });
+  assert.equal(r.ok, false, '缺失 keyEnv 声明 = 不构成凭据授权（绑定必须成对声明）');
+  assert.equal(r.reason, 'custom-endpoint-keyenv-missing');
+  // 对照：成对声明 → 通过
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_PAIR_KEY', configLlm: { allowCustomEndpoint: true, baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_PAIR_KEY' } }).binding, 'declared-custom');
+  // 对照：成对声明 + 不匹配凭据 → 拒绝（既有语义保持）
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_OTHER_KEY', configLlm: { allowCustomEndpoint: true, baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_PAIR_KEY' } }).reason, 'credential-endpoint-mismatch');
+  // 对照：可信凭据 → 非绑定端点依旧拒绝（M10 核心不回归）
+  const providers = await import('../server/llm-providers.mjs');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: providers.PROVIDER_MAP['zai-coding-cn'].apiKeyEnv, configLlm: { allowCustomEndpoint: true, baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_PAIR_KEY' } }).ok, false);
+});
+
+test('R5-P104h 行为级：helper 对「声明端点缺凭据声明」的 job 拒绝外呼（零外发、job 保留）', async (t) => {
+  const { writeConfigSource } = await settings();
+  withGlobalRemote(t); noStaleEnv(t);
+  const dir = temp(t, 'lm-r5-p104h-');
+  fs.mkdirSync(dir, { recursive: true });
+  // 当前可信配置声明了自定义端点，但缺 apiKeyEnv 成对声明
+  writeConfigSource(dir, { allowRemote: true, llm: { baseURL: 'https://gw.corp.example/v1', allowCustomEndpoint: true } });
+  const jobsDir = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobPath = path.join(jobsDir, 's-r5p104h.json');
+  fs.writeFileSync(jobPath, JSON.stringify({
+    sessionId: 's-r5p104h', rev: '2026-12-01T09:00:00.000Z', date: '2026-12-01', cwd: '',
+    texts: ['R5-P104h 消息甲', 'R5-P104h 消息乙'],
+    llm: { model: 'mock', baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_JOB_CHOSEN_KEY' }, // job 自选凭据不得补足缺失声明
+  }), { mode: 0o600 });
+  const code = await runHelper(t, dir, jobPath, { LM_JOB_CHOSEN_KEY: 'r5-synthetic-key' });
+  const text = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.notEqual(code, 0, '绑定拒绝必须非零退出');
+  assert.match(text, /"op":"extract_endpoint_binding_rejected"/, '绑定拒绝留审计');
+  assert.match(text, /"reason":"custom-endpoint-keyenv-missing"/, '拒绝原因=缺失 keyEnv 成对声明（不从 job 补足）');
+  assert.equal(fs.existsSync(jobPath), true, 'job 保留');
+});

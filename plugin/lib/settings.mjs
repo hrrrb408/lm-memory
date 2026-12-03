@@ -353,16 +353,65 @@ function normalizeConfigSource(input) {
 }
 
 // 插件侧：apply 时实时重写事实源（原子替换）。返回 { ok, error? }；失败由调用方留痕，绝不抛出。
+// M0-A-R5 (P0-01, I3 扩展)：撤销/收紧写入失败 → 「授权不可确认」态 ——
+// 外审反例：renameSync EIO 注入 → 重写失败 → 旧事实源残留仍允许 → 子进程按残留放行。
+// 语义：①审计流留痕 remote_policy_write_failed（目标路径 + 失败原因类别，调用方落盘）；
+// ②持久标记文件 remote-policy.pending-revocation（紧邻事实源）→ resolveRuntimePolicy 对
+//   「决策只能来自事实源」的路径一律拒绝（reason=policy-write-failed），直到重写成功清除标记；
+// ③设置页 state.policyWriteFailed:true + console.error（宿主与用户可见）。
+// 边界（如实声明）：已发出的网络请求不可撤回——本机制只阻断「此后」的授权判定；
+// 非收紧（新增授权）写入失败不置标记：旧事实源最多维持原状（更严格方向），安全侧不劣化。
+export const pendingRevocationPath = memoryDir => path.join(memoryDir, 'remote-policy.pending-revocation');
+export const pendingRevocationForSource = sourceFile => path.join(path.dirname(sourceFile), 'remote-policy.pending-revocation');
+// resolveRuntimePolicy 的 path 形参遮蔽 node:path —— 目录运算一律经模块级助手（防逐字踩坑）。
+const dirOf = file => path.dirname(file);
+const sameDir = (a, b) => path.resolve(a) === path.resolve(b);
+
+// 事实源/声明对象允许的路径集合（allowRemote 兼容授予仅 extract，I2；ra 条目 enabled:true）。
+function declaredAllowedPaths({ allowRemote, remoteAuthorizations } = {}) {
+  const allowed = new Set();
+  if (allowRemote === true) allowed.add('extract');
+  const ra = remoteAuthorizations;
+  if (ra != null && typeof ra === 'object' && !Array.isArray(ra))
+    for (const [p, e] of Object.entries(ra)) if (e && typeof e === 'object' && e.enabled === true && REMOTE_PATHS.includes(p)) allowed.add(p);
+  return allowed;
+}
+
 export function writeConfigSource(memoryDir, yamlConfig) {
   const file = configSourcePath(memoryDir);
+  const marker = pendingRevocationPath(memoryDir);
+  const nextBody = normalizeConfigSource(yamlConfig);
+  // 收紧识别：旧事实源（最近一次成功写入）允许、新声明不再允许的路径（含 allowRemote 兼容授予的 extract）。
+  const before = readConfigSource(memoryDir);
+  const beforeAllowed = before.valid ? declaredAllowedPaths(before) : new Set();
+  const afterAllowed = declaredAllowedPaths(nextBody);
+  const deniedPaths = [...beforeAllowed].filter((p) => !afterAllowed.has(p));
+  const tightening = deniedPaths.length > 0;
   try {
-    const body = { version: CONFIG_SOURCE_VERSION, generatedAt: new Date().toISOString(), ...normalizeConfigSource(yamlConfig) };
+    const body = { version: CONFIG_SOURCE_VERSION, generatedAt: new Date().toISOString(), ...nextBody };
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(body, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(temp, file); // 原子替换：无撕裂窗口
-    return { ok: true };
-  } catch (error) { return { ok: false, error: String(error?.message ?? error).slice(0, 160) }; }
+    try { if (fs.existsSync(marker)) fs.rmSync(marker, { force: true }); } catch {} // 重写成功 → 清除不可确认态
+    return { ok: true, tightening, deniedPaths, clearedPendingRevocation: true };
+  } catch (error) {
+    const message = String(error?.message ?? error).slice(0, 160);
+    const category = String(error?.code ?? 'unknown');
+    let pendingRevocation = false;
+    if (tightening) {
+      // 收紧写入失败：持久化「授权不可确认」标记（fail-closed；标记自身写失败也如实上报，绝不假装安全）
+      try {
+        fs.writeFileSync(marker, JSON.stringify({
+          version: 1, pendingSince: new Date().toISOString(), target: file, category, deniedPaths, error: message,
+        }) + '\n', { mode: 0o600 });
+        pendingRevocation = true;
+      } catch (markerError) {
+        try { fs.appendFileSync(path.join(path.dirname(marker), 'log.jsonl'), JSON.stringify({ ts: new Date().toISOString(), op: 'remote_policy_write_failed', by: 'plugin:lm-memory', target: file, category: 'marker-write-failed', error: String(markerError?.message ?? markerError).slice(0, 120) }) + '\n'); } catch {}
+      }
+    }
+    return { ok: false, error: message, category, tightening, deniedPaths, pendingRevocation };
+  }
 }
 
 function validConfigSourceBody(parsed) {
@@ -408,6 +457,13 @@ export function readConfigSource(memoryDir, env = process.env) {
 // 事实源承载 YAML 授权（③层）；settings 在场时按接管语义合并（声明即接管、未声明沿用事实源）。
 // 历史 env（LM_REMOTE_PATHS / LM_REMOTE_ALLOWED）永不解释为当前 YAML（I1）。
 // M0-A-R3 (P0-02)：任何配置异常（degraded）→ 全部远程路径拒绝，且绝不回退历史正向授权。
+// M0-A-R5 (P0-02, I2 继承层)：项目 backend（LM_POLICY_SOURCE 指向主库）继承授权的关系事实源 = 主库——
+// 判定必须**实时合并主库 settings 的明确决策**：项目独立决策（true/false 都是决策）独家裁决 →
+// 主库 settings 明确决策（撤销/degraded → 继承路径拒绝；主库 YAML 允许 + 主 settings 未声明 → 沿用）→
+// 主库 YAML（事实源）。项目独立 remoteAuthorizations 只覆盖自己声明的路径；未声明路径逐条继承。
+// 主库目录 = 事实源文件所在目录（legacy 模式两者同库，走原语义，行为不变）。
+// 继承拒绝/允许使用可区分 reason：authorized-inherited / inherited-denied / inherited-unconfirmed——
+// 「主库撤销继承权限」与「项目独立授权」在审计流中不混淆。
 export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
   if (env.LM_REMOTE_DISABLED === '1') return { allowed: false, grantedBy: null, reason: 'remote-disabled' }; // ①层：全局禁远只收紧
   if (!REMOTE_PATHS.includes(path)) return { allowed: false, grantedBy: null, reason: 'unknown-path' }; // ⑥层：白名单外拒绝
@@ -416,6 +472,59 @@ export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
   if (state.degraded === true) return { allowed: false, grantedBy: null, reason: 'settings-degraded' }; // ②层：异常配置全拒
   // I3：YAML 层决策必须实时确认 —— 事实源不可读/异常时，「正常不存在」态无法确认授权 → 拒绝。
   const source = readConfigSource(memoryDir, env);
+  const sameVault = sameDir(dirOf(source.file), memoryDir);
+  if (!sameVault) {
+    // ===== R5 (P0-02)：项目 backend 继承裁决 =====
+    // 项目独立 remoteAuthorizations（在场即裁决，true/false 都是决策）——只覆盖自己声明的路径。
+    const projectDecision = state.present ? state.settings?.remoteAuthorizations?.[path] : null;
+    if (projectDecision)
+      return projectDecision.enabled === true
+        ? { allowed: true, grantedBy: projectDecision.grantedBy ?? 'user-settings', reason: 'authorized' }
+        : { allowed: false, grantedBy: null, reason: 'explicit-denied' };
+    // 主库 settings 实时读（与事实源同目录；degraded/unreadable → 继承授权失效，fail-closed）
+    let mainState = null;
+    try { mainState = readSettings(dirOf(source.file)); }
+    catch { mainState = { present: true, degraded: true, revision: null, settings: defaults(), grantedBy: null, error: 'unreadable' }; }
+    if (mainState.degraded === true)
+      return { allowed: false, grantedBy: null, reason: 'inherited-unconfirmed' };
+    if (mainState.present === true) {
+      const mainDecision = mainState.settings?.remoteAuthorizations?.[path];
+      if (mainDecision)
+        return mainDecision.enabled === true
+          ? { allowed: true, grantedBy: mainDecision.grantedBy ?? 'user-settings', reason: 'authorized-inherited' }
+          : { allowed: false, grantedBy: null, reason: 'inherited-denied' };
+      if (path === 'extract') {
+        // 主库 settings 在场即接管 allowRemote 兼容语义（与主库自身语义逐字一致）：
+        if (mainState.settings.allowRemote === true)
+          return { allowed: true, grantedBy: mainState.grantedBy ?? 'user-settings', reason: 'authorized-inherited' };
+        if (mainState.settings.allowRemote === false)
+          return { allowed: false, grantedBy: null, reason: 'inherited-denied' };
+      }
+    }
+    // R5 (P0-01)：授权不可确认态（撤销写入失败的持久标记）——事实源承载的路径一律拒绝。
+    try {
+      if (fs.existsSync(pendingRevocationForSource(source.file)))
+        return { allowed: false, grantedBy: null, reason: 'policy-write-failed' };
+    } catch {}
+    // 沿用主库 YAML（事实源逐路径决策 + allowRemote 兼容授予仅 extract；项目未声明时 YAML 允许即沿用）
+    if (!source.valid && !state.present)
+      return { allowed: false, grantedBy: null, reason: source.present ? 'config-source-invalid' : 'config-source-unavailable' };
+    const config = { allowRemote: state.present ? state.settings.allowRemote === true : source.allowRemote };
+    const raEntry = (state.present ? state.settings?.remoteAuthorizations?.[path] : undefined) ?? source.remoteAuthorizations?.[path];
+    if (raEntry) config.remoteAuthorizations = { [path]: raEntry };
+    return resolveRemotePolicy(config, state, path);
+  }
+  // ===== 主库自身 / legacy（同一库：settings 与事实源同目录）——R4 语义原样保留 =====
+  // R5 (P0-01, I3 扩展)：授权不可确认态 —— pending-revocation 标记在场（撤销写入失败）→
+  // 「决策只能来自事实源（陈旧）」的路径一律拒绝；settings 自身可实时复现同一允许则不受标记影响。
+  try {
+    if (fs.existsSync(pendingRevocationForSource(source.file))) {
+      const settingsOnly = { allowRemote: state.present ? state.settings.allowRemote === true : false };
+      if (state.present && state.settings.remoteAuthorizations !== undefined) settingsOnly.remoteAuthorizations = state.settings.remoteAuthorizations;
+      if (!resolveRemotePolicy(settingsOnly, state, path).allowed)
+        return { allowed: false, grantedBy: null, reason: 'policy-write-failed' };
+    }
+  } catch {}
   if (!source.valid && !state.present)
     return { allowed: false, grantedBy: null, reason: source.present ? 'config-source-invalid' : 'config-source-unavailable' };
   // ②层 × ③层合并（与插件侧 mergeConfig 逐字段对齐）：settings 在场 → allowRemote 独占（YAML 不穿透）；

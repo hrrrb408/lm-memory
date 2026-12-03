@@ -53,7 +53,11 @@ export function resolveEndpointBinding({ baseURL, apiKeyEnv, configLlm = null })
     && configLlm.allowCustomEndpoint === true && configLlm.baseURL === base;
   if (!declared) return { ok: false, binding: null, reason: "undeclared-custom-endpoint" }; // job/历史声明不再构成授权（I2）
   if (u.protocol !== "https:") return { ok: false, binding: null, reason: "custom-endpoint-insecure" }; // 默认 HTTPS
-  if (typeof configLlm.apiKeyEnv === "string" && configLlm.apiKeyEnv && configLlm.apiKeyEnv !== keyEnv)
+  // M0-A-R5 (P1-03, I2/I6)：绑定 = 当前可信配置的 endpoint + keyEnv 成对声明 —— 缺失字段拒绝，
+  // 绝不从历史 Job 的自选凭据补足（旧 Job 不得借缺失声明把任意凭据带进声明端点）。
+  if (typeof configLlm.apiKeyEnv !== "string" || !configLlm.apiKeyEnv)
+    return { ok: false, binding: null, reason: "custom-endpoint-keyenv-missing" };
+  if (configLlm.apiKeyEnv !== keyEnv)
     return { ok: false, binding: null, reason: "credential-endpoint-mismatch" }; // 声明端点 + 不匹配凭据
   return { ok: true, binding: "declared-custom" };
 }

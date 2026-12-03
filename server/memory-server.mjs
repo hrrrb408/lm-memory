@@ -614,7 +614,15 @@ async function reviewConflictsAsync(pairs) {
         const res = await fetch(REVIEW_BASE + "/chat/completions", {
           method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
           body: JSON.stringify({ model: REVIEW_MODEL, messages: [{ role: "user", content: buildReviewPrompt(pairs) }], max_tokens: 8000, temperature: 0 }), // 推理模型思考先耗 token，2000 实测 content 为空（finish=length）
+          // M0-A-R5 (P1-02, I6)：重定向不得绕过凭据-端点绑定 —— 可信端点无业务重定向需要：
+          // redirect:'manual' + 任何 3xx 一律拒绝（不跟随、凭据不二次附着），与 viewer llm 同语义。
+          redirect: "manual",
         });
+        if ([301, 302, 303, 307, 308].includes(res.status)) {
+          audit("conflict_review_redirect_rejected", { total: pairs.length, status: res.status, base: REVIEW_BASE.replace(/\/\/.*@/, "//") });
+          console.error("[memory] conflict review redirect rejected:", res.status);
+          return ""; // 3xx = 端点行为异常：放弃复核（降级候选对播报），不重试不跟随
+        }
         const t = (await res.json()).choices?.[0]?.message?.content ?? "";
         if (t) return t;
       } catch {}

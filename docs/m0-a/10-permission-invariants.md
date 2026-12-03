@@ -90,13 +90,74 @@ settings.json 损坏（degraded）且项目模式声明无法从可信来源确�
 | P1-03 | I6 | `hfPipeline` 前置 embed 授权重查（含失败重试） |
 | P1-04 | I2, I6 | 端点绑定以事实源 `llm` 声明为准；自定义端点默认 HTTPS；重定向逐跳校验 |
 | P1-05 | I7 | restricted 受限状态，不回退 legacy 全局库 |
+| R5-P0-01 | I3（扩展） | 撤销/收紧写入失败 → 授权不可确认态（`remote-policy.pending-revocation` + `policy-write-failed`） |
+| R5-P0-02 | I2（继承层） | 项目 backend 实时合并主库 settings 明确决策（authorized-inherited / inherited-denied / inherited-unconfirmed） |
+| R5-P0-03 | I5 | 真实客户端 revision 协议（expectedRevision / 409 不重提 / degraded 显式确认恢复） |
+| R5-P1-01 | I1（澄清） | 全局禁远（零授权路径）≠ 单路径未授权；凭据仅随 extract 授权转发 |
+| R5-P1-02 | I6 | 重定向逐跳重验；server conflictReview `redirect:'manual'` 拒 3xx |
+| R5-P1-03 | I2, I6 | 绑定 = endpoint + keyEnv 成对声明；缺失字段拒绝，不从历史 Job 补足 |
+
+## R5 定向整改补充语义（基线 29347ef；I1–I7 正文不变，以下为对既有不变量的实现级澄清与收紧）
+
+### R5-1 撤销/收紧写入失败 → 授权不可确认态（对 I3 的扩展收紧）
+
+`remote-policy.json` 重写失败且本次声明较旧事实源**收紧**（某路径旧允许、新不再允许）时：
+
+1. 审计流留痕 `remote_policy_write_failed`（目标路径 + 失败原因类别 + deniedPaths）；
+2. 持久标记文件 `remote-policy.pending-revocation`（紧邻事实源）落盘 → 子进程
+   `resolveRuntimePolicy` 对「决策只能来自事实源」的路径一律拒绝（reason `policy-write-failed`），
+   直到重写成功清除标记；settings 自身可实时复现的决策不受标记影响；
+3. 宿主与用户可见：设置页 `policyWriteFailed:true` + console.error。
+
+边界（如实声明）：**已发出的网络请求不可撤回**——本机制只阻断「此后」的授权判定；
+非收紧（新增授权）写入失败不置标记：旧事实源最多维持原状（更严格方向），安全侧不劣化；
+标记自身写失败时以 `marker-write-failed` 审计留痕，绝不假装安全。
+
+### R5-2 项目 backend 继承裁决（对 I2 的逐路径澄清，方向只收紧）
+
+继承授权的关系事实源 = 主库。项目 backend（`LM_POLICY_SOURCE` 指向主库）逐路径裁决序：
+
+**项目独立 remoteAuthorizations**（true/false 都是决策，只覆盖自己声明的路径）＞
+**主库 settings 明确决策**（撤销 → `inherited-denied`；degraded/不可读 → `inherited-unconfirmed`；
+允许 → `authorized-inherited`；主 settings 在场即接管 allowRemote 兼容语义）＞
+**主库 YAML（事实源实时读）** ＞ 默认拒绝。
+
+审计流中「主库撤销继承权限」（inherited-*）与「项目独立授权」（authorized/explicit-denied）
+reason 可区分，不混淆。主库目录 = 事实源文件所在目录；legacy 模式（同库）维持 R4 原语义不变。
+
+### R5-3 设置客户端协议（对 I5 的实现要求）
+
+真实设置客户端（plugin/client.js）必须：GET 保存 revision；POST 提交 `expectedRevision`；
+成功后更新本地 revision；409 → 重新 GET 读取最新配置、**不自动重提旧配置**（UI 提示冲突）；
+一切失败按服务端错误呈现（撤销失败不得显示成功）；损坏设置（degraded，revision:null）下
+服务端要求显式 `confirmRecovery:true` 受控恢复，恢复后 revision 正常化。
+reset 明确清空全部远程授权（含 remoteAuthorizations），宿主重放 apply 后不得重新继承 YAML。
+
+### R5-4 全局禁远 ≠ 单路径未授权（对 I1 的澄清）
+
+`LM_REMOTE_DISABLED=1` 仍是最外层只收紧刹车；其注入条件收敛为「零授权路径」。
+任一路径授权（如仅 embed）→ 子进程不注入全局禁远，各路径由 `resolveRuntimePolicy`
+实时裁决（embed 正向可用、extract 保持拒绝）；keyEnv 凭据仍仅随 extract 授权转发。
+
+### R5-5 重定向逐跳重验与 conflictReview 禁重定向（对 I6 的补强）
+
+- 同源重定向链的**每一跳**重发前实时重验分路径授权与凭据-端点绑定（首跳后撤销 → 后续重定向不外发）；
+- server conflictReview 出口 fetch 改 `redirect:'manual'` 并拒绝任何 3xx（无业务重定向需要）；
+  viewer llm 出口维持 `redirect:'error'`。
+
+### R5-6 绑定成对声明（对 I2 × P1-04 的收紧）
+
+「当前可信配置」的自定义端点声明必须 **baseURL + apiKeyEnv 成对在场**；缺失 keyEnv 字段 →
+拒绝（`custom-endpoint-keyenv-missing`），绝不从历史 Job 的自选凭据补足。
 
 ## 边界（如实声明）
 
 - `remote-policy.json` 的新鲜度 = 最近一次插件 apply 成功。cordis 对配置变更重放 apply 是宿主契约；
-  apply 内写失败会在插件日志与审计流留痕（`remote_policy_source_write_failed`），子进程读到的是
-  最近一次成功写入的声明。相较 env 快照（进程存续期内永不更新），本机制使「长驻期间 YAML 修改」
-  可实时生效；「宿主完全死亡且文件陈旧」是协同边界，由下一轮宿主启动收敛。
+  apply 内写失败在插件日志与审计流留痕（R5 起：收紧写失败额外进入授权不可确认态，见 §R5-1；
+  普通写失败审计名 `remote_policy_write_failed`，R4 旧名 `remote_policy_source_write_failed` 已并入），
+  子进程读到的是最近一次成功写入的声明。相较 env 快照（进程存续期内永不更新），本机制使「长驻期间
+  YAML 修改」可实时生效；「宿主完全死亡且文件陈旧」是协同边界，由下一轮宿主启动收敛；
+  收紧写失败窗口由 §R5-1 的持久标记独立兜底。
 - `LM_POLICY_SOURCE` 指向的文件与 settings.json 同在库目录治理下：能写该文件的主体本就能写
   settings.json，威胁模型内不新增攻击面。
 - 测试纪律：行为断言一律走真实函数执行 / 真实 spawn / 真实 fetch stub（loopback + 合成数据）；

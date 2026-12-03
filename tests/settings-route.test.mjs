@@ -111,3 +111,109 @@ test('a settings file already on disk is reported as applied after the next star
   assert.equal(state.settings.confirmedOutcomes, true);
   assert.equal(state.restartRequired, false);
 });
+
+// ======================================================================
+// R5 (P0-03)：真实设置客户端 × 服务端路由 —— 外审反例：客户端 GET 不存 revision、
+// POST 不带 expectedRevision → 正常保存全 400。纪律：用 client.js 自身工厂
+// （window.__ModuleLoader__ 桩 + react 桩）加载真实客户端模块，其请求构造/保存流
+// 函数对真实 settings 路由发起请求 —— 不再只手工构造 POST。
+// ======================================================================
+
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+const ROOT_R5 = fileURLToPath(new URL('..', import.meta.url));
+
+const loadClientModule = async () => {
+  let factory = null;
+  const windowStub = { __ModuleLoader__: { load: (def) => { factory = def.factory; } } };
+  const reactStub = { createElement: (...a) => ({ type: a[0], props: a[1], children: a.slice(2) }) };
+  const src = fs.readFileSync(path.join(ROOT_R5, 'plugin', 'client.js'), 'utf8');
+  new Function('window', src)(windowStub); // 执行真实 client.js 顶层（仅捕获工厂，不渲染组件）
+  if (!factory) throw new Error('client factory not captured');
+  return factory((name) => { if (name !== 'react') throw new Error('unexpected require: ' + name); return reactStub; });
+};
+
+test('R5-P03-a 真实客户端保存流：GET 存 revision → POST 带 expectedRevision → 成功更新；409 → 重 GET 不自动重提；撤销失败不得呈现成功', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'lm-r5-p03a-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { route } = harness(dir);
+  const client = await loadClientModule();
+  assert.equal(typeof client.settingsSaveFlow, 'function', '客户端必须导出保存流（请求构造单一事实源，供真实路由测试复用）');
+  const fetchFn = (url, init) => route.fetch(new Request('http://host' + url, init));
+  const st0 = await (await fetchFn('/api/lm-memory-settings')).json();
+  assert.equal(st0.revision, 0);
+  // ①②③：正常保存（外审反例：不带 expectedRevision 时此步全 400）
+  const r1 = await client.settingsSaveFlow({ fetchFn, form: { projectMemory: true, confirmedOutcomes: false, allowRemote: true, taskRecallEnabled: true, sessionIds: 'a-1,b-2' }, revision: st0.revision });
+  assert.equal(r1.ok, true, `正常保存必须成功（反例复现位）: ${r1.error ?? ''}`);
+  assert.equal(r1.revision, st0.revision + 1, '③ 成功后回传并更新本地 revision');
+  const st1 = await (await fetchFn('/api/lm-memory-settings')).json();
+  assert.equal(st1.settings.allowRemote, true, '保存真实落盘');
+  // ④ 过期 revision → 409 → 重新 GET 读取新配置，不自动重提旧配置
+  const r2 = await client.settingsSaveFlow({ fetchFn, form: { projectMemory: false, confirmedOutcomes: false, allowRemote: false, taskRecallEnabled: false, sessionIds: '' }, revision: st0.revision });
+  assert.equal(r2.ok, false, '⑤ 过期提交失败 —— 不得呈现成功');
+  assert.equal(r2.conflict, true, '④ 过期 revision → 冲突语义（供 UI 提示）');
+  const st2 = await (await fetchFn('/api/lm-memory-settings')).json();
+  assert.equal(st2.settings.projectMemory, true, '冲突后旧配置未被自动重提覆盖');
+  assert.equal(r2.revision, st2.revision, '④ 冲突结果携带重新 GET 的最新 revision');
+  assert.ok(r2.fresh, '④ 携带重新读取的最新配置（供 UI 展示）');
+});
+
+test('R5-P03-b 损坏设置 revision:null 的受控恢复：服务端 degraded 下 POST 需显式确认，恢复后 revision 正常化', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'lm-r5-p03b-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { route } = harness(dir);
+  const client = await loadClientModule();
+  const fetchFn = (url, init) => route.fetch(new Request('http://host' + url, init));
+  fs.writeFileSync(path.join(dir, 'settings.json'), '{"version":1,corrupt'); // 损坏
+  const stD = await (await fetchFn('/api/lm-memory-settings')).json();
+  assert.equal(stD.revision, null, '损坏 → revision null');
+  const form = { projectMemory: false, confirmedOutcomes: false, allowRemote: false, taskRecallEnabled: false, sessionIds: '' };
+  const rD = await client.settingsSaveFlow({ fetchFn, form, revision: stD.revision });
+  assert.equal(rD.ok, false, 'degraded 下未确认的保存不得成功');
+  assert.equal(rD.needsRecoveryConfirmation, true, '服务端要求显式确认恢复（confirmRecovery）');
+  // 显式确认 → 恢复成功 → revision 正常化（null→0 起点→1）
+  const rRec = await client.settingsSaveFlow({ fetchFn, form, revision: stD.revision, confirmRecovery: true });
+  assert.equal(rRec.ok, true, '显式确认后恢复成功');
+  assert.equal(rRec.revision, 1, '恢复后 revision 正常化');
+  const stRec = await (await fetchFn('/api/lm-memory-settings')).json();
+  assert.equal(stRec.revision, 1);
+  assert.equal(stRec.error, null, '损坏态解除');
+});
+
+test('R5-P03-c 客户端状态可见性：policyWriteFailed / degraded 必须警示（不得静默）', async t => {
+  const client = await loadClientModule();
+  assert.equal(typeof client.stateNotice, 'function', '客户端必须导出状态→提示映射');
+  const warn = client.stateNotice({ policyWriteFailed: true, revision: 3 });
+  assert.ok(warn, 'policyWriteFailed → 提示在场');
+  assert.equal(warn.kind, 'warn');
+  assert.match(warn.text, /不可确认|收紧/);
+  const degraded = client.stateNotice({ policyWriteFailed: false, revision: null, error: 'settings.json 不是合法 JSON' });
+  assert.ok(degraded, 'degraded（revision null）→ 提示在场');
+  assert.equal(degraded.kind, 'warn');
+  assert.match(degraded.text, /损坏|恢复/);
+  assert.equal(client.stateNotice({ policyWriteFailed: false, revision: 3, error: null }), null, '正常态无提示');
+});
+
+test('R5-P03-d reset 清空全部远程授权后不得重新继承 YAML（宿主重放 apply 后仍拒绝）', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'lm-r5-p03d-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { route } = harness(dir);
+  const fetchFn = (url, init) => route.fetch(new Request('http://host' + url, init));
+  const st0 = await (await fetchFn('/api/lm-memory-settings')).json();
+  const savedRa = await (await fetchFn('/api/lm-memory-settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ remoteAuthorizations: { extract: { enabled: true } }, expectedRevision: st0.revision }),
+  })).json();
+  assert.equal(savedRa.settings.remoteAuthorizations.extract.enabled, true);
+  const reset = await (await fetchFn('/api/lm-memory-settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reset: true, expectedRevision: savedRa.revision }),
+  })).json();
+  assert.equal('remoteAuthorizations' in reset.settings, false, 'reset 清空 remoteAuthorizations');
+  // 宿主重放 apply：YAML 重新声明 allowRemote:true → 事实源重写为允许态
+  const { writeConfigSource, resolveRuntimePolicy } = await import('../plugin/lib/settings.mjs');
+  writeConfigSource(dir, { allowRemote: true });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'remote-policy.json'), 'utf8')).allowRemote, true, '事实源已是 YAML 允许态');
+  const r = resolveRuntimePolicy(dir, 'extract', {});
+  assert.equal(r.allowed, false, 'reset 后 settings 在场（allowRemote:false）接管 → YAML 允许不得重新继承');
+});
