@@ -412,17 +412,34 @@ function metaDb(dir, { create = false } = {}) {
   return db;
 }
 const evictMetaDb = dir => _metaDbCache.delete(metaDbPath(dir));
-// 读撤销状态；仅 'revocation-unconfirmed' 视为不可确认（为未来状态留枚举位）。任何异常 → 无状态
-// （回退 marker/进程内语义，不因 meta 读取故障放大拒绝面）；value 非法 JSON 按 fail-closed 记为不可确认。
-function readRemotePolicyMetaState(dir) {
+// —— R8（M0-A 最终发布门禁）：撤销状态三态读取（clear / revoked / unknown）——
+// 外审 R8 实锤：旧实现把「SQLite 读取失败」与「不存在撤销记录」都解释为 null（无状态）→ 独立
+// SQLite 连接 BEGIN EXCLUSIVE 造成读取超时时，「撤销状态不可知」被解释为「确认无撤销记录」→
+// 陈旧事实源放行（错误允许）。三态语义（读取异常绝不解释为「确认无撤销记录」）：
+//   clear   — 可证明无撤销记录：库不在场（正常首次初始化；撤销写入与读取同通道，从未落库）/
+//             meta 表尚未建立（建表与首次撤销写入同步执行，表不在 = 从未成功持久化）/ 键不在场
+//   revoked — 读到 revocation-unconfirmed（value 非法 JSON 按 fail-closed 仍记 revoked，既有语义）
+//   unknown — 读取异常（锁竞争 busy 超时 / IO / 损坏）：状态不可知，由裁决方 fail-closed
+// 通道整体缺席（宿主无 node:sqlite）→ clear：写侧 persistRevocationMeta 同通道必未成功写入过，
+// meta 记录可证明不存在（R7 已声明该宿主版本边界，撤销载体回退 marker/进程内语义）。
+export function remotePolicyMetaState(dir) {
+  if (!_DatabaseSync) return 'clear'; // 通道缺席：写侧同通道，meta 记录可证明不存在（R7 宿主边界）
+  const file = metaDbPath(dir);
+  let exists = false;
+  try { exists = fs.existsSync(file); } catch { exists = false; }
+  if (!exists) return 'clear'; // 正常首次初始化：库不在场 → 撤销记录不可能存在
   const db = metaDb(dir);
-  if (!db) return null;
+  if (!db) return 'unknown'; // 库在场但打不开（锁/权限/损坏）→ 不可知
   try {
+    const hasTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
+    if (!hasTable) return 'clear'; // 表尚未建立（建表与首次撤销写入同步 → 表不在 = 从未持久化）
     const raw = db.prepare('SELECT value FROM meta WHERE key=?').get(REMOTE_POLICY_META_KEY)?.value;
-    if (raw == null) return null;
-    try { return JSON.parse(raw)?.state ?? null; } catch { return REMOTE_POLICY_STATE_UNCONFIRMED; }
-  } catch { evictMetaDb(dir); return null; }
+    if (raw == null) return 'clear'; // 键不在场：明确无撤销记录
+    try { return JSON.parse(raw)?.state === REMOTE_POLICY_STATE_UNCONFIRMED ? 'revoked' : 'clear'; }
+    catch { return 'revoked'; } // value 非法 JSON：fail-closed（既有语义）
+  } catch { evictMetaDb(dir); return 'unknown'; } // 查询异常（锁竞争 busy 超时/IO/损坏）→ 不可知
 }
+const readRemotePolicyMetaState = remotePolicyMetaState; // 既有调用点沿用（三态语义）
 function persistRevocationMeta(dir, payload) {
   const db = metaDb(dir, { create: true });
   if (!db) return false;
@@ -443,15 +460,20 @@ function clearRevocationMeta(dir) {
 const revocationUnconfirmed = (sourceFile) => {
   if (inProcessPolicyWriteFailure) return true;
   try { if (fs.existsSync(pendingRevocationForSource(sourceFile))) return true; } catch {}
-  return readRemotePolicyMetaState(dirOf(sourceFile)) === REMOTE_POLICY_STATE_UNCONFIRMED;
+  // R8（M0-A 最终发布门禁）：meta 读取异常（unknown）绝不解释为「确认没有撤销记录」——
+  // 独立连接 BEGIN EXCLUSIVE 等锁竞争场景下撤销状态不可知 → 并入不可确认态 fail-closed
+  //（外审实测反例：旧实现读取异常 → null → 无状态 → 陈旧事实源放行）。
+  const metaState = readRemotePolicyMetaState(dirOf(sourceFile));
+  return metaState === 'revoked' || metaState === 'unknown';
 };
 // R7 (B1)：宿主可见性聚合（设置页 policyWriteFailed 等）——marker ‖ 进程内失效态 ‖ DB meta 状态。
 // 与 revocationUnconfirmed 的差异：以库目录为锚（宿主视角无 LM_POLICY_SOURCE 重定向），覆盖
-// 「宿主重载后 marker 已丢但 meta 载体仍在」的可见性。
+// 「宿主重载后 marker 已丢但 meta 载体仍在」的可见性。R8：unknown 同样不可确认（fail-closed）。
 export const revocationUnconfirmedActive = (memoryDir) => {
   if (inProcessPolicyWriteFailure) return true;
   try { if (fs.existsSync(pendingRevocationPath(memoryDir))) return true; } catch {}
-  return readRemotePolicyMetaState(memoryDir) === REMOTE_POLICY_STATE_UNCONFIRMED;
+  const metaState = readRemotePolicyMetaState(memoryDir);
+  return metaState === 'revoked' || metaState === 'unknown';
 };
 // resolveRuntimePolicy 的 path 形参遮蔽 node:path —— 目录运算一律经模块级助手（防逐字踩坑）。
 const dirOf = file => path.dirname(file);
