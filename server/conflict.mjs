@@ -139,6 +139,51 @@ export function findConflictPairs(db, { simMin = 0.85, refWindow = 40, maxPairs 
   return { scanned: rows.length, noEmb: rows.length - entries.length, total: pairs.length, pairs: pairs.slice(0, maxPairs) };
 }
 
+/**
+ * 单对候选关系判定（M0-B B-A 定向收口 R-4）：与 findConflictPairs 的信号规则**逐字一致**
+ * （同准入、同阈值、同正则、同从句窗口），供 resolveConflictTx 在写锁事务内权威验证
+ * (oldId, newId) 是否构成真实候选对——事务外 viewer 扫描只是快速路径，不是安全判据。
+ * 与扫描的差异仅在"查两行"而非"扫全表"：准入条件（双方 status='active' 且 emb 在场）、
+ * 方向（updated_at 早=old 晚=new）、信号 1（cos≥simMin 且晚条带取代词早条不带且非版本条）、
+ * 信号 2（晚条取代性引用早条 id：从句窗口内含严格取代词）全部保持。
+ * @returns {{related: boolean, signal: 'supersede_signal'|'explicit_ref'|null,
+ *            old: object|null, new: object|null}} —— old/new 为按 updated_at 排序后的早/晚行；
+ *            caller 的 (oldId,newId) 与该方向不符时由调用方判 PAIR_CONFLICT。
+ */
+export function isConflictPair(db, oldId, newId, { simMin = 0.85, refWindow = 40 } = {}) {
+  const rows = db
+    .prepare("SELECT id, kind, updated_at, content, emb FROM memories WHERE id IN (?, ?) AND status='active'")
+    .all(oldId, newId);
+  if (rows.length !== 2) return { related: false, signal: null, old: rows[0] ?? null, new: null }; // 准入：双方 active
+  const e0 = { row: rows[0], v: blobToF32(rows[0].emb) };
+  const e1 = { row: rows[1], v: blobToF32(rows[1].emb) };
+  if (!e0.v || !e0.v.length || !e1.v || !e1.v.length) return { related: false, signal: null, old: rows[0], new: rows[1] }; // 准入：emb 在场（与扫描 WHERE emb IS NOT NULL 一致）
+  const [lo, hi] = String(e0.row.updated_at) <= String(e1.row.updated_at) ? [e0, e1] : [e1, e0];
+  // 信号 1：语义相近 + 晚条取代词 + 早条不带 + 非版本条（与扫描信号 1 逐字同条件）
+  const hiDone = DONE_RE.test(String(hi.row.content || ""));
+  const loDone = DONE_RE.test(String(lo.row.content || ""));
+  const sim = cos(lo.v, hi.v);
+  if (!isReleaseNote(hi.row) && !isReleaseNote(lo.row) && hiDone && !loDone && sim >= simMin)
+    return { related: true, signal: "supersede_signal", old: lo.row, new: hi.row };
+  // 信号 2：晚条「取代性引用」早条 id（从句窗口逻辑与扫描信号 2 逐字一致）
+  const text = String(hi.row.content || "");
+  const refs = [...text.matchAll(/(?:id\s*=\s*|#)(\d+)(?![0-9])/g)];
+  for (let k = 0; k < refs.length; k++) {
+    const m = refs[k];
+    if (Number(m[1]) !== lo.row.id) continue;
+    const segStart = m.index ?? 0;
+    const segEnd = Math.min(refs[k + 1]?.index ?? text.length, segStart + m[0].length + refWindow);
+    const prevEnd = k > 0 ? (refs[k - 1].index ?? 0) + refs[k - 1][0].length : 0;
+    const segBefore = text.slice(prevEnd, segStart);
+    const segAfter = text.slice(segStart + m[0].length, segEnd);
+    const beforeClean = !/(?:id\s*=\s*|#)\d+/.test(segBefore);
+    const beforeBare = segBefore.replace(/（[^）]*）/g, '，').replace(/\([^)]*\)/g, ',');
+    if (SUPERSEDE_RE.test(segAfter) || (beforeClean && SUPERSEDE_RE.test(beforeBare)))
+      return { related: true, signal: "explicit_ref", old: lo.row, new: hi.row };
+  }
+  return { related: false, signal: null, old: lo.row, new: hi.row };
+}
+
 // ---- v0.14.1 Level 2 语义复核（纯函数部分，供单测；fetch 薄壳在调用方）----
 // 规则式信号只产候选对（真库实证误报率高），真伪判定交给模型：逐对判
 // superseded（旧条已被接棒）/ related（相关但都有效）/ unrelated（纯属相似）。

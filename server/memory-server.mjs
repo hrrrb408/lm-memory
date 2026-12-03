@@ -28,7 +28,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { rebuildEdges, neighbors } from "./graph.mjs";
 import { runSleepPass } from "./sleep.mjs";
-import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
+import { findConflictPairs, isConflictPair, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { embeddingCacheKey, rrfScore, boundedRecall, boundedIndex } from "./recall-utils.mjs";
 import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
@@ -1325,11 +1325,12 @@ server.registerTool("memory_resolve_conflict", {
     verdict: z.enum(["adopt", "keep", "unrelated"]),
     oldExpectedVersion: z.number().int().positive(),
     newExpectedVersion: z.number().int().positive(),
-    pairKey: z.string().max(200).optional(),
     reason: z.string().max(500).default(""),
+    // pairKey 已移除（B-A 二轮定向收口）：pairKey 服务端规范化生成（conflict:<min>:<max>），
+    // caller 提供的任意值不被采信——MCP zod 默认 strip 未声明字段，旧客户端传入无副作用。
   },
-}, async ({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason }) => {
-  const r = resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason });
+}, async ({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, reason }) => {
+  const r = resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, reason });
   if (!r.ok) { // 结构化冲突枚举 → 用户可读文本（统一 CAS 冲突语义，R-7：与 correct/supersedes 同族）
     const cur = r.current ? `（old v${r.current.old?.version ?? "?"}/${r.current.old?.status ?? "?"} × new v${r.current.new?.version ?? "?"}）` : "";
     return ok(`${r.conflict}: 裁决未执行${cur}。请刷新候选对后重试。`);
@@ -1356,12 +1357,14 @@ server.registerTool("memory_list", {
 // keep/unrelated 不写 memories，仅落裁决记录与事件。
 // epoch 快照（Q7）：经 provenance 反查目标提炼任务代次；B-A 阶段 extract_jobs 尚无 lease_epoch 列
 // （B-B 加列），查询容错列不存在 → NULL（非提炼来源同样 NULL）。
-function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, pairKey, reason = "" }) {
+function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpectedVersion, reason = "" }) {
   if (!["adopt", "keep", "unrelated"].includes(verdict)) return { ok: false, conflict: "BAD_VERDICT", current: null };
   const oV = Number(oldExpectedVersion), nV = Number(newExpectedVersion);
   if (!Number.isSafeInteger(oV) || !Number.isSafeInteger(nV)) return { ok: false, conflict: "BAD_VERSION", current: null };
   if (!Number.isSafeInteger(oldId) || !Number.isSafeInteger(newId)) return { ok: false, conflict: "BAD_IDS", current: null };
-  const key = String(pairKey ?? `conflict:${Math.min(oldId, newId)}:${Math.max(oldId, newId)}`);
+  // B-A 二轮定向收口（R-4）：pairKey 服务端规范化——caller 提供的任意值不被采信，
+  // 裁决记录唯一使用规范键（conflict:<minId>:<maxId>，与候选对身份同构）。
+  const key = `conflict:${Math.min(oldId, newId)}:${Math.max(oldId, newId)}`;
   db.exec("BEGIN IMMEDIATE");
   try {
     // B-A 定向整改（P0）：业务前置条件在**同一事务内**校验——viewer 事务外校验只是快速路径，
@@ -1379,6 +1382,15 @@ function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpec
     if (o.status !== "active" || n.status !== "active") {
       db.exec("ROLLBACK");
       return { ok: false, conflict: "STATUS_CONFLICT", current: { old: o, new: n } };
+    }
+    // B-A 二轮定向收口（R-4 候选关系）：事务内复用 conflict.mjs 现有本地候选关系规则权威验证——
+    // 外审反例：两条完全不相关记忆（IDE 偏好 Vim / 如何烤面包）+ 正确版本 → 旧实现错误成功 adopt。
+    // 双方 active + 身份互异 ≠ 合法候选对；「pairKey 正确」更不构成关系证据。
+    const rel = isConflictPair(db, o.id, n.id);
+    if (!rel.related || rel.old.id !== o.id || rel.new.id !== n.id) {
+      // 非候选关系（含新旧方向颠倒：caller 的 old/new 与 updated_at 时间序不一致）→ 结构化冲突
+      db.exec("ROLLBACK");
+      return { ok: false, conflict: "PAIR_CONFLICT", current: { old: o, new: n }, signal: rel.signal ?? null };
     }
     let oldStatusBefore = o.status;
     if (verdict === "adopt") { // adopt = 旧条转 deleted（I-C 吸收态）；不改 new.supersedes（链语义冻结不动）

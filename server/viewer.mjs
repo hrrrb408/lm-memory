@@ -812,12 +812,12 @@ http.createServer(async (req, res) => {
         const r = await call("memory_resolve_conflict", {
           oldId: oldRow.id, newId: newRow.id, verdict: body.verdict,
           oldExpectedVersion: expectOld, newExpectedVersion: expectNew,
-          pairKey: `conflict:${Math.min(oldRow.id, newRow.id)}:${Math.max(oldRow.id, newRow.id)}`,
+          // pairKey 由服务端规范化生成（R-4 二轮收口），caller 不再传递
           reason: String(body.reason ?? "viewer").slice(0, 500),
         });
         const msg = String(r);
         if (!msg.includes("OK")) {
-          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS", "BAD_IDS"].some((k) => msg.startsWith(k));
+          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS", "BAD_IDS", "PAIR_CONFLICT"].some((k) => msg.startsWith(k));
           return json({ ok: false, msg: msg.slice(0, 140) }, conflict409 ? 409 : 502);
         }
         try { saveConflictReview(oldRow, newRow, verdict); } catch (e) { console.error("[viewer] saveConflictReview failed (derived cache, resolution already committed):", e.message); } // R-6：派生缓存失败不得使已提交裁决误报失败

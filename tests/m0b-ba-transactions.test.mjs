@@ -339,7 +339,15 @@ test('P0 [外审四反例闭合] resolveConflictTx 业务前置：状态/身份�
   await withServer(dir, async (call) => {
     const aId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 旧条：仓库在华东' }));
     const bId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 新条：仓库迁华北' }));
-    const cId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 对照行：永不参与裁决' }));
+    // cId = 对照用的**真实候选对** B 侧（引用 aId + 取代词 + emb + 时间序晚于 aId）——
+    // 二轮收口后事务内验证候选关系，对照段必须是合法对才能通过（无关对会被 PAIR_CONFLICT 拒绝）
+    const cId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 对照行：仓库迁往新区，取代旧记录 id=' + aId }));
+    const dSeed = new DatabaseSync(path.join(dir, 'memory.db'));
+    dSeed.prepare("UPDATE memories SET updated_at='2026-12-01T00:00:00.000Z' WHERE id=?").run(aId);
+    dSeed.prepare("UPDATE memories SET updated_at='2026-12-02T00:00:00.000Z' WHERE id=?").run(cId);
+    const mkEmb = (id, arr) => { const f = new Float32Array(arr); const n = Math.hypot(...f); for (let i = 0; i < f.length; i++) f[i] /= n; dSeed.prepare('UPDATE memories SET emb=? WHERE id=?').run(Buffer.from(f.buffer, f.byteOffset, f.byteLength), id); };
+    mkEmb(aId, [1, 0, 0]); mkEmb(cId, [0, 1, 0]);
+    dSeed.close();
     const base = fourStateSnapshot(dir, [aId, bId]);
     assert.equal(base.supp, 0, '前提：seed 后无 suppression');
     // 反例①：old active + new deleted + adopt → STATUS_CONFLICT（外审：错误成功双方均 deleted）
@@ -374,7 +382,7 @@ test('P0 [外审四反例闭合] resolveConflictTx 业务前置：状态/身份�
     const s4 = fourStateSnapshot(dir, [aId, bId]);
     assert.equal(s4.res, 0, '反例④零写入：无裁决记录');
     assert.equal(s4.outboxCR, 0, '反例④零写入：无事件');
-    // 对照：cId（active/active 合法对）keep 成功落记录
+    // 对照：真实候选对 keep 成功落记录（cId 已构造为 aId 的候选对 B 侧）
     const r5 = await call('memory_resolve_conflict', { oldId: aId, newId: cId, verdict: 'keep', oldExpectedVersion: 1, newExpectedVersion: 1 });
     assert.match(r5, /OK.*裁决已记录/, '对照：合法对正常裁决');
     assert.equal(fourStateSnapshot(dir, [aId, cId]).res, 1, '对照：合法裁决落表');
@@ -500,6 +508,14 @@ test('R-6 A10/A11：outbox 注入失败整体回滚 + 事件持久可恢复 + cu
   await withServer(dir, async (call) => {
     const aId = idOf(await call('memory_remember', { kind: 'fact', content: 'R6 旧条：文档站在 Vercel' }));
     const bId = idOf(await call('memory_remember', { kind: 'fact', content: 'R6 新条：文档站迁 Cloudflare Pages，取代 Vercel 部署 id=' + aId }));
+    { // R-4 二轮收口后 adopt 需通过事务内候选关系判定——seed 造 emb（内容已含取代性引用 id=<aId>）
+      const dE = new DatabaseSync(path.join(dir, 'memory.db'));
+      dE.prepare("UPDATE memories SET updated_at='2026-12-01T00:00:00.000Z' WHERE id=?").run(aId);
+      dE.prepare("UPDATE memories SET updated_at='2026-12-02T00:00:00.000Z' WHERE id=?").run(bId);
+      const mkE = (id, arr) => { const f = new Float32Array(arr); const n = Math.hypot(...f); for (let i = 0; i < f.length; i++) f[i] /= n; dE.prepare('UPDATE memories SET emb=? WHERE id=?').run(Buffer.from(f.buffer, f.byteOffset, f.byteLength), id); };
+      mkE(aId, [1, 0, 0]); mkE(bId, [0, 1, 0]);
+      dE.close();
+    }
     // A10-1：outbox 注入失败（外审同款真实 SQLite 故障注入：触发器 RAISE ABORT）→ resolveConflictTx 整体回滚零部分写入
     const inj = new DatabaseSync(path.join(dir, 'memory.db'));
     inj.exec("CREATE TRIGGER inject_conflict_outbox_fail BEFORE INSERT ON outbox WHEN NEW.op='conflict_resolve' BEGIN SELECT RAISE(ABORT, 'injected'); END");
@@ -584,5 +600,106 @@ test('IB-6 确定性屏障：sleep pass 写锁窗口 × 后续 pin（双进程�
     dbr.close();
     assert.equal(row.status, 'active');
     assert.equal(row.pinned, 1);
+  });
+});
+
+// ===== B-A 二轮定向收口（外审 2026-12-04 裁决 §2：R-4 候选关系事务内权威验证）=====
+const seedPair = async (dir, call, oldContent, mkNew) => {
+  const aId = idOf(await call('memory_remember', { kind: 'fact', content: oldContent }));
+  const bId = idOf(await call('memory_remember', { kind: 'fact', content: mkNew(aId) }));
+  const d = new DatabaseSync(path.join(dir, 'memory.db'));
+  d.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-01T00:00:00.000Z', aId);
+  d.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-02T00:00:00.000Z', bId);
+  const setEmb = (id, arr) => {
+    const f = new Float32Array(arr);
+    const norm = Math.hypot(...f);
+    for (let i = 0; i < f.length; i++) f[i] /= norm;
+    d.prepare('UPDATE memories SET emb=? WHERE id=?').run(Buffer.from(f.buffer, f.byteOffset, f.byteLength), id);
+  };
+  setEmb(aId, [1, 0, 0]);
+  setEmb(bId, [0, 1, 0]);
+  d.close();
+  return { aId, bId };
+};
+
+test('R-4 候选关系正向：真实候选对（explicit_ref）adopt/keep/unrelated 全通过且方向正确', async (t) => {
+  const dir = temp(t, 'lm-ba-r4p-');
+  await withServer(dir, async (call) => {
+    const { aId, bId } = await seedPair(dir, call,
+      'R4P 旧条：部署脚本用 shell', (id) => 'R4P 新条：改用 Python 重写部署脚本，取代旧方案 id=' + id);
+    // 正向顺序：keep → unrelated（双方保持 active）→ adopt（改变状态收尾）
+    const r2 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'keep', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r2, /OK.*裁决已记录/, '正向 keep 通过');
+    const r3 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'unrelated', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r3, /OK.*裁决已记录/, '正向 unrelated 通过');
+    const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    assert.equal(d2.prepare('SELECT count(*) n FROM conflict_resolutions').get().n, 2, 'keep/unrelated 各落一条');
+    d2.close();
+    // adopt（正向）：真实候选对 → 成功落记录 + 旧条 deleted
+    const r = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r, /OK: 裁决已记录/, `正向 adopt 必须通过（实际 ${r.slice(0, 60)}）`);
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const res = d.prepare('SELECT pair_key, verdict, old_id, new_id FROM conflict_resolutions ORDER BY id DESC').get();
+    const cnt = d.prepare('SELECT count(*) n FROM conflict_resolutions').get().n;
+    d.close();
+    assert.equal(cnt, 3, '三 verdict 各落一条');
+    assert.equal(res.verdict, 'adopt');
+    assert.equal(res.old_id, aId);
+    assert.equal(res.new_id, bId);
+  });
+});
+
+test('R-4 候选关系负向：无关 active 记录 → PAIR_CONFLICT 零写入（外审原反例）', async (t) => {
+  const dir = temp(t, 'lm-ba-r4n-');
+  await withServer(dir, async (call) => {
+    // 外审原反例原文：ID1 fact「IDE 偏好 Vim」/ ID2 procedure「如何烤面包」——完全不相关
+    const vId = idOf(await call('memory_remember', { kind: 'fact', content: 'IDE 偏好 Vim' }));
+    const breadId = idOf(await call('memory_remember', { kind: 'procedure', content: '如何烤面包' }));
+    const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    d.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-01T00:00:00.000Z', vId);
+    d.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-02T00:00:00.000Z', breadId);
+    const setEmb = (id, arr) => {
+      const f = new Float32Array(arr);
+      const norm = Math.hypot(...f);
+      for (let i = 0; i < f.length; i++) f[i] /= norm;
+      d.prepare('UPDATE memories SET emb=? WHERE id=?').run(Buffer.from(f.buffer, f.byteOffset, f.byteLength), id);
+    };
+    setEmb(vId, [1, 0, 0]); setEmb(breadId, [0, 1, 0]); // 正交向量 cos=0，无引用——两条信号皆不成立
+    d.close();
+    const r = await call('memory_resolve_conflict', { oldId: vId, newId: breadId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r, /^PAIR_CONFLICT/, `无关对必须 PAIR_CONFLICT（实际 ${r.slice(0, 60)}）`);
+    const s = fourStateSnapshot(dir, [vId, breadId]);
+    assert.equal(s.rows[0].status, 'active', '零写入：vId 保持 active（不再被错误删除）');
+    assert.equal(s.rows[1].status, 'active', '零写入：breadId 保持 active');
+    assert.equal(s.res, 0, '零写入：无裁决记录');
+    assert.equal(s.outboxCR, 0, '零写入：无 outbox 事件');
+    assert.equal(s.supp, 0, '零写入：suppression 零新增');
+    // 同 kind 但语义无关的双 fact 同样拒绝
+    const f1 = idOf(await call('memory_remember', { kind: 'fact', content: 'R4N 另一条：喜欢喝美式咖啡' }));
+    const r2 = await call('memory_resolve_conflict', { oldId: f1, newId: breadId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r2, /^PAIR_CONFLICT|STATUS_CONFLICT/, '无关对（含 kind 不符路径）一律结构化拒绝');
+    const s2 = fourStateSnapshot(dir, [vId, breadId]);
+    assert.equal(s2.res, 0, '零写入保持');
+  });
+});
+
+test('R-4 方向验证 + pairKey 服务端规范化：caller 任意值不被采信', async (t) => {
+  const dir = temp(t, 'lm-ba-r4k-');
+  await withServer(dir, async (call) => {
+    const { aId, bId } = await seedPair(dir, call,
+      'R4K 旧条：测试框架用 Mocha', (id) => 'R4K 新条：迁移到 Vitest，取代旧方案 id=' + id);
+    // 方向颠倒：caller 把晚条当 old、早条当 new（与 updated_at 时间序矛盾）→ PAIR_CONFLICT
+    const r1 = await call('memory_resolve_conflict', { oldId: bId, newId: aId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r1, /^PAIR_CONFLICT/, `方向颠倒必须 PAIR_CONFLICT（实际 ${r1.slice(0, 60)}）`);
+    // 任意 pairKey（外审原样：caller-arbitrary）：MCP zod strip 未声明字段 → 服务端规范键权威
+    const r2 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'keep', oldExpectedVersion: 1, newExpectedVersion: 1, pairKey: 'caller-arbitrary' });
+    assert.match(r2, /OK: 裁决已记录/, '合法对 + 任意 caller pairKey → 规范化后正常裁决');
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const row = d.prepare('SELECT pair_key FROM conflict_resolutions ORDER BY id DESC').get();
+    d.close();
+    assert.equal(row.pair_key, `conflict:${Math.min(aId, bId)}:${Math.max(aId, bId)}`, 'pairKey = 服务端规范键（caller-arbitrary 不被采信）');
+    // 合法对 + 错误 pairKey 形态（指向他对）：同样规范化，不影响判定
+    const r3 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'unrelated', oldExpectedVersion: 1, newExpectedVersion: 1, pairKey: 'conflict:999:1000' });
+    assert.match(r3, /OK.*裁决已记录/, 'pairKey 与对不符也由规范键覆盖（判定只看关系规则）');
   });
 });
