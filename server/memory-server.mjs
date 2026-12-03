@@ -712,6 +712,29 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
   let id;
   db.exec("BEGIN IMMEDIATE");
   try {
+    // M0-B B-A 定向整改（R-7）：supersedes 权威校验**前置**——先于任何可能产生状态副作用的分支
+    //（suppression 拦截 / dated / dedup+recordCorroboration）。外审反例：目标已 superseded 但内容
+    // 命中既有 active 记录 → 旧实现走 exists 出口 + corroborated:true，新增佐证绕过目标校验。
+    // 语义分层：supersedesId 提供时，目标行必须仍 active——非 active（superseded/deleted/missing）
+    // = 用户已接棒/删除该目标 → supersedes_conflict 终态拒绝，**不给任何既有记录加佐证**。
+    // 目标 active 且内容命中 dup = 合法佐证（目标链健康，内容已被库内 active 记录承载）。
+    let supersedesTarget = null;
+    if (supersedesId != null) {
+      supersedesTarget = db.prepare("SELECT id, status, content, version FROM memories WHERE id=?").get(supersedesId);
+      if (!supersedesTarget || supersedesTarget.status !== "active") {
+        // 统一事务语义（定向整改 R-7）：终态处置事实（outbox 事件）+ dedupeKey 在同一事务内落盘后
+        // COMMIT——不依赖 ROLLBACK 后多次独立写入（崩溃窗口两者要么都在、要么都不在）。
+        // dormant 并非永久吸收态（M0-E/B-C 语义位）：本终态仅表示「当前不可由迟到候选建链」，
+        // 不引入 dormant 自动重试（外审明示不增加）。
+        if (dedupeKey) markDedupe(dedupeKey);
+        db.prepare("INSERT INTO outbox (eid, ts, op, payload) VALUES (?,?,?,?)").run(randomUUID(), now(), "candidate_supersedes_conflict", JSON.stringify({
+          eid: dedupeKey, supersedesId, targetStatus: supersedesTarget?.status ?? "missing", source,
+        }));
+        db.exec("COMMIT");
+        audit("candidate_supersedes_conflict", { eid: dedupeKey, supersedesId, targetStatus: supersedesTarget?.status ?? "missing" });
+        return { ok: false, reason: "supersedes_conflict" };
+      }
+    }
     if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return {ok:false, reason:"suppressed"}; }
     if (supersedesId && validityOf(supersedesId)) { db.exec('ROLLBACK'); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: 'dated_requires_explicit_update' }; }
     // Exact text first (indexed), then the same atomic claim in other punctuation or
@@ -728,17 +751,14 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     const t = now();
     const ed = eventDate || localDate(); // v0.16：默认日期取本地时区（此前取 UTC ISO 截断，凌晨差一天）；显式 eventDate 优先
     if (supersedesId != null) {
-      // M0-B B-A（I-B/R-7，关闭 D-03）：supersede 提交必须事务内 fresh 复检目标行仍 active——
-      // 用户已 correct/forget 的旧目标不得被迟到候选建链；并发 correct 抢先取代时 changes=0 整体回滚。
-      // supersedes_conflict = 终态拒绝（不可重试）：目标行已被用户动作永久移出 active 链（R-7 终态语义）。
-      const fresh = db.prepare("SELECT id, status, content, version FROM memories WHERE id=?").get(supersedesId);
-      if (!fresh || fresh.status !== "active") { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "supersedes_conflict" }; }
+      // supersedesTarget 已在本事务开头通过权威校验（R-7 前置，见函数首段）；IMMEDIATE 事务内无并发写者，数据一致。
+      // changes 校验保留为防御纵深（IB-1 统一 CAS 模板：条件 UPDATE 必须校验 changes）。
       id = Number(db.prepare(
         "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
       ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId).lastInsertRowid);
       const upd = db.prepare("UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND status='active'").run(t, supersedesId);
       if (upd.changes !== 1) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey); return { ok: false, reason: "supersedes_conflict" }; } // IMMEDIATE 内理论不可达，防御纵深
-      db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(fresh.content), t);
+      db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(supersedesTarget.content), t);
     } else {
       id = Number(db.prepare(
         "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
@@ -1314,6 +1334,9 @@ server.registerTool("memory_resolve_conflict", {
     const cur = r.current ? `（old v${r.current.old?.version ?? "?"}/${r.current.old?.status ?? "?"} × new v${r.current.new?.version ?? "?"}）` : "";
     return ok(`${r.conflict}: 裁决未执行${cur}。请刷新候选对后重试。`);
   }
+  // B-A 定向整改（R-6）：成功后复用统一收尾——outbox 立即投递（conflict_resolve 事件不留队）+ 派生视图刷新（adopt 后 current.md 收敛）；safeRefreshViews 失败留痕自愈，不伪装失败。
+  flushOutbox();
+  safeRefreshViews();
   return ok(`OK: 裁决已记录（resolutionId=${r.resolutionId}）${verdict === "adopt" ? "，旧条转 deleted，默认召回不再返回" : ""}。`);
 });
 
@@ -1337,20 +1360,29 @@ function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpec
   if (!["adopt", "keep", "unrelated"].includes(verdict)) return { ok: false, conflict: "BAD_VERDICT", current: null };
   const oV = Number(oldExpectedVersion), nV = Number(newExpectedVersion);
   if (!Number.isSafeInteger(oV) || !Number.isSafeInteger(nV)) return { ok: false, conflict: "BAD_VERSION", current: null };
+  if (!Number.isSafeInteger(oldId) || !Number.isSafeInteger(newId)) return { ok: false, conflict: "BAD_IDS", current: null };
   const key = String(pairKey ?? `conflict:${Math.min(oldId, newId)}:${Math.max(oldId, newId)}`);
   db.exec("BEGIN IMMEDIATE");
   try {
+    // B-A 定向整改（P0）：业务前置条件在**同一事务内**校验——viewer 事务外校验只是快速路径，
+    // 不是权威安全判据（外审四反例：old active + new deleted/superseded + adopt 错误成功、
+    // oldId==newId 自删、new deleted + keep 生成裁决记录）。
     const o = db.prepare("SELECT id, version, status, kind, content FROM memories WHERE id=?").get(oldId);
     const n = db.prepare("SELECT id, version, status FROM memories WHERE id=?").get(newId);
     if (!o || !n) { db.exec("ROLLBACK"); return { ok: false, conflict: "NOT_FOUND", current: { old: o ?? null, new: n ?? null } }; }
+    if (o.id === n.id) { db.exec("ROLLBACK"); return { ok: false, conflict: "BAD_IDS", current: { old: o, new: n } }; } // 外审反例③：自身裁决自删
     if (o.version !== oV || n.version !== nV) { // R-4：任何一方版本失配 → 整体回滚，零部分写入
       db.exec("ROLLBACK");
       return { ok: false, conflict: "VERSION_CONFLICT", current: { old: o, new: n } };
     }
+    // P0：有效状态 + 合法候选关系（现有候选对规则 = 双方 active，事务内权威校验；dormant/deleted/superseded 任一方 → 结构化冲突）
+    if (o.status !== "active" || n.status !== "active") {
+      db.exec("ROLLBACK");
+      return { ok: false, conflict: "STATUS_CONFLICT", current: { old: o, new: n } };
+    }
     let oldStatusBefore = o.status;
     if (verdict === "adopt") { // adopt = 旧条转 deleted（I-C 吸收态）；不改 new.supersedes（链语义冻结不动）
-      if (o.status !== "active" && o.status !== "dormant") { db.exec("ROLLBACK"); return { ok: false, conflict: "STATUS_CONFLICT", current: o }; }
-      const upd = db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND version=? AND status IN ('active','dormant')").run(now(), oldId, oV);
+      const upd = db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND version=? AND status='active'").run(now(), oldId, oV);
       if (upd.changes !== 1) { db.exec("ROLLBACK"); return { ok: false, conflict: "CAS_MISS", current: null }; }
       db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(o.content), now()); // 对齐 forget soft 语义（召回/重放双层拦截）
     }

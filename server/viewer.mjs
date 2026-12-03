@@ -817,10 +817,10 @@ http.createServer(async (req, res) => {
         });
         const msg = String(r);
         if (!msg.includes("OK")) {
-          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS"].some((k) => msg.startsWith(k));
+          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS", "BAD_IDS"].some((k) => msg.startsWith(k));
           return json({ ok: false, msg: msg.slice(0, 140) }, conflict409 ? 409 : 502);
         }
-        saveConflictReview(oldRow, newRow, verdict); // meta 缓存（可由重扫重建，非审计事实源）
+        try { saveConflictReview(oldRow, newRow, verdict); } catch (e) { console.error("[viewer] saveConflictReview failed (derived cache, resolution already committed):", e.message); } // R-6：派生缓存失败不得使已提交裁决误报失败
         try { auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict: body.verdict }); } catch {} // best-effort（IB-5 ③：不伪装失败，不作为审计依据）
         return json({ ok: true, msg: verdict === "superseded" ? "已采纳新说法，旧条转为历史（结构化裁决记录可查；默认召回不再返回）" : verdict === "related" ? "已记录：两条都保留" : "已记录：判为无关，不再提示" });
       }

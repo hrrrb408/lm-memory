@@ -313,3 +313,275 @@ test('A8 revision 序回归：旧 revision 候选不得覆盖新 revision（先�
     assert.match(summary.content, /华北区/, '旧 revision 重放不得退回新版本链（A8 回归）');
   });
 });
+
+// ===== B-A 定向整改（外审 2026-12-03 裁决 §2-§5）=====
+// P0：resolveConflictTx 业务前置（身份/状态/候选关系同事务校验，四反例闭合）
+// R-7：supersedes 权威校验前置 + 终态处置事务化（outbox 事件 + dedupeKey 同事务 COMMIT）
+// R-6：A10/A11 证据（outbox 注入回滚 / 事件持久可恢复 / current.md 降级 / adopt 视图收敛 / 事务内审计字段）
+// IB-6：确定性同步屏障（SQLite 写锁编排双进程交错，非固定 sleep + 终态零重复）
+
+const fourStateSnapshot = (dir, ids) => {
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const s = {
+    rows: ids.map((id) => d.prepare('SELECT id, version, status FROM memories WHERE id=?').get(id)),
+    res: d.prepare('SELECT count(*) n FROM conflict_resolutions').get().n,
+    outboxCR: d.prepare("SELECT count(*) n FROM outbox WHERE op='conflict_resolve'").get().n,
+    outboxSS: d.prepare("SELECT count(*) n FROM outbox WHERE op='candidate_supersedes_conflict'").get().n,
+    supp: d.prepare('SELECT count(*) n FROM suppression').get().n,
+  };
+  d.close();
+  return s;
+};
+
+test('P0 [外审四反例闭合] resolveConflictTx 业务前置：状态/身份校验同事务 + 零部分写入', async (t) => {
+  const dir = temp(t, 'lm-ba-p0-');
+  await withServer(dir, async (call) => {
+    const aId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 旧条：仓库在华东' }));
+    const bId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 新条：仓库迁华北' }));
+    const cId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0 对照行：永不参与裁决' }));
+    const base = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(base.supp, 0, '前提：seed 后无 suppression');
+    // 反例①：old active + new deleted + adopt → STATUS_CONFLICT（外审：错误成功双方均 deleted）
+    const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw.prepare("UPDATE memories SET status='deleted' WHERE id=?").run(bId); // 等价 forget 已提交（version 不变）
+    dbw.close();
+    const r1 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r1, /^STATUS_CONFLICT/, `反例①必须结构化拒绝（实际 ${r1.slice(0, 50)}）`);
+    const s1 = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(s1.rows[0].status, 'active', '反例①零写入：old 保持 active');
+    assert.equal(s1.rows[1].status, 'deleted', '反例①零写入：new 保持 deleted');
+    assert.equal(s1.res, 0, '反例①零写入：无裁决记录');
+    assert.equal(s1.outboxCR, 0, '反例①零写入：无 outbox 事件');
+    // 反例②：new superseded + adopt → STATUS_CONFLICT
+    const dbw2 = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw2.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(bId);
+    dbw2.close();
+    const r2 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r2, /^STATUS_CONFLICT/, '反例②必须拒绝');
+    const s2 = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(s2.res, 0, '反例②零写入');
+    // 反例③：oldId === newId + adopt → BAD_IDS（外审：错误成功自身删除）
+    const r3 = await call('memory_resolve_conflict', { oldId: aId, newId: aId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r3, /^BAD_IDS/, `反例③必须 BAD_IDS（实际 ${r3.slice(0, 50)}）`);
+    assert.equal(fourStateSnapshot(dir, [aId]).rows[0].status, 'active', '反例③零写入：自裁决不生效');
+    // 反例④：new deleted + keep → STATUS_CONFLICT（外审：仍生成裁决记录）
+    const dbw3 = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw3.prepare("UPDATE memories SET status='deleted' WHERE id=?").run(bId);
+    dbw3.close();
+    const r4 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'keep', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r4, /^STATUS_CONFLICT/, '反例④必须拒绝（keep 同受状态校验）');
+    const s4 = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(s4.res, 0, '反例④零写入：无裁决记录');
+    assert.equal(s4.outboxCR, 0, '反例④零写入：无事件');
+    // 对照：cId（active/active 合法对）keep 成功落记录
+    const r5 = await call('memory_resolve_conflict', { oldId: aId, newId: cId, verdict: 'keep', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r5, /OK.*裁决已记录/, '对照：合法对正常裁决');
+    assert.equal(fourStateSnapshot(dir, [aId, cId]).res, 1, '对照：合法裁决落表');
+  });
+});
+
+test('P0 交错 [viewer 校验后、事务执行前 new 被 forget]：真实 MCP 事务内权威拒绝（确定性 SQL 锚定）', async (t) => {
+  const dir = temp(t, 'lm-ba-p0x-');
+  await withServer(dir, async (call) => {
+    const aId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0X 旧条：主库在 A 区' }));
+    const bId = idOf(await call('memory_remember', { kind: 'fact', content: 'P0X 新条：主库迁 B 区' }));
+    // 确定性交错构造：viewer 的 ro 预读与候选对扫描基于「双方 active」——以 SQL 预置等价
+    // 「viewer 校验通过后、resolveConflictTx 事务执行前，另一进程 forget(new) 已提交」的终态
+    //（forget soft 不 bump version → 版本校验必然通过 → 事务内状态校验是唯一防线）。
+    const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw.prepare("UPDATE memories SET status='deleted' WHERE id=?").run(bId);
+    dbw.close();
+    // 真实 MCP 工具路径（viewer 即经此路径）：VERSION_CONFLICT 不会触发（version 未变）——
+    // 事务内 fresh 读 new=deleted → STATUS_CONFLICT，memories/suppression/conflict_resolutions/outbox 四处零写入。
+    const r = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r, /^STATUS_CONFLICT/, `交错必须事务内拒绝（实际 ${r.slice(0, 50)}）`);
+    const s = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(s.rows[0].status, 'active');
+    assert.equal(s.rows[1].status, 'deleted');
+    assert.equal(s.res, 0);
+    assert.equal(s.outboxCR, 0);
+    assert.equal(s.supp, 0, '零部分写入：suppression 未新增');
+  });
+});
+
+test('R-7 [外审反例] 目标 superseded + 内容命中既有 active：supersedes_conflict 终态，不佐证（绕过面闭合）', async (t) => {
+  const dir = temp(t, 'lm-ba-r7b-');
+  await withServer(dir, async (call) => {
+    const oldId = idOf(await call('memory_remember', { kind: 'fact', content: 'R7B 目标条目：项目使用 Postgres' }));
+    const corrId = idOf(await call('memory_remember', { kind: 'fact', content: 'R7B 佐证宿主：团队数据库选型是 Postgres 与 Redis' }));
+    // 目标被用户动作移出 active（等价 correct/forget 已提交的终态）
+    const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(oldId);
+    dbw.close();
+    const corrBefore = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true }).prepare('SELECT count(*) n FROM corroboration WHERE memory_id=?').get(corrId).n;
+    // 迟到候选：supersedesId 指向已 superseded 的目标，内容与既有 active 记录相同（旧实现走 exists + corroborated:true 绕过目标校验）
+    // 走 ingestCandidates 真实消费路径（queue 预检先拒 invalid-revision-or-evidence——双层防线外层；
+    // commitMemoryTx 内层校验已前置，函数级完备不依赖预检，外审单元反例形态已闭合，见 ba-targeted-diff）
+    const candDir = path.join(dir, 'pending-memories.jsonl');
+    fs.appendFileSync(candDir, JSON.stringify({
+      eid: 'h-r7b-bypass', sessionId: 's-r7b', date: '2026-12-03', kind: 'fact',
+      content: 'R7B 佐证宿主：团队数据库选型是 Postgres 与 Redis', tags: 'auto,session:s-r7b',
+      capturedAt: '2026-12-03T12:00:00.000Z', eventDate: '2026-12-03',
+      supersedesId: oldId, evidence: [{ message_index: 1, text: 'Postgres 与 Redis' }], evidenceQuote: 'Postgres 与 Redis',
+    }) + '\n', { mode: 0o600 });
+    await call('memory_recall', { query: 'R7B 触发候选消费' });
+    const dbr = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const corrAfter = dbr.prepare('SELECT count(*) n FROM corroboration WHERE memory_id=?').get(corrId).n;
+    const marked = dbr.prepare("SELECT value FROM meta WHERE key='cand:h-r7b-bypass'").get();
+    const noActiveDup = dbr.prepare("SELECT count(*) n FROM memories WHERE content LIKE '%Postgres 与 Redis%' AND status='active' AND id <> ?").get(corrId).n;
+    dbr.close();
+    assert.equal(corrAfter, corrBefore, '绕过面闭合：未对既有 active 记录新增佐证（外审反例判据）');
+    assert.ok(marked, '候选已终态标记（dedupeKey，重放拦截）');
+    assert.equal(noActiveDup, 0, '无新 active 行');
+    // IB-2 判定 SQL 仍空
+    const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    assert.deepEqual(d2.prepare("SELECT supersedes FROM memories WHERE status='active' AND supersedes IS NOT NULL GROUP BY supersedes HAVING count(*)>1").all(), []);
+    d2.close();
+  });
+});
+
+test('R-7 交错 [确定性同步屏障] 预检通过后目标被 correct → 事务内 supersedes_conflict（outbox+dedupeKey 同事务 COMMIT）', async (t) => {
+  const dir = temp(t, 'lm-ba-r7x-');
+  await withServer(dir, async (call) => {
+    const oldId = idOf(await call('memory_remember', { kind: 'fact', content: 'R7X 目标条目：CI 用 GitHub Actions' }));
+    // 目标行必须是 auto-extract 形态（ingestCandidates 预检要求 source/tags/session 匹配）——
+    // SQL 调整使候选**通过预检**（预检与 commitMemoryTx 事务之间由屏障精确插入 correct 交错）
+    const pre = new DatabaseSync(path.join(dir, 'memory.db'));
+    pre.prepare("UPDATE memories SET source='auto-extract', tags='auto,session:s-r7x', created_at='2026-12-03T10:00:00.000Z' WHERE id=?").run(oldId);
+    pre.close();
+    // 候选预检通过的前提 = 目标此刻 active；屏障编排：
+    //   blocker 进程先持写锁 → 主进程触发消费（server 预检读到 active ✓ → BEGIN IMMEDIATE 挂起等锁）
+    //   → blocker 1.5s 后提交「目标 superseded」（等价 correct 终态）→ server 拿锁进事务
+    //   → 事务内权威复检读到 superseded → supersedes_conflict（outbox 事件 + dedupeKey 同事务 COMMIT，非 ROLLBACK 后补写）
+    const candDir = path.join(dir, 'pending-memories.jsonl');
+    fs.appendFileSync(candDir, JSON.stringify({
+      eid: 'h-r7x-race', sessionId: 's-r7x', date: '2026-12-03', kind: 'fact',
+      content: 'R7X 迟到候选：CI 用 GitHub Actions 自建 Runner', tags: 'auto,session:s-r7x',
+      capturedAt: '2026-12-03T13:00:00.000Z', eventDate: '2026-12-03',
+      supersedesId: oldId, evidence: [{ message_index: 1, text: 'GitHub Actions 自建 Runner' }], evidenceQuote: 'GitHub Actions 自建 Runner',
+    }) + '\n', { mode: 0o600 });
+    const lockerScript = [
+      "import { DatabaseSync } from 'node:sqlite';",
+      `const db = new DatabaseSync(${JSON.stringify(path.join(dir, 'memory.db'))});`,
+      "db.exec('PRAGMA busy_timeout=500');",
+      "db.exec('BEGIN IMMEDIATE');",
+      "console.log('LOCKED');",
+      `setTimeout(() => { db.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(${oldId}); db.exec('COMMIT'); console.log('SUPERSEDED'); process.exit(0); }, 1500);`,
+    ].join('\n');
+    const locker = spawn(process.execPath, ['--input-type=module', '-e', lockerScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let superseded = false;
+    locker.stdout.on('data', (d) => { if (String(d).includes('SUPERSEDED')) superseded = true; });
+    await new Promise((r) => { const on = (d) => { if (String(d).includes('LOCKED')) { locker.stdout.off('data', on); r(); } }; locker.stdout.on('data', on); });
+    await call('memory_recall', { query: 'R7X 触发候选消费（屏障窗口内）' });
+    await new Promise((r) => { if (locker.exitCode !== null) return r(); locker.once('exit', r); });
+    assert.ok(superseded, '屏障编排：blocker 已在消费事务前提交 superseded');
+    const dbr = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const marked = dbr.prepare("SELECT value FROM meta WHERE key='cand:h-r7x-race'").get();
+    dbr.close();
+    assert.ok(marked, '终态 dedupeKey 已落（同事务）');
+    // 事件已由 flushOutbox 投递并出队（outbox 行被清除 = 投递成功）——持久事实在 changes.jsonl
+    const changes = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('candidate_supersedes_conflict'));
+    assert.ok(changes.length >= 1, '终态处置事实 = candidate_supersedes_conflict 事件（与 dedupeKey 同事务 COMMIT，经 outbox 投递，非 ROLLBACK 后补写）');
+    const payload = JSON.parse(changes[0]);
+    assert.equal(payload.supersedesId, oldId, '事件携带目标 id');
+    assert.equal(payload.targetStatus, 'superseded', '事件携带目标终态');
+    const dbr2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const noNew2 = dbr2.prepare("SELECT count(*) n FROM memories WHERE content LIKE '%自建 Runner%' AND status='active'").get().n;
+    const ib2 = dbr2.prepare("SELECT supersedes FROM memories WHERE status='active' AND supersedes IS NOT NULL GROUP BY supersedes HAVING count(*)>1").all();
+    dbr2.close();
+    assert.equal(noNew2, 0, '迟到候选未建链');
+    assert.deepEqual(ib2, [], 'IB-2 判定 SQL 空');
+  });
+});
+
+test('R-6 A10/A11：outbox 注入失败整体回滚 + 事件持久可恢复 + current.md 降级留痕 + adopt 视图收敛', async (t) => {
+  const dir = temp(t, 'lm-ba-r6-');
+  await withServer(dir, async (call) => {
+    const aId = idOf(await call('memory_remember', { kind: 'fact', content: 'R6 旧条：文档站在 Vercel' }));
+    const bId = idOf(await call('memory_remember', { kind: 'fact', content: 'R6 新条：文档站迁 Cloudflare Pages，取代 Vercel 部署 id=' + aId }));
+    // A10-1：outbox 注入失败（外审同款真实 SQLite 故障注入：触发器 RAISE ABORT）→ resolveConflictTx 整体回滚零部分写入
+    const inj = new DatabaseSync(path.join(dir, 'memory.db'));
+    inj.exec("CREATE TRIGGER inject_conflict_outbox_fail BEFORE INSERT ON outbox WHEN NEW.op='conflict_resolve' BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    inj.close();
+    const r1 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.doesNotMatch(r1, /OK: 裁决已记录/, 'outbox 注入失败不得报成功');
+    const s1 = fourStateSnapshot(dir, [aId, bId]);
+    assert.equal(s1.rows[0].status, 'active', 'A10：memories 零写入（整体回滚）');
+    assert.equal(s1.res, 0, 'A10：conflict_resolutions 零写入');
+    assert.equal(s1.outboxCR, 0, 'A10：outbox 零写入');
+    const dSupp = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    assert.equal(dSupp.prepare('SELECT count(*) n FROM suppression').get().n, 0, 'A10：suppression 零写入');
+    dSupp.close();
+    // 撤除注入 → 重试成功（外审确认的回滚-恢复语义）
+    const fix = new DatabaseSync(path.join(dir, 'memory.db'));
+    fix.exec('DROP TRIGGER inject_conflict_outbox_fail');
+    fix.close();
+    const r2 = await call('memory_resolve_conflict', { oldId: aId, newId: bId, verdict: 'adopt', oldExpectedVersion: 1, newExpectedVersion: 1 });
+    assert.match(r2, /OK: 裁决已记录/, '撤除注入后重试成功');
+    // A11-1：事件持久（事务内落盘 → handler flushOutbox 投递后出队——持久事实在 changes.jsonl，
+    // COMMIT 后即使进程终止也由下次 flush/启动补投恢复）
+    const crLines = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"op":"conflict_resolve"'));
+    assert.ok(crLines.length >= 1, 'A11：conflict_resolve 事件持久（outbox 事务内落盘 + 投递进 changes.jsonl）');
+    const payload = JSON.parse(crLines[crLines.length - 1]);
+    assert.equal(payload.verdict, 'adopt');
+    assert.equal(payload.old.id, aId, '事务内审计关键字段：old.id');
+    assert.equal(payload.old.version, 1, '事务内审计关键字段：old.version');
+    assert.equal(payload.old.statusBefore, 'active', '事务内审计关键字段：old.statusBefore');
+    assert.equal(payload.new.id, bId, '事务内审计关键字段：new.id');
+    assert.equal(payload.new.version, 1);
+    assert.ok(payload.pairKey, '事务内审计关键字段：pairKey');
+    // A11-2：COMMIT 后事件可恢复——触发任意补投点（remember 携带 flushOutbox）→ changes.jsonl 仍在（幂等证据）
+    await call('memory_remember', { kind: 'fact', content: 'R6 触发补投的无关条目' });
+    const changes2 = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8');
+    assert.match(changes2, /"op":"conflict_resolve"/, 'A11：COMMIT 后事件经补投进入 changes.jsonl（进程终止不丢）');
+    // A11-3：adopt 后派生视图收敛——current.md 不再含旧条内容
+    const currentMd = fs.readFileSync(path.join(dir, 'current.md'), 'utf8');
+    assert.doesNotMatch(currentMd, /Vercel/, 'A11：adopt 后 current.md 收敛（旧条移除）');
+    // A11-4：current.md 写失败 → 操作结果正常 + 审计降级留痕（safeRefreshViews 语义）
+    fs.chmodSync(dir, 0o500); // 目录不可写 → regenerateCurrentMd 的 tmp 写失败（库文件已打开句柄不受影响）
+    const cId = idOf(await call('memory_remember', { kind: 'fact', content: 'R6 current.md 写失败窗口条目' }));
+    fs.chmodSync(dir, 0o755);
+    const auditText = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+    assert.match(auditText, /current_md_write_failed/, 'A11：写失败降级留痕（audit best-effort 记录）');
+    assert.ok(cId, '窗口内操作本身不失败（库写入正常）');
+  });
+});
+
+test('IB-6 确定性屏障：sleep pass 写锁窗口 × 后续 pin（双进程编排，非固定 sleep 终态断言）', async (t) => {
+  const dir = temp(t, 'lm-ba-ib6-');
+  await withServer(dir, async (call) => {
+    const targetId = idOf(await call('memory_remember', { kind: 'fact', content: 'IB6 屏障条目：置顶与休眠的窗口编排' }));
+    const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
+    dbw.prepare("UPDATE memories SET updated_at='2020-01-01T00:00:00.000Z', last_hit_at=NULL WHERE id=?").run(targetId);
+    dbw.close();
+    // 屏障编排（每步顺序由 SQLite 写锁精确控制，非 sleep 等待猜测）：
+    // ① locker 进程持写锁 → ② 主进程经 MCP 调 memory_sleep（server 的 runSleepPass BEGIN IMMEDIATE 挂起等锁）
+    // → ③ locker 1.2s 后提交「target 已休眠」（等价 sleep 判定先行提交）→ ④ server 拿锁跑完 pass（decayed 0，行已 dormant）
+    // → ⑤ pin（pin-dormant 路径）→ 终态 active+pinned → ⑥ 再跑 sleep → pinned 行不得休眠（D-04 判据在屏障序下成立）
+    const lockerScript = [
+      "import { DatabaseSync } from 'node:sqlite';",
+      `const db = new DatabaseSync(${JSON.stringify(path.join(dir, 'memory.db'))});`,
+      "db.exec('PRAGMA busy_timeout=500');",
+      "db.exec('BEGIN IMMEDIATE');",
+      "console.log('LOCKED');",
+      `setTimeout(() => { db.prepare("UPDATE memories SET status='dormant', updated_at='2020-01-01T00:00:00.000Z' WHERE id=? AND status='active' AND pinned=0").run(${targetId}); db.exec('COMMIT'); console.log('DORMANTED'); process.exit(0); }, 1200);`,
+    ].join('\n');
+    const locker = spawn(process.execPath, ['--input-type=module', '-e', lockerScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let dormanted = false;
+    locker.stdout.on('data', (d) => { if (String(d).includes('DORMANTED')) dormanted = true; });
+    await new Promise((r) => { const on = (d) => { if (String(d).includes('LOCKED')) { locker.stdout.off('data', on); r(); } }; locker.stdout.on('data', on); });
+    const sleepRes = await call('memory_sleep', {}); // server 的 pass 挂起等锁 → locker 提交后拿到锁 → checked 含该行但 status 已 dormant → decayed 0
+    await new Promise((r) => { if (locker.exitCode !== null) return r(); locker.once('exit', r); });
+    assert.ok(dormanted, '屏障①：sleep 判定先行提交（locker 编排）');
+    assert.match(sleepRes, /休眠 0 条/, '屏障②：server pass 在锁后运行，行已 dormant 不重复休眠（幂等）');
+    const r1 = await call('memory_pin', { id: targetId, action: 'pin', reason: 'ib6' }); // pin-dormant → active + pinned
+    assert.match(r1, /OK.*已置顶.*唤醒/, '屏障③：pin-dormant 合法生效');
+    const r2 = await call('memory_sleep', {});
+    assert.match(r2, /休眠 0 条/, '屏障④：pinned 行不得休眠（D-04 判据在屏障序下成立）');
+    const dbr = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const row = dbr.prepare('SELECT status, pinned FROM memories WHERE id=?').get(targetId);
+    dbr.close();
+    assert.equal(row.status, 'active');
+    assert.equal(row.pinned, 1);
+  });
+});

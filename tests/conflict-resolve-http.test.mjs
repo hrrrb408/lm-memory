@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -282,7 +283,9 @@ test('M0-B R-4: 双记录裁决事务——失配零痕回滚 / 结构化记录 
   assert.equal(afterKeep.a.status, 'active', 'keep/unrelated 不改旧条');
   assert.equal(afterKeep.b.status, 'active', 'keep/unrelated 不改新条');
   assert.equal(afterKeep.res, 2, 'keep+unrelated 各落一条结构化记录');
-  assert.equal(afterKeep.outbox, 2, '裁决事件与记录同数量（每裁决一条 outbox）');
+  // R-6 后事件由 handler flushOutbox 投递出队（outbox 表是待投递队列，非持久事实）——持久事实在 changes.jsonl
+  const crKeep = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"op":"conflict_resolve"')).length;
+  assert.ok(crKeep >= 2, `裁决事件已投递（changes.jsonl 含 ${crKeep} 条 conflict_resolve）`);
 
   // adopt 成功：memories（old→deleted）+ conflict_resolutions + outbox 三处同事务共现
   const r5 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'adopt', expected_old_version: before.a.version, expected_new_version: before.b.version });
@@ -291,7 +294,8 @@ test('M0-B R-4: 双记录裁决事务——失配零痕回滚 / 结构化记录 
   assert.equal(afterAdopt.a.status, 'deleted', 'adopt：旧条 deleted（I-C 吸收态）');
   assert.equal(afterAdopt.b.status, 'active', 'adopt：新条保持 active');
   assert.equal(afterAdopt.res, 3, 'adopt 裁决记录落表');
-  assert.equal(afterAdopt.outbox, 3, 'adopt 事件同事务落 outbox');
+  const crAll = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"op":"conflict_resolve"')).length;
+  assert.ok(crAll >= 3, 'adopt 事件同事务落 outbox 并已投递（changes.jsonl 累计 3 次裁决）');
 
   // B8：/api/forget 与 /api/lifecycle 缺 expected_version → 400；错误版本 → 409
   const cId = idOf(await mcp('memory_remember', { kind: 'fact', content: 'R4 B8 台阶条目' }));
