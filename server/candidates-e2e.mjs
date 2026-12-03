@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { rmEvalDir } from "../scripts/eval/eval-dir-guard.mjs";
+import { writeConfigSource } from "../plugin/lib/settings.mjs"; // M0-A-R4：事实源承载 YAML 授权（env 快照通道已废除）
 const MEM_DIR = process.env.LM_MEMORY_DIR;
 if (!MEM_DIR || MEM_DIR === path.join(process.env.HOME, ".dsh", "memory") || MEM_DIR === path.join(process.env.HOME, ".lm-memory")) {
   console.error("拒绝在真实库上跑测试"); process.exit(2);
@@ -131,7 +132,8 @@ fs.mkdirSync(jobsDir, { recursive: true });
 const jobPath = path.join(jobsDir, "s-helper-x.json");
 fs.writeFileSync(jobPath, JSON.stringify(job));
 const helperPath = fileURLToPath(new URL("../plugin/lib/extract-helper.mjs", import.meta.url));
-const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_REMOTE_PATHS: "extract" }; // M0-A-R3：显式授权通道（等价生产 shim 注入；settings 缺失态生效），聚焦候选/恢复语义
+writeConfigSource(MEM_DIR, { allowRemote: true }); // M0-A-R4：settings 缺失态经事实源显式授权 extract（等价生产 YAML 声明）
+const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" }; // 授权由事实源实时承载，helper 逐次读取确认
 // 注意：必须用异步 spawn——spawnSync 会阻塞本进程事件循环，mock server 无法应答 helper 的 fetch。
 // 故障面：候选队列是已存在文件，append 只需文件写权限——目录 chmod 挡不住，必须 chmod 文件本身。
 const runHelper = (jp = jobPath) => new Promise((resolve) => {

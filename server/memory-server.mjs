@@ -36,7 +36,7 @@ import { withFileLock } from "./file-lock.mjs";
 import { checkSecret } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { resolveJobKeyEnv, resolveEndpointBinding } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源；M0-A-R3：凭据-端点绑定
-// M0-A (T1/T5)：远程授权运行时判定（settings.json 实时 × LM_REMOTE_PATHS 正向通道；LM_REMOTE_DISABLED 全局刹车优先）
+// M0-A (T1/T5)：远程授权运行时判定（settings.json 实时 × remote-policy.json 事实源实时；LM_REMOTE_DISABLED 全局刹车优先）
 import { migrateLegacyGrant, readSettings, resolveRuntimePolicy } from "../plugin/lib/settings.mjs";
 
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".lm-memory");
@@ -206,9 +206,9 @@ if (hfEnv) {
   const modelCached = (m) => { try { return fs.existsSync(path.join(hfEnv.cacheDir, ...m.split("/"))); } catch { return false; } };
   // M0-A (R1-2/E5/T1/T6, ADR-0001)：远端模型下载挂接分路径授权门 embed ——
   // 旧版只看缓存不看禁远开关；上一版只看 LM_REMOTE_DISABLED。现统一走 resolveRuntimePolicy：
-  // 全局禁远（LM_REMOTE_DISABLED）优先，其次 settings.json remoteAuthorizations.embed / LM_REMOTE_PATHS 正向授权。
+  // 全局禁远（LM_REMOTE_DISABLED）优先，其次 settings.json remoteAuthorizations.embed / 事实源实时授权。
   // 未授权且无本地缓存 → 嵌入降级纯词法 + 审计 embed_remote_blocked（零网络下载尝试：allowRemoteModels=false）。
-  const bothCached = modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL);
+  var bothCached = modelCached(EMB_MODEL) && modelCached(EMB_EN_MODEL);
   const remoteBlocked = !resolveRuntimePolicy(MEM_DIR, "embed").allowed;
   hfEnv.allowRemoteModels = !bothCached && !remoteBlocked;
   if (EMB_ENABLED && !bothCached && remoteBlocked) {
@@ -217,6 +217,25 @@ if (hfEnv) {
     try { fs.appendFileSync(LOG_PATH, JSON.stringify(blockedAudit) + "\n"); } catch {}
     console.error(`[memory] embed_remote_blocked ${JSON.stringify({ reason: blockedAudit.reason })}`);
   }
+  // M0-A-R4 (P1-03, 不变量 I6)：运行时 embed 门 —— hfPipeline 每次初始化（含失败后的重试初始化）前
+  // 实时重查 embed 路径授权。覆盖：启动后撤销、首次使用前撤销、缓存不完整（部分模型需下载）、
+  // 失败重试（每次重试都过门）。未授权 → allowRemoteModels 收口为 false（仅本地缓存可用，零下载尝试）
+  // + 首次拦截审计 embed_gate_revoked（去重防刷屏；启动期审计沿用 embed_remote_blocked）。
+  var embedRevokedAudited = false;
+  var embedGate = (model) => {
+    const allowed = resolveRuntimePolicy(MEM_DIR, "embed").allowed;
+    hfEnv.allowRemoteModels = allowed && !bothCached;
+    if (!allowed && !embedRevokedAudited) {
+      embedRevokedAudited = true;
+      try { fs.appendFileSync(LOG_PATH, JSON.stringify({ ts: new Date().toISOString(), op: "embed_gate_revoked", by: "mcp:lm-memory",
+        reason: "embed 路径授权已撤销/失效（运行时实时复核），模型加载收口为仅本地缓存（零下载尝试）", model }) + "\n"); } catch {}
+      console.error(`[memory] embed_gate_revoked model=${model}`);
+    }
+    return allowed;
+  };
+} else {
+  var bothCached = false;
+  var embedGate = () => false; // transformers 不可用：无下载能力，门为恒拒（保留统一调用形态）
 }
 let embedderEn = null;
 let embedderEnLoading = null;
@@ -230,10 +249,13 @@ try {
 async function getEmbedderEn() {
   if (!EMB_ENABLED) return null;
   if (embedderEn) return embedderEn;
-  if (!embedderEnLoading) embedderEnLoading = hfPipeline?.("feature-extraction", EMB_EN_MODEL, { dtype: "q8" })
-    .then((p) => { embedderEn = p; audit("embed_en_model_loaded", { model: EMB_EN_MODEL }); return p; })
-    .catch((e) => { audit("embed_en_model_failed", { error: String(e).slice(0, 120) }); return null; })
-    .finally(() => { embedderEnLoading = null; });
+  if (!embedderEnLoading) {
+    embedGate(EMB_EN_MODEL); // M0-A-R4 (P1-03, I6)：每次初始化（含失败重试）前实时重验 embed 授权
+    embedderEnLoading = hfPipeline?.("feature-extraction", EMB_EN_MODEL, { dtype: "q8" })
+      .then((p) => { embedderEn = p; audit("embed_en_model_loaded", { model: EMB_EN_MODEL }); return p; })
+      .catch((e) => { audit("embed_en_model_failed", { error: String(e).slice(0, 120) }); return null; })
+      .finally(() => { embedderEnLoading = null; });
+  }
   return embedderEnLoading;
 }
 async function embedEn(text, isQuery = false) {
@@ -252,10 +274,13 @@ async function embedEn(text, isQuery = false) {
 async function getEmbedder() {
   if (!EMB_ENABLED) return null;
   if (embedder) return embedder;
-  if (!embedderLoading) embedderLoading = hfPipeline?.("feature-extraction", EMB_MODEL, { dtype: "q8" })
-    .then((p) => { embedder = p; audit("embed_model_loaded", { model: EMB_MODEL }); return p; })
-    .catch((e) => { audit("embed_model_failed", { error: String(e).slice(0, 120) }); return null; })
-    .finally(() => { embedderLoading = null; });
+  if (!embedderLoading) {
+    embedGate(EMB_MODEL); // M0-A-R4 (P1-03, I6)：每次初始化（含失败重试）前实时重验 embed 授权
+    embedderLoading = hfPipeline?.("feature-extraction", EMB_MODEL, { dtype: "q8" })
+      .then((p) => { embedder = p; audit("embed_model_loaded", { model: EMB_MODEL }); return p; })
+      .catch((e) => { audit("embed_model_failed", { error: String(e).slice(0, 120) }); return null; })
+      .finally(() => { embedderLoading = null; });
+  }
   return embedderLoading;
 }
 const embCache = new Map();
@@ -434,11 +459,11 @@ function spawnHelperJob(jobFile, owner, job = null) {
   let keyEnv;
   try { keyEnv = resolveJobKeyEnv(job ?? JSON.parse(fs.readFileSync(jobFile, "utf8"))); } catch {}
   // M0-A (T1/T5)：helper 是否获准远程 = extract 路径授权判定（resolveRuntimePolicy：全局禁远优先，
-  // settings.json / LM_REMOTE_PATHS 正向授权合成）——不再把「宿主未禁远」当作放行。
+  // settings.json × remote-policy.json 事实源实时合成）——不再把「宿主未禁远」当作放行。
   const env = childEnv(process.env, {
     allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed,
     keyEnv,
-    forward: ["LM_EMBED", "LM_REMOTE_PATHS"], // M0-A-R3：正向通道转发给 helper（其自身 gate 按 settings 在场语义消费，绝不开启已撤销路径）
+    forward: ["LM_EMBED", "LM_POLICY_SOURCE"], // M0-A-R4 (P0-01)：事实源位置转发给 helper（授权内容由 helper 逐次实时读取确认；env 快照通道已废除）
     set: { LM_MEMORY_DIR: MEM_DIR, LM_JOB_OWNER: owner },
   });
   const ch = spawn(process.execPath, [helper, jobFile], { detached: true, stdio: "ignore", env });

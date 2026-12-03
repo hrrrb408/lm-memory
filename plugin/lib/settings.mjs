@@ -5,15 +5,19 @@
 // M0-A-R3 优先级契约（代码+文档双写：docs/m0-a/03-adr-0001 §R3 / 04-privacy-auth-matrix）：
 //   ① 全局紧急禁远 LM_REMOTE_DISABLED=1 —— 只收紧，压倒一切分路径允许；
 //   ② 当前配置分路径状态（settings.json 在场且合法：allowRemote / remoteAuthorizations 声明即接管）；
-//   ③ YAML 显式授权（cordis config；子进程经 LM_REMOTE_PATHS 正向通道获知，仅 settings 正常不存在时生效，
-//      settings 已在场时不得穿透）；
-//   ④ 历史 env（LM_REMOTE_ALLOWED 已废除；LM_REMOTE_PATHS 降级为「仅收紧线索」——任何状态下绝不开启新路径）；
-//   ⑤ 默认禁止（fail-closed：白名单外路径、配置异常、无显式授权一律拒绝）。
+//   ③ YAML 显式授权（cordis config；子进程经实时事实源 remote-policy.json 获知——M0-A-R4 (P0-01)：
+//      env 快照 LM_REMOTE_PATHS 的独立授权能力已废除，授权内容必须逐次实时读取可信事实源确认）；
+//   ④ 历史 env（LM_REMOTE_ALLOWED / LM_REMOTE_PATHS 均已废除、永不消费——env 不构成授权，R4 不变量 I1）；
+//   ⑤ 默认禁止（fail-closed：白名单外路径、配置异常、事实源不可确认、无显式授权一律拒绝）。
+// M0-A-R4 权限不变量 I1–I7 契约冻结：docs/m0-a/10-permission-invariants.md（行为级测试
+// tests/permission-invariants.test.mjs 逐条映射）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const SETTINGS_VERSION = 1;
+// M0-A-R4 (P0-01)：YAML 授权事实源版本 —— 插件每次 apply 实时重写，子进程逐次实时读取确认。
+export const CONFIG_SOURCE_VERSION = 1;
 const BOOLEANS = ['projectMemory', 'confirmedOutcomes', 'allowRemote'];
 const SESSION_ID = /^[\x21-\x7e]{1,160}$/;
 // M0-A (ADR-0001 §2)：授权来源枚举 —— grantedBy 标明 allowRemote:true 由谁授予。
@@ -114,15 +118,20 @@ export function readSettings(memoryDir) {
   return { present: true, degraded: false, revision, settings: { ...defaults(), ...value, ...(grantedBy ? { grantedBy } : {}) }, grantedBy, error: null };
 }
 
-// ===== M0-A-R3 (P0-03)：跨进程配置事务（迁移 / 设置保存 / 撤销共用同一临界区） =====
+// ===== M0-A-R3 (P0-03)：跨进程配置事务（迁移 / 设置保存 / 撤销 / 重置共用同一临界区） =====
 // 协议：文件锁（server/file-lock.mjs 的 SQLite BEGIN IMMEDIATE 跨进程互斥；锁持有者崩溃由 OS 释放锁，
 // 无陈旧 PID/时间抢占）+ 锁内重读（决策基于临界区内的最新落盘状态，外部旧读不再覆盖新决策）
 // + revision 单调递增（expectedRevision 乐观并发检查）+ 唯一 tmp 名 + 陈旧 tmp 清扫（残留 tmp 不复活为最新写入）。
 // 边界（如实声明）：文件锁只约束「取锁的写者」；不取锁的野蛮写者仍可能交错——POSIX rename 无 CAS，
 // 该威胁由「库内全部写路径统一走本事务」消解（迁移/保存/撤销/设置页保存与重置均经此入口）。
+// M0-A-R4 (P0-03, 不变量 I4)：锁基础设施不可用（模块加载失败 / Host 无 node:sqlite / SQLite 不可用）
+// → 配置事务整体 fail-closed 拒绝授权变更，**绝不降级为无锁写入**（旧版的无锁降级路径已删除）。
+// 读路径不受限（fail-closed 只约束写）。
 let _withFileLock = null;
+let _lockFailure = null;
 try { ({ withFileLock: _withFileLock } = await import('../../server/file-lock.mjs')); }
-catch { /* Host 无 node:sqlite：降级为无锁（仍保持锁内重读 + 唯一 tmp + 原子替换 + revision 递增） */ }
+catch (error) { _lockFailure = String(error?.message ?? error).slice(0, 120); }
+export const LOCK_UNAVAILABLE = 'lock-unavailable'; // I4：锁不可用时的拒绝原因（可观测、可断言）
 
 const STALE_TMP_MS = 60_000;
 const freshTmpName = file => `${file}.${process.pid}.${randomUUID()}.tmp`; // 唯一 tmp：并发写者互不碰撞
@@ -149,12 +158,15 @@ function writeSettingsAtomic(file, next) {
 // mutate(before) → { next, audit? }（落盘，audit 在写成功后恰调用一次）| { error, fields }（拒绝写）| null（无变更）。
 // 返回 { ok, changed?, settings, revision } 或 { ok:false, error, fields? }。
 export function mutateSettingsTx(memoryDir, mutate, { expectedRevision = null } = {}) {
+  // M0-A-R4 (P0-03, I4)：锁基础设施不可用 → 拒绝授权变更（零写盘），不降级无锁写。
+  if (!_withFileLock)
+    return { ok: false, error: `配置事务不可用（文件锁基础设施加载失败：${_lockFailure ?? 'unknown'}）；fail-closed 拒绝授权变更`, fields: {}, reason: LOCK_UNAVAILABLE };
   const file = settingsPath(memoryDir);
   const run = () => {
     sweepStaleTmp(file);
     const before = readSettings(memoryDir); // 锁内重读：撤销/迁移/保存交错时以落盘事实为准
     if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || (before.revision ?? 0) !== expectedRevision))
-      return { ok: false, error: 'conflict', fields: {}, settings: before.settings, revision: before.revision ?? null };
+      return { ok: false, error: 'conflict', fields: {}, settings: before.settings, revision: before.revision ?? null, reason: 'conflict' };
     let outcome;
     try { outcome = mutate(before) ?? null; }
     catch (error) { return { ok: false, error: `配置事务回调失败：${String(error?.message ?? error).slice(0, 80)}`, fields: {} }; }
@@ -166,11 +178,8 @@ export function mutateSettingsTx(memoryDir, mutate, { expectedRevision = null } 
     try { outcome.audit?.(); } catch {}
     return { ok: true, changed: true, settings: next, revision: next.revision };
   };
-  if (_withFileLock) {
-    try { return _withFileLock(file, run); }
-    catch (error) { return { ok: false, error: `配置事务失败（锁忙）：${String(error?.message ?? error).slice(0, 80)}`, fields: {} }; }
-  }
-  return run();
+  try { return _withFileLock(file, run); }
+  catch (error) { return { ok: false, error: `配置事务失败（锁忙）：${String(error?.message ?? error).slice(0, 80)}`, fields: {}, reason: 'lock-busy' }; }
 }
 
 // M0-A (T3)：旧授权迁移落盘 —— v0.19.8 旧文件 allowRemote:true 无来源标记 → grantedBy:'legacy-settings' 原子写回。
@@ -207,7 +216,8 @@ export function migrateLegacyGrant(memoryDir, auditSink = null) {
       audit: () => { try { auditSink?.('remote_policy_migrated', { grantedBy: 'legacy-settings', path: 'settings.json' }); } catch {} },
     };
   });
-  if (tx.ok === false && typeof tx.error === 'string' && tx.error.startsWith('配置事务失败')) return { migrated: false, reason: 'lock-busy' }; // 锁忙：不写盘，可重试
+  if (tx.ok === false && tx.reason === 'lock-busy') return { migrated: false, reason: 'lock-busy' }; // 锁忙：不写盘，可重试
+  if (tx.ok === false && tx.reason === LOCK_UNAVAILABLE) return { migrated: false, reason: LOCK_UNAVAILABLE }; // I4：锁不可用：拒绝迁移（不洗白旧授权）
   return outcome ?? { migrated: false, reason: 'absent-or-unreadable' };
 }
 
@@ -269,24 +279,38 @@ export function mergeConfig(config, state) {
 }
 
 // M0-A (ADR-0001 §1/§4)：唯一远程授权判定入口 —— legacy / project 两模式共用一套语义，默认禁止（fail-closed）。
-// 优先级契约（M0-A-R3，见文件头注释与 docs/m0-a/03-adr-0001 §R3）：
+// 优先级契约（M0-A-R4，见文件头注释与 docs/m0-a/10-permission-invariants.md 不变量 I2）：
 // ① 全局禁远 LM_REMOTE_DISABLED=1 优先于一切分路径允许（含 extract）；
 // ② degraded（配置异常）一律禁止，且不回退历史正向授权；
-// ③ extract 路径 = 旧字段 allowRemote===true 或 remoteAuthorizations.extract；
-// ④ 其余白名单路径 = remoteAuthorizations.<path>.enabled（各路径独立，互不牵连，旧字段不映射）；
-// ⑤ 白名单外路径一律拒绝（防未来新增路径漏治理）。
+// ③ 当前明确拒绝优先（不变量 I2）：settings 对该路径的显式决策（enabled true/false 都是决策）独家裁决；
+//    enabled:false 即「明确拒绝」，压倒下方一切允许语义；
+// ④ 事实源（YAML）对该路径的显式决策次之（enabled:false 同样构成明确拒绝）；
+// ⑤ 旧字段兼容：allowRemote===true 仅对 extract 路径、且仅在不存在任何新式 extract 路径决策
+//    （settings 与 config 均未声明 extract 条目）时，作为兼容授权继续有效；
+// ⑥ 白名单外路径一律拒绝（防未来新增路径漏治理）。
 export function resolveRemotePolicy(config, state = null, path = 'extract') {
   if (process.env.LM_REMOTE_DISABLED === '1') return { allowed: false, grantedBy: null, reason: 'remote-disabled' };
   if (!REMOTE_PATHS.includes(path)) return { allowed: false, grantedBy: null, reason: 'unknown-path' };
   if (state?.degraded === true) return { allowed: false, grantedBy: null, reason: 'settings-degraded' };
   const fromState = state?.present && !state.degraded ? state.settings?.remoteAuthorizations?.[path] : null;
   const fromConfig = config?.remoteAuthorizations?.[path];
-  if (path === 'extract' && config?.allowRemote !== true && fromState?.enabled !== true && fromConfig?.enabled !== true)
-    return { allowed: false, grantedBy: null, reason: 'no-explicit-grant' };
-  if (path !== 'extract' && fromState?.enabled !== true && fromConfig?.enabled !== true)
-    return { allowed: false, grantedBy: null, reason: 'path-requires-remoteAuthorizations' };
-  if (fromState?.enabled === true) return { allowed: true, grantedBy: fromState.grantedBy ?? 'user-settings', reason: 'authorized' };
-  return { allowed: true, grantedBy: path === 'extract' && config?.allowRemote === true && !(state?.present && state.grantedBy) ? 'explicit-config' : (path === 'extract' ? (state?.grantedBy ?? 'explicit-config') : (fromConfig?.enabled === true ? 'explicit-config' : 'user-settings')), reason: 'authorized' };
+  // I2（P0-02 反例②）：settings 显式决策（在场即裁决，true/false 都是决策）独家优先——
+  // enabled:false 的明确拒绝压倒 config 层的任何允许声明。
+  if (fromState)
+    return fromState.enabled === true
+      ? { allowed: true, grantedBy: fromState.grantedBy ?? 'user-settings', reason: 'authorized' }
+      : { allowed: false, grantedBy: null, reason: 'explicit-denied' };
+  // I2（P0-02 反例①）：config（YAML/事实源）显式决策次之——enabled:false 压倒旧字段 allowRemote:true。
+  if (fromConfig)
+    return fromConfig.enabled === true
+      ? { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }
+      : { allowed: false, grantedBy: null, reason: 'explicit-denied' };
+  // 旧字段兼容授权：仅 extract 且不存在任何新式 extract 路径决策时生效（有决策即失效）；
+  // settings 在场且显式 allowRemote:false（声明即接管）→ 旧字段一律不得穿透（P0-02 接管语义闭环）。
+  const settingsOverrideOff = state?.present === true && state.degraded !== true && state.settings?.allowRemote === false;
+  if (path === 'extract' && config?.allowRemote === true && !settingsOverrideOff)
+    return { allowed: true, grantedBy: state?.present && state.grantedBy ? state.grantedBy : 'explicit-config', reason: 'authorized' };
+  return { allowed: false, grantedBy: null, reason: path === 'extract' ? 'no-explicit-grant' : 'path-requires-remoteAuthorizations' };
 }
 
 // 插件侧合成：mergeConfig 后的 config × settings 状态 → 当前已授权路径清单（shim/viewer 正向通道的数据源）。
@@ -294,36 +318,110 @@ export function authorizedRemotePaths(config, state = null) {
   return REMOTE_PATHS.filter(p => resolveRemotePolicy(config, state, p).allowed);
 }
 
-// 子进程侧：LM_REMOTE_PATHS 正向通道解析（插件按 mergeConfig 接管语义合成的 YAML 快照清单）。
-// M0-A-R3 (P0-01)：语义降级——本清单只是「插件代传的 YAML 快照线索」，仅在 settings.json 正常不存在时
-// 承载 YAML 显式授权（见 resolveRuntimePolicy）；settings 在场时绝不开启任何路径（仅收紧线索）。
-// 历史 LM_REMOTE_ALLOWED 已废除、永不消费（T5）。
-export function envRemoteAuthorizations(env = process.env) {
-  const paths = String(env.LM_REMOTE_PATHS || '').split(',').map(s => s.trim()).filter(p => REMOTE_PATHS.includes(p));
-  const config = {};
-  if (paths.includes('extract')) config.allowRemote = true;
-  const others = paths.filter(p => p !== 'extract');
-  if (others.length) config.remoteAuthorizations = Object.fromEntries(others.map(p => [p, { enabled: true }]));
-  return Object.keys(config).length ? config : null;
+// ===== M0-A-R4 (P0-01, 不变量 I1/I3)：YAML 授权的实时可信事实源 =====
+// remote-policy.json 由插件在每次 apply 时以「当前 cordis config 的远程授权声明」实时重写
+//（原子替换）；子进程在每次授权判定时实时读取该文件确认 YAML 层决策。授权内容永不经 env 传递：
+// LM_REMOTE_PATHS（一次性快照）的独立授权能力已废除，任何代码路径不再读取它。
+// LM_POLICY_SOURCE 仅携带事实源文件的位置（部署信息，非授权内容）；缺席时按库目录默认路径解析。
+// I3：文件缺失 / JSON 非法 / schema 未知版本 / 字段非法 → 「无法确认 YAML 层决策」→ 相关路径拒绝。
+
+export const configSourcePath = memoryDir => path.join(memoryDir, 'remote-policy.json');
+
+function normalizeConfigSource(input) {
+  // 写侧规范化：allowRemote 归一为 boolean（未声明=false）；remoteAuthorizations 未声明 → null（显式无声明），
+  // 声明了则仅保留白名单路径 + boolean enabled 的条目（非法条目丢弃 = 拒绝语义）；llm 声明仅保留
+  // 非敏感三字段（baseURL / apiKeyEnv 名 / allowCustomEndpoint），凭据值绝不入文件。
+  const out = { allowRemote: input?.allowRemote === true, remoteAuthorizations: null, llm: null };
+  const ra = input?.remoteAuthorizations;
+  if (ra != null && typeof ra === 'object' && !Array.isArray(ra)) {
+    const next = {};
+    for (const [p, e] of Object.entries(ra)) {
+      if (!REMOTE_PATHS.includes(p) || e == null || typeof e !== 'object' || Array.isArray(e) || typeof e.enabled !== 'boolean') continue;
+      next[p] = { enabled: e.enabled };
+    }
+    out.remoteAuthorizations = next;
+  }
+  const llm = input?.llm;
+  if (llm != null && typeof llm === 'object' && !Array.isArray(llm)) {
+    const next = {};
+    if (typeof llm.baseURL === 'string' && llm.baseURL) next.baseURL = llm.baseURL;
+    if (typeof llm.apiKeyEnv === 'string' && llm.apiKeyEnv) next.apiKeyEnv = llm.apiKeyEnv;
+    if (typeof llm.allowCustomEndpoint === 'boolean') next.allowCustomEndpoint = llm.allowCustomEndpoint;
+    out.llm = next;
+  }
+  return out;
 }
 
-// 子进程侧统一判定（server/viewer/extract-helper 消费）：settings.json 实时读（撤销即时生效）× LM_REMOTE_PATHS 正向通道。
-// M0-A-R3 (P0-01)：LM_REMOTE_PATHS 仅在 settings.json 正常不存在时承载 YAML 显式授权（③层）；
-// settings 在场（无论内容）→ 当前配置独家裁决（②层），env 绝不开启任何路径——撤销前注入的历史清单
-// 因此无法复活已撤销授权（撤销真相源 = 当前配置 settings/YAML 合并结果，与插件侧 mergeConfig 同一契约）。
-// M0-A-R3 (P0-02)：任何配置异常（degraded：非法 JSON/未知 schema/字段无效/读取失败）→ 全部远程路径拒绝，
-// 且绝不回退历史正向授权（env 快照一并失效）。
+// 插件侧：apply 时实时重写事实源（原子替换）。返回 { ok, error? }；失败由调用方留痕，绝不抛出。
+export function writeConfigSource(memoryDir, yamlConfig) {
+  const file = configSourcePath(memoryDir);
+  try {
+    const body = { version: CONFIG_SOURCE_VERSION, generatedAt: new Date().toISOString(), ...normalizeConfigSource(yamlConfig) };
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(body, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(temp, file); // 原子替换：无撕裂窗口
+    return { ok: true };
+  } catch (error) { return { ok: false, error: String(error?.message ?? error).slice(0, 160) }; }
+}
+
+function validConfigSourceBody(parsed) {
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== CONFIG_SOURCE_VERSION) return false;
+  if (typeof parsed.allowRemote !== 'boolean') return false;
+  const ra = parsed.remoteAuthorizations;
+  if (ra !== null && (ra == null || typeof ra !== 'object' || Array.isArray(ra))) return false;
+  if (ra != null) {
+    for (const [p, e] of Object.entries(ra)) {
+      if (!REMOTE_PATHS.includes(p) || e == null || typeof e !== 'object' || Array.isArray(e) || typeof e.enabled !== 'boolean' || Object.keys(e).length !== 1) return false;
+    }
+  }
+  const llm = parsed.llm;
+  if (llm !== null && (llm == null || typeof llm !== 'object' || Array.isArray(llm))) return false;
+  if (llm != null) {
+    for (const [k, v] of Object.entries(llm)) {
+      const ok = (k === 'baseURL' || k === 'apiKeyEnv') ? typeof v === 'string' && v.length > 0 : k === 'allowCustomEndpoint' && typeof v === 'boolean';
+      if (!ok) return false;
+    }
+  }
+  return true;
+}
+
+// 子进程侧：实时读取事实源。任何异常 → { valid:false }（调用方按 I3 fail-closed 处理，绝不缓存旧值）。
+export function readConfigSource(memoryDir, env = process.env) {
+  const file = typeof env.LM_POLICY_SOURCE === 'string' && path.isAbsolute(env.LM_POLICY_SOURCE)
+    ? env.LM_POLICY_SOURCE : configSourcePath(memoryDir);
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (error) {
+    return { valid: false, present: false, file, allowRemote: false, remoteAuthorizations: null, llm: null, error: `配置事实源不可读（${error?.code ?? error?.message ?? 'unknown'}）` };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch { return { valid: false, present: true, file, allowRemote: false, remoteAuthorizations: null, llm: null, error: '配置事实源不是合法 JSON' }; }
+  if (!validConfigSourceBody(parsed))
+    return { valid: false, present: true, file, allowRemote: false, remoteAuthorizations: null, llm: null, error: `配置事实源 schema 版本缺失、不受支持或字段非法（需要 ${CONFIG_SOURCE_VERSION}）` };
+  return { valid: true, present: true, file, allowRemote: parsed.allowRemote, remoteAuthorizations: parsed.remoteAuthorizations, llm: parsed.llm ?? null, error: null };
+}
+
+// 子进程侧统一判定（server/viewer/extract-helper 消费）：settings.json 实时读 × 事实源实时读。
+// M0-A-R4 (P0-01)：YAML 显式授权必须经可实时确认的可信事实源传递 —— settings 正常不存在时由
+// 事实源承载 YAML 授权（③层）；settings 在场时按接管语义合并（声明即接管、未声明沿用事实源）。
+// 历史 env（LM_REMOTE_PATHS / LM_REMOTE_ALLOWED）永不解释为当前 YAML（I1）。
+// M0-A-R3 (P0-02)：任何配置异常（degraded）→ 全部远程路径拒绝，且绝不回退历史正向授权。
 export function resolveRuntimePolicy(memoryDir, path, env = process.env) {
   if (env.LM_REMOTE_DISABLED === '1') return { allowed: false, grantedBy: null, reason: 'remote-disabled' }; // ①层：全局禁远只收紧
-  if (!REMOTE_PATHS.includes(path)) return { allowed: false, grantedBy: null, reason: 'unknown-path' }; // ⑤层：白名单外拒绝
+  if (!REMOTE_PATHS.includes(path)) return { allowed: false, grantedBy: null, reason: 'unknown-path' }; // ⑥层：白名单外拒绝
   let state;
   try { state = readSettings(memoryDir); } catch { return { allowed: false, grantedBy: null, reason: 'settings-unreadable' }; }
-  if (state.degraded === true) return { allowed: false, grantedBy: null, reason: 'settings-degraded' }; // ⑤层：异常配置全拒
-  if (!state.present) return resolveRemotePolicy(envRemoteAuthorizations(env) ?? {}, state, path); // ③层：正常不存在 → YAML 通道生效
-  // ②层：settings 在场且合法 → 当前配置接管（allowRemote 独占，YAML allowRemote 不穿透；
-  // remoteAuthorizations 声明即接管、未声明沿用 YAML 通道——与插件侧 mergeConfig 逐字段对齐）。
-  const config = { allowRemote: state.settings.allowRemote === true };
-  const remoteAuthorizations = state.settings.remoteAuthorizations ?? envRemoteAuthorizations(env)?.remoteAuthorizations;
+  if (state.degraded === true) return { allowed: false, grantedBy: null, reason: 'settings-degraded' }; // ②层：异常配置全拒
+  // I3：YAML 层决策必须实时确认 —— 事实源不可读/异常时，「正常不存在」态无法确认授权 → 拒绝。
+  const source = readConfigSource(memoryDir, env);
+  if (!source.valid && !state.present)
+    return { allowed: false, grantedBy: null, reason: source.present ? 'config-source-invalid' : 'config-source-unavailable' };
+  // ②层 × ③层合并（与插件侧 mergeConfig 逐字段对齐）：settings 在场 → allowRemote 独占（YAML 不穿透）；
+  // remoteAuthorizations 声明即接管（含空对象）、未声明沿用事实源声明。
+  const config = { allowRemote: state.present ? state.settings.allowRemote === true : source.allowRemote };
+  const remoteAuthorizations = state.settings.remoteAuthorizations ?? (source.remoteAuthorizations ?? undefined);
   if (remoteAuthorizations !== undefined) config.remoteAuthorizations = remoteAuthorizations;
   return resolveRemotePolicy(config, state, path);
 }

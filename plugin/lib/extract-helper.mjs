@@ -27,7 +27,7 @@ const audit = (op, data = {}) => {
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
 // M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）
 import { PROVIDER_MAP, resolveJobKeyEnv, resolveEndpointBinding } from "../../server/llm-providers.mjs";
-import { resolveRuntimePolicy } from "./settings.mjs"; // M0-A-R3：helper 自身每次外呼前重验分路径授权（不再仅凭 LM_REMOTE_DISABLED）
+import { readConfigSource, resolveRuntimePolicy } from "./settings.mjs"; // M0-A-R4：事实源实时读（授权 + llm 端点声明）
 const SESS = job.sessionModel && PROVIDER_MAP[job.sessionModel.provider] ? job.sessionModel : null;
 let BASE, MODEL, MODEL_SRC;
 if (job.llm?.model) {
@@ -45,7 +45,7 @@ console.error(`[extract] LLM: ${MODEL} @ ${BASE.replace(/^https?:\/\//, "").spli
 // v0.16.4（第十一轮复核实锤：无 key 的提前返回在禁外发检查之前 → 禁外发+无 key 时 job 被删）：
 // 授权检查必须排在所有可能删除任务的提前返回之前——保留 job，恢复远程后可重跑。
 // M0-A-R3（需求5 + 矩阵 M5/M6）：helper 不再仅凭 LM_REMOTE_DISABLED 判定——统一走 resolveRuntimePolicy
-//（settings.json 实时读 × LM_REMOTE_PATHS 正向通道；全局禁远仍是最外层刹车）。旧 env 残留不放行。
+//（settings.json × remote-policy.json 事实源实时读；全局禁远仍是最外层刹车）。旧 env 残留不放行。
 const EXTRACT_POLICY = resolveRuntimePolicy(MEM_DIR, "extract");
 if (!EXTRACT_POLICY.allowed) {
   // reason=remote-disabled（系统级刹车）沿用既有审计名；其余拒绝（撤销/异常/无授权）用新审计名，job 一律保留。
@@ -54,9 +54,11 @@ if (!EXTRACT_POLICY.allowed) {
   console.error(`[extract] ${job.sessionId}: extract 路径未获授权（${EXTRACT_POLICY.reason}），跳过外呼（job 保留）`);
   process.exit(0);
 }
-// M0-A-R3（需求8 + 矩阵 M10）：凭据-端点绑定 —— job 里的变量名与端点不构成凭据使用授权的组合约束；
-// 可信凭据只发往其绑定端点；loopback 为显式测试例外；自定义端点需 allowCustomEndpoint 声明且凭据为自定义。
-const BINDING = resolveEndpointBinding({ baseURL: BASE, apiKeyEnv: KEY_ENV, allowCustomEndpoint: job.llm?.allowCustomEndpoint === true });
+// M0-A-R3（需求8 + 矩阵 M10）+ R4（P1-04, I2）：凭据-端点绑定 —— job 里的变量名/端点/allowCustomEndpoint
+// 声明不构成凭据使用授权；可信凭据只发往其绑定端点；loopback 为显式测试例外；自定义端点必须由
+// 「当前可信配置」（事实源 remote-policy.json 的 llm 声明）显式声明且默认 HTTPS。
+const CONFIG_SOURCE = readConfigSource(MEM_DIR);
+const BINDING = resolveEndpointBinding({ baseURL: BASE, apiKeyEnv: KEY_ENV, configLlm: CONFIG_SOURCE.llm });
 if (!BINDING.ok) {
   audit("extract_endpoint_binding_rejected", { sessionId: job.sessionId, model: MODEL, keyEnv: KEY_ENV, reason: BINDING.reason, bindingBase: BASE.replace(/\/\/.*@/, "//") });
   console.error(`[extract] ${job.sessionId}: 凭据-端点绑定被拒（${BINDING.reason}），不外呼（job 保留）`);
@@ -90,12 +92,16 @@ async function llm(prompt) {
       console.error(`[extract] ${job.sessionId}: 重试前授权复核被拒（${attempt.reason}），终止外呼（job 保留）`);
       return null;
     }
+    // M0-A-R4 (P1-04, I6)：每次尝试（含重试）前重读事实源重校验凭据-端点绑定 —— 当前可信配置决定绑定。
+    const rebinding = resolveEndpointBinding({ baseURL: BASE, apiKeyEnv: KEY_ENV, configLlm: readConfigSource(MEM_DIR).llm });
+    if (!rebinding.ok) {
+      audit("extract_endpoint_binding_rejected", { sessionId: job.sessionId, stage: "llm-attempt", attempt: i + 1, reason: rebinding.reason });
+      console.error(`[extract] ${job.sessionId}: 重试前绑定复核被拒（${rebinding.reason}），终止外呼（job 保留）`);
+      return null;
+    }
     try {
-      const r = await fetch(`${BASE}/chat/completions`, {
-        method: "POST",
-        signal: AbortSignal.timeout(45000),
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
-        body: JSON.stringify({ model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 2500, temperature: 0 }),
+      const r = await postWithBoundRedirects(new URL(`${BASE}/chat/completions`), {
+        model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 2500, temperature: 0,
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
@@ -108,6 +114,38 @@ async function llm(prompt) {
     await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
   }
   return null; // 3 次重试后仍失败
+}
+
+// M0-A-R4 (P1-04, 不变量 I6)：带绑定校验的 POST —— 重定向不得绕过凭据-端点绑定。
+// redirect:'manual' 手动跟随；只允许「同源重定向」（origin = scheme+host+port 与绑定端点一致，
+// 凭据发往的仍是已通过绑定校验的服务器）；跨源重定向一律拒绝（凭据不跟随、不二次授权）。
+async function postWithBoundRedirects(url, bodyObj, maxHops = 2) {
+  const baseOrigin = url.origin;
+  let current = url;
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const r = await fetch(current, {
+      method: "POST",
+      signal: AbortSignal.timeout(45000),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify(bodyObj),
+      redirect: "manual", // 凭据绑定：不信任自动跟随
+    });
+    if ([301, 302, 303, 307, 308].includes(r.status)) {
+      const loc = r.headers.get("location");
+      let next;
+      try { next = loc ? new URL(loc, current) : null; } catch { next = null; }
+      if (!next || next.origin !== baseOrigin) {
+        audit("extract_redirect_cross_origin_rejected", { sessionId: job.sessionId, status: r.status,
+          sameOrigin: false, target: next ? next.origin : null });
+        console.error(`[extract] ${job.sessionId}: 跨源重定向被拒（凭据-端点绑定不跟随）`);
+        throw new Error("cross-origin redirect rejected");
+      }
+      current = next; // 同源重定向：绑定端点未变，凭据保留
+      continue;
+    }
+    return r;
+  }
+  throw new Error("too many redirects");
 }
 // 任务失败：保留 job 文件（server 孤儿回收会重跑；幂等由候选 eid 保证）+ 非零退出。
 // 覆盖：LLM 调用失败 / rev 写回失败 / 候选入队失败——绝不把「没提炼成」伪装成「成功跑完」（第七轮外审 §4）。

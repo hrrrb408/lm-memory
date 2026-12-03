@@ -14,26 +14,32 @@ export function resolveJobKeyEnv(job) {
   return "ZAI_CODING_CN_API_KEY";
 }
 
-// ===== M0-A-R3（需求8 / 矩阵 M10）：凭据-端点绑定 =====
+// ===== M0-A-R3（需求8 / 矩阵 M10）+ R4（P1-04, 不变量 I2/I6）：凭据-端点绑定 =====
 // 可信绑定表 = PROVIDER_MAP（provider → baseURL → apiKeyEnv 一一对应）。
 // 一个凭据值只允许发往：
 //   ① 其绑定的可信端点（trusted）；
-//   ② 显式声明的 loopback（127.0.0.1 / localhost / [::1]）—— 测试 stub / 本机网关例外，端点来源
+//   ② 显式 loopback（127.0.0.1 / localhost / [::1]，标准 URL 解析）—— 测试 stub / 本机网关例外，端点来源
 //      （job.llm.baseURL 或 LM_LLM_BASE env）本身就是显式声明，文档化于 docs/m0-a/05-credential-inventory §R3；
-//   ③ 显式声明 allowCustomEndpoint:true 的自定义端点 + 自定义凭据（job.llm 来自 cordis config.llm 原样透传，
-//      声明即用户显式责任）。
-// 硬拒绝（无论是否声明）：可信 provider 凭据发往其绑定端点之外的非 loopback 端点（凭据-端点不匹配组合，
-// 矩阵 M10）。job 里的变量名与端点本身不构成凭据使用授权（远程授权仍由分路径 gate 单独判定）；
-// 本函数只约束「哪个凭据可以去哪个端点」。
-const LOOPBACK_RE = /^https?:\/\/(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?([/?#]|$)/i;
-
+//   ③ 「当前可信配置」（事实源 remote-policy.json 的 llm 声明）显式 allowCustomEndpoint:true 的自定义端点
+//      + 匹配的自定义凭据 —— M0-A-R4：声明只能来自当前可信配置；job 内声明/历史 env 绝不构成授权
+//     （旧 Job 不得借历史声明创建新授权，I2）。
+// 硬拒绝（无论是否声明）：
+//   · 可信 provider 凭据发往其绑定端点之外的非 loopback 端点（凭据-端点不匹配组合，矩阵 M10）；
+//   · 非 loopback 自定义端点使用 http（P1-04：默认必须 HTTPS，标准 URL 解析判定）；
+//   · 端点不是合法 http(s) URL。
+// 本函数只约束「哪个凭据可以去哪个端点」；远程授权仍由分路径 gate 单独判定（I6）。
 export function isLoopbackBaseURL(baseURL) {
-  return LOOPBACK_RE.test(String(baseURL ?? ""));
+  let u;
+  try { u = new URL(String(baseURL ?? "")); } catch { return false; }
+  return (u.protocol === "http:" || u.protocol === "https:") && ["127.0.0.1", "localhost", "[::1]", "::1"].includes(u.hostname);
 }
 
-export function resolveEndpointBinding({ baseURL, apiKeyEnv, allowCustomEndpoint = false }) {
+export function resolveEndpointBinding({ baseURL, apiKeyEnv, configLlm = null }) {
   const base = String(baseURL ?? "");
   const keyEnv = String(apiKeyEnv ?? "");
+  let u;
+  try { u = new URL(base); } catch { return { ok: false, binding: null, reason: "endpoint-url-invalid" }; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return { ok: false, binding: null, reason: "endpoint-protocol-unsupported" };
   const trusted = Object.entries(PROVIDER_MAP).find(([, v]) => v.baseURL === base);
   if (trusted) {
     if (trusted[1].apiKeyEnv === keyEnv) return { ok: true, binding: "trusted", provider: trusted[0] };
@@ -41,7 +47,13 @@ export function resolveEndpointBinding({ baseURL, apiKeyEnv, allowCustomEndpoint
   }
   if (isLoopbackBaseURL(base)) return { ok: true, binding: "loopback" }; // 显式声明（端点必须出现在配置/env 中才可能被解析）的测试例外
   const trustedKey = Object.values(PROVIDER_MAP).some(v => v.apiKeyEnv === keyEnv);
-  if (trustedKey) return { ok: false, binding: null, reason: "credential-endpoint-mismatch" }; // 可信凭据 → 非绑定端点：一律拒绝
-  if (allowCustomEndpoint === true) return { ok: true, binding: "declared-custom" }; // 显式声明的自定义端点 + 自定义凭据
-  return { ok: false, binding: null, reason: "undeclared-custom-endpoint" };
+  if (trustedKey) return { ok: false, binding: null, reason: "credential-endpoint-mismatch" }; // M10 核心：可信凭据 → 非绑定端点：一律拒绝（声明也不得导向）
+  // 自定义端点：以「当前可信配置」声明为准（configLlm = 事实源 llm 块）。P1-04：非 loopback 默认 HTTPS。
+  const declared = configLlm != null && typeof configLlm === "object"
+    && configLlm.allowCustomEndpoint === true && configLlm.baseURL === base;
+  if (!declared) return { ok: false, binding: null, reason: "undeclared-custom-endpoint" }; // job/历史声明不再构成授权（I2）
+  if (u.protocol !== "https:") return { ok: false, binding: null, reason: "custom-endpoint-insecure" }; // 默认 HTTPS
+  if (typeof configLlm.apiKeyEnv === "string" && configLlm.apiKeyEnv && configLlm.apiKeyEnv !== keyEnv)
+    return { ok: false, binding: null, reason: "credential-endpoint-mismatch" }; // 声明端点 + 不匹配凭据
+  return { ok: true, binding: "declared-custom" };
 }

@@ -10,7 +10,7 @@ import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
 import { confirmedOutcomes, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
-import { authorizedRemotePaths, mergeConfig, migrateLegacyGrant, readSettings, resolveRemotePolicy, saveSettings, settingsPath } from './settings.mjs';
+import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, readSettings, resolveRemotePolicy, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
 import { filterTextsForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -109,12 +109,12 @@ function writeServerShim(config) {
       'import { pathToFileURL } from "node:url";',
       // v0.15.1 系统级禁外发；M0-A 默认拒绝翻转（ADR-0001）：无任何显式授权路径即注入——
       // settings 缺失/损坏/degraded 的旧版隐式允许一律不继承，未显式授权 = 系统级禁外发。
-      // M0-A (T1/T5)：正向通道 LM_REMOTE_PATHS —— 有授权路径时注入显式授权清单（子进程不得凭缺席/历史 env 放行）。
-      // M0-A-R3 (P0-01)：通道语义降级为「插件代传的 YAML 快照」——子进程侧仅在 settings.json 正常不存在时
-      // 承载 YAML 授权；settings 在场/异常时绝不开启任何路径（撤销真相源=当前配置，历史清单不复活撤销）。
+      // M0-A-R4 (P0-01, I1)：env 快照授权通道废除 —— shim 只携带「事实源文件位置」（LM_POLICY_SOURCE，
+      // 部署信息非授权内容）；授权内容由子进程每次判定时实时读取 remote-policy.json 确认。
+      // 历史 LM_REMOTE_PATHS 不再注入也不再消费；LM_REMOTE_DISABLED 保留（只收紧的刹车）。
       ...(authorizedRemotePaths(config, appliedSettingsState).length === 0
         ? ['process.env.LM_REMOTE_DISABLED = "1"; // M0-A: 未显式授权 → 系统级禁外发（默认拒绝）']
-        : [`process.env.LM_REMOTE_PATHS = ${JSON.stringify(authorizedRemotePaths(config, appliedSettingsState).join(","))}; // M0-A: 显式授权的正向通道（settings/YAML 已按接管语义合成）`]),
+        : [`process.env.LM_POLICY_SOURCE = ${JSON.stringify(configSourcePath(MEM_DIR))}; // M0-A-R4: YAML 授权事实源位置（内容实时读取确认）`]),
       `await import(pathToFileURL(${JSON.stringify(realServer)}).href);`,
       "",
     ].join("\n");
@@ -187,13 +187,19 @@ async function ensureFreshViewer(port, node, viewerPath, want) {
 
 // Owner-only bridge for the Settings page: read the switches, save them, and
 // say whether a restart is needed. Nothing here reads memories or the viewer.
-function registerSettingsApi(ctx, applied) {
+// M0-A-R4 (P1-01, 不变量 I5)：响应携带 revision；一切更新必须提交 expectedRevision，
+// 过期 revision 写入 → 409 冲突拒绝（旧读者不得覆盖较新用户决策）；
+// reset 明确清空全部远程授权（不保留旧 remoteAuthorizations），同样受 revision 约束。
+// M0-A-R4 (P1-05, I7)：restricted 受限状态在响应中可见（settings 损坏 + 作用域不可确认）。
+function registerSettingsApi(ctx, applied, opts = {}) {
   const snapshot = JSON.stringify(applied.settings);
   const state = () => {
     const current = readSettings(MEM_DIR);
     return {
       settings: current.settings,
       error: current.error,
+      revision: current.revision, // P1-01：单调版本号（每次落盘 +1；无可用版本为 null）
+      restricted: opts.restricted === true, // P1-05：受限状态可见（配置损坏 + 项目作用域无法确认）
       applied: {
         projectMemory: applied.settings.projectMemory,
         confirmedOutcomes: applied.settings.confirmedOutcomes,
@@ -214,16 +220,26 @@ function registerSettingsApi(ctx, applied) {
           if (request.method === "GET") return Response.json(state(), { headers: { "Cache-Control": "no-store" } });
           let body;
           try { body = await request.json(); } catch { return Response.json({ error: "请求体不是合法 JSON" }, { status: 400 }); }
-          if (body && typeof body === "object" && typeof body.reset === "boolean") {
-            const current = readSettings(MEM_DIR).settings;
-            const blank = { ...current };
-            for (const key of ["projectMemory", "confirmedOutcomes", "allowRemote"]) blank[key] = false;
-            blank.taskRecall = { enabled: false, sessionIds: [] };
-            const reset = saveSettings(MEM_DIR, blank);
-            return reset.ok ? Response.json(state()) : Response.json({ error: reset.error }, { status: 400 });
+          if (body == null || typeof body !== "object")
+            return Response.json({ error: "请求体必须是对象" }, { status: 400 });
+          // I5：乐观并发 —— 无 expectedRevision 或非法值一律 400（必须先 GET 获取当前 revision；
+          // 0 = settings 尚不存在时的合法起点）。过期 revision → 409。
+          const expectedRevision = body.expectedRevision;
+          if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+            return Response.json({ error: "更新必须提交 expectedRevision（先 GET 获取当前值）" }, { status: 400 });
+          if (typeof body.reset === "boolean") {
+            // P1-01：reset 纯净重写 —— 不含 remoteAuthorizations / grantedBy 键（明确清空全部远程授权）。
+            const reset = mutateSettingsTx(MEM_DIR, () => ({ next: {
+              version: SETTINGS_VERSION, projectMemory: false, confirmedOutcomes: false, allowRemote: false,
+              taskRecall: { enabled: false, sessionIds: [] },
+            } }), { expectedRevision });
+            if (!reset.ok) return Response.json({ error: reset.error, fields: reset.fields }, { status: reset.reason === 'conflict' ? 409 : 400 });
+            return Response.json(state());
           }
-          const result = saveSettings(MEM_DIR, body);
-          if (!result.ok) return Response.json({ error: result.error, fields: result.fields }, { status: 400 });
+          const payload = { ...body };
+          delete payload.expectedRevision; // 协议字段不进 schema 校验
+          const result = saveSettings(MEM_DIR, payload, { expectedRevision });
+          if (!result.ok) return Response.json({ error: result.error, fields: result.fields }, { status: result.reason === 'conflict' ? 409 : 400 });
           return Response.json(state());
         },
       });
@@ -274,14 +290,14 @@ function initializeStartup(ctx, config) {
     // M0-A (R2-3/T4)：viewer 进程 env 白名单收敛（此前 {...process.env} 全量，宿主一切 *_KEY 可达）——
     // 同一 childEnv 单一事实源；viewer 自身的外呼门另由 resolveRuntimePolicy 每次实时判定。
     spawnViewer(node, viewerPath, port, childEnv(process.env, {
-      allowRemote: !remoteDisabled, // 授权 → viewer 进程可按 LM_REMOTE_PATHS 传递给 server 子进程
+      allowRemote: !remoteDisabled, // 授权 → viewer 进程可按实时事实源传递给 server 子进程
       set: {
         LM_MEMORY_DIR: memoryDir,
         LM_VIEWER_STARTUP_KEY: want.startupKey,
-        // M0-A (ADR-0001/§6 + T1/T5)：viewer 正向授权通道 = LM_REMOTE_PATHS（显式授权路径清单，settings 接管语义合成）；
+        // M0-A-R4 (P0-01, I1)：viewer 正向通道 = LM_POLICY_SOURCE（事实源位置，非授权内容）；
         // 未授权（remoteDisabled）注入 LM_REMOTE_DISABLED=1。缺席不再等于放行；
-        // 不再注入 LM_REMOTE_ALLOWED——viewer 侧消费点已删除，历史 env 残留不构成放行（T5）。
-        ...(remoteDisabled ? { LM_REMOTE_DISABLED: "1" } : { LM_REMOTE_PATHS: authorizedPaths.join(",") }),
+        // LM_REMOTE_PATHS / LM_REMOTE_ALLOWED 已废除——历史 env 残留不构成放行（T5/I1）。
+        ...(remoteDisabled ? { LM_REMOTE_DISABLED: "1" } : { LM_POLICY_SOURCE: configSourcePath(memoryDir) }),
       },
     }), log);
   }).catch((error) => log(`viewer ensure error: ${error?.message ?? error}`));
@@ -499,10 +515,11 @@ function registerProjectLifecycle(ctx, router, config, signal) {
 // 项目 server 子进程环境：白名单转发 + 显式嵌入/外发开关（导出以便单测）。
 // M0-A (R2-3)：白名单收窄单一事实源（server/child-env.mjs）—— HOME/USERPROFILE 不再转发
 //（credentials.yaml 兜底读已关闭；模型缓存由 LM_EMBED_CACHE / LM_MEMORY_DIR 显式锚定，不依赖 HOME）。
-// M0-A-R3：authorizedPaths —— 与 legacy shim 同一正向通道语义（插件按接管语义合成的 YAML 快照清单）；
-// 项目 server 侧仅在项目 settings.json 正常不存在时消费，settings 在场/异常绝不开启任何路径。
-export function projectServerEnv(processEnv, { allowRemote, keyEnv, embed, authorizedPaths = [] }) {
-  return childEnv(processEnv, { allowRemote, keyEnv, embed, set: authorizedPaths.length ? { LM_REMOTE_PATHS: authorizedPaths.join(",") } : {} });
+// M0-A-R4 (P0-01, I1)：policySource —— 与 legacy shim 同一正向通道语义（YAML 授权事实源的「位置」）；
+// 项目 server 子进程每次判定实时读取（主库 settings 撤销/YAML 撤销 → 事实源重写 → 长驻 backend 即时生效）。
+// LM_REMOTE_PATHS 快照通道已废除，永不注入、永不消费。
+export function projectServerEnv(processEnv, { allowRemote, keyEnv, embed, policySource }) {
+  return childEnv(processEnv, { allowRemote, keyEnv, embed, set: policySource ? { LM_POLICY_SOURCE: policySource } : {} });
 }
 
 function startProjectTools(ctx, config, signal) {
@@ -516,12 +533,14 @@ function startProjectTools(ctx, config, signal) {
   // M0-A-R3（需求7）：project 与 legacy 同一授权解析契约 —— 派发/子进程授权统一走 resolveRemotePolicy
   //（含 settings 接管、degraded fail-closed、分路径语义），不再各自手写 allowRemote 判定。
   const allowRemote = resolveRemotePolicy(config, appliedSettingsState, 'extract').allowed;
-  const authorizedPaths = authorizedRemotePaths(config, appliedSettingsState); // 正向通道清单（与 legacy shim 同源）
+  // M0-A-R4 (P0-01)：项目 backend 子进程的 YAML 授权事实源 = 主库 remote-policy.json（位置显式注入）。
+  // 主库 YAML 撤销 → 插件重新 apply 重写事实源 → 长驻项目 backend 实时拒绝（需求 P0-01 场景④）。
+  const policySource = configSourcePath(base);
   // 项目库默认关本地双语嵌入（省内存/CPU）。projectEmbed: true 才启用；
   // 关闭时语义召回、emb 相似度冲突发现与图谱 similar 边都不可用（FTS 字面检索仍在）。
   const embed = config.projectEmbed === true && process.env.LM_EMBED !== '0';
   const backends = createProjectBackends({ command, server: path.join(libDir(), '../../server/memory-server.mjs'),
-    env: projectServerEnv(process.env, { allowRemote, keyEnv: config.llm?.apiKeyEnv, embed, authorizedPaths }) });
+    env: projectServerEnv(process.env, { allowRemote, keyEnv: config.llm?.apiKeyEnv, embed, policySource }) });
   const close = () => { void backends.close(); };
   signal.addEventListener('abort', close, { once: true });
   try {
@@ -549,8 +568,23 @@ export default function apply(ctx, config) {
       try { fs.appendFileSync(path.join(MEM_DIR, 'log.jsonl'), JSON.stringify({ ts: new Date().toISOString(), op, by: 'plugin:lm-memory', ...data }) + '\n'); } catch {}
     });
     if (state.degraded) log(`remote_policy_degraded: ${state.error}`); // fail-closed 可见性（远程一律禁止）
+    // M0-A-R4 (P0-01, I1/I3)：YAML 授权事实源实时重写 —— cordis config 变化 → 宿主重放 apply →
+    // remote-policy.json 更新 → 长驻子进程每次判定实时读取确认（env 快照通道已废除）。
+    // 用原始 config（未经 settings 接管），接管语义由子进程 resolveRuntimePolicy 与插件侧同一契约执行。
+    // 写失败留痕（I3 边界：事实源新鲜度=最近一次成功 apply，插件日志/审计可见）。
+    const sourceWrite = writeConfigSource(MEM_DIR, config ?? {});
+    if (!sourceWrite.ok) log(`remote_policy_source_write_failed: ${sourceWrite.error}`);
     if (!legacyCapture || legacyCapture.dir !== MEM_DIR) legacyCapture = captureStore(MEM_DIR);
     config = mergeConfig(config ?? {}, state);
+    // M0-A-R4 (P1-05, 不变量 I7)：settings 损坏且项目作用域无法确认（YAML 未显式 projectMemory:true）
+    // → 进入 restricted 受限状态：不回退 legacy 全局库读写（不启动全局服务/采集/热流），
+    // 仅保留设置页桥（用户可见状态 + 修复入口）。YAML 显式项目模式不受影响（作用域可确认）。
+    if (state.degraded && config.projectMemory !== true) {
+      log(`remote_policy_restricted: ${state.error}`);
+      try { fs.appendFileSync(path.join(MEM_DIR, 'log.jsonl'), JSON.stringify({ ts: new Date().toISOString(), op: 'remote_policy_restricted', by: 'plugin:lm-memory', reason: String(state.error).slice(0, 160) }) + '\n'); } catch {}
+      registerSettingsApi(ctx, state, { restricted: true });
+      return;
+    }
     registerSettingsApi(ctx, state);
     if (config?.projectMemory === true) {
       // No legacy startup service, capture, global deltas or Viewer in scoped mode.

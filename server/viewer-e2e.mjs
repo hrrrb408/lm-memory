@@ -91,7 +91,7 @@ try {
 }
 
 // ---- M0-A（E3/E4 + T1/T5）：viewer 冲突复核/画像的分路径显式授权门 ----
-// 未授权（settings.json 无 remoteAuthorizations、无 LM_REMOTE_PATHS 正向通道、未禁远的手动启动）→
+// 未授权（settings.json 无 remoteAuthorizations、事实源无授权、未禁远的手动启动；历史 env 不消费）→
 // GET /api/conflicts 只回规则候选（verdict 全 null），POST /api/profile/refresh 降级为空画像，零外呼。
 // 带 LM_REMOTE_ALLOWED=1 历史 env 残留同样不外呼（viewer 不消费该变量——T5 撤销语义）。
 // 本块仅在 M0-A 之后安全：旧版 viewer 会用本机真实凭据直连外网模型。
@@ -110,7 +110,7 @@ try {
   dbw.close();
   const port = 19400 + (process.pid % 400);
   const env = { ...process.env, LM_MEMORY_DIR: dir, LM_REMOTE_ALLOWED: "1" }; // 历史授权 env 残留（T5 负样本）
-  delete env.LM_REMOTE_DISABLED; delete env.LM_REMOTE_PATHS; // 证明门由授权文件/正向通道决定，历史 LM_REMOTE_ALLOWED 不放行
+  delete env.LM_REMOTE_DISABLED; delete env.LM_REMOTE_PATHS; // 证明门由授权文件/事实源决定，历史 env 残留不放行（R4：env 快照通道已废除）
   const vch = spawn(process.execPath, [fileURLToPath(new URL("./viewer.mjs", import.meta.url)), String(port)], { env, stdio: "ignore" });
   try {
     await poll(async () => fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(1000) }), (r) => r.ok, 10000);

@@ -826,29 +826,40 @@ test('M1 当前拒绝 + 历史 env 授权清单在场 → 拒绝（历史 env �
   const dir2 = temp(t, 'lm-gate-m1b-');
   saveSettings(dir2, { allowRemote: false });
   assert.equal(resolveRuntimePolicy(dir2, 'extract', stale).allowed, false, 'settings 在场接管 allowRemote：历史快照不放行');
-  // ③ 对照：settings 正常不存在时同一 env 才承载 YAML 显式授权（撤销真相源=当前配置，非历史复活）
+  // ③ M0-A-R4 (P0-01)：env 快照授权能力已废除 —— settings 正常不存在时历史清单同样不放行（授权必经实时事实源）
   const dirAbsent = temp(t, 'lm-gate-m1c-');
-  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', stale).allowed, true, '正常不存在：YAML 通道生效（对照）');
-  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', {}).allowed, false, '无通道无授权（默认禁止对照）');
+  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', stale).allowed, false, 'env 快照已废除：settings 不存在时历史清单不放行');
+  assert.equal(resolveRuntimePolicy(dirAbsent, 'extract', {}).allowed, false, '无事实源无授权（默认禁止对照）');
 });
 
 // ---------- M2：当前分路径拒绝 + YAML 允许 → 按 YAML 但仅限该路径 ----------
+// M0-A-R4：载体从 env 快照改为实时事实源 remote-policy.json（插件 apply 实时写入）。
+// 外审 R4 要求：未声明与明确拒绝必须独立测试。
 
-test('M2 settings 分路径拒绝态 + YAML 显式授权 → 按 YAML 放行且仅限该路径', async (t) => {
-  const { saveSettings, resolveRuntimePolicy } = await settings();
+test('M2 settings 分路径拒绝态 + YAML 显式授权（事实源）→ 按 YAML 放行且仅限该路径', async (t) => {
+  const { saveSettings, resolveRuntimePolicy, writeConfigSource } = await settings();
   withGlobalRemote(t);
   const dir = temp(t, 'lm-gate-m2-');
   saveSettings(dir, { allowRemote: false }); // 在场、合法、未声明 remoteAuthorizations → 分路径拒绝态
-  const relay = { LM_REMOTE_PATHS: 'conflictReview' }; // YAML 显式授权 conflictReview（插件代传快照）
-  assert.deepEqual(resolveRuntimePolicy(dir, 'conflictReview', relay),
+  writeConfigSource(dir, { remoteAuthorizations: { conflictReview: { enabled: true } } }); // YAML 显式授权（apply 实时写入）
+  assert.deepEqual(resolveRuntimePolicy(dir, 'conflictReview', {}),
     { allowed: true, grantedBy: 'explicit-config', reason: 'authorized' }, 'YAML 授权按路径生效');
-  assert.equal(resolveRuntimePolicy(dir, 'extract', relay).allowed, false, 'settings 接管 allowRemote：YAML allowRemote 不穿透');
-  assert.equal(resolveRuntimePolicy(dir, 'profile', relay).allowed, false, 'YAML 未列路径不牵连');
-  assert.equal(resolveRuntimePolicy(dir, 'embed', relay).allowed, false);
-  assert.equal(resolveRuntimePolicy(dir, 'dream', relay).allowed, false);
+  assert.equal(resolveRuntimePolicy(dir, 'extract', {}).allowed, false, 'settings 接管 allowRemote：YAML allowRemote 不穿透');
+  assert.equal(resolveRuntimePolicy(dir, 'profile', {}).allowed, false, 'YAML 未列路径不牵连');
+  assert.equal(resolveRuntimePolicy(dir, 'embed', {}).allowed, false);
+  assert.equal(resolveRuntimePolicy(dir, 'dream', {}).allowed, false);
   // settings 显式声明 remoteAuthorizations（空对象=显式接管）→ YAML 通道彻底失效（声明即接管）
   saveSettings(dir, { remoteAuthorizations: {} });
-  assert.equal(resolveRuntimePolicy(dir, 'conflictReview', relay).allowed, false, '分路径显式接管后 YAML 快照失效');
+  assert.equal(resolveRuntimePolicy(dir, 'conflictReview', {}).allowed, false, '分路径显式接管后 YAML 失效');
+  // 外审 R4（独立断言）：settings 显式 enabled:false = 明确拒绝，压倒 YAML 同路径允许（≠未声明沿用）
+  saveSettings(dir, { remoteAuthorizations: { profile: { enabled: false } } });
+  writeConfigSource(dir, { remoteAuthorizations: { profile: { enabled: true }, conflictReview: { enabled: true } } });
+  assert.equal(resolveRuntimePolicy(dir, 'profile', {}).allowed, false, 'settings 明确拒绝压倒 YAML 允许（独立于未声明沿用）');
+  assert.equal(resolveRuntimePolicy(dir, 'conflictReview', {}).allowed, false, 'settings 显式接管（非空声明）为块级接管：全部路径由 settings 裁决');
+  // 对照（resolveRemotePolicy 层防御）：绕过接管合并直接传原始 YAML config 时，state 明确拒绝同样压倒 config 允许
+  const { resolveRemotePolicy, readSettings } = await settings();
+  assert.equal(resolveRemotePolicy({ remoteAuthorizations: { profile: { enabled: true } } }, readSettings(dir), 'profile').allowed, false,
+    '判定入口层：state 明确拒绝优先于 config 允许（防接管语义被绕过）');
 });
 
 // ---------- M3（P0-02）：任意配置异常 + 历史路径允许 → 拒绝 ----------
@@ -1196,14 +1207,18 @@ test('M9 conflictReview 已授权：GET /api/conflicts 零外呼零复核；远�
 
 test('M10 凭据-端点绑定：不匹配组合拒绝；loopback/声明例外明确', async (t) => {
   const { PROVIDER_MAP, resolveJobKeyEnv, resolveEndpointBinding, isLoopbackBaseURL } = await import('../server/llm-providers.mjs');
-  // 单元矩阵
+  // 单元矩阵（M0-A-R4 P1-04：声明以当前可信配置 configLlm 为准；job 内声明不再构成授权）
+  const declared = (baseURL, apiKeyEnv) => ({ allowCustomEndpoint: true, baseURL, apiKeyEnv });
   assert.equal(resolveEndpointBinding({ baseURL: PROVIDER_MAP['zai-coding-cn'].baseURL, apiKeyEnv: 'ZAI_CODING_CN_API_KEY' }).ok, true, '可信绑定');
   assert.equal(resolveEndpointBinding({ baseURL: PROVIDER_MAP['zai-coding-cn'].baseURL, apiKeyEnv: 'DEEPSEEK_API_KEY' }).ok, false, '可信端点 + 不匹配凭据 → 拒绝');
   assert.equal(resolveEndpointBinding({ baseURL: 'https://evil.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY' }).ok, false, 'M10 核心：可信凭据 → 非绑定端点');
-  assert.equal(resolveEndpointBinding({ baseURL: 'https://evil.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY', allowCustomEndpoint: true }).ok, false, '声明也不得把可信凭据导向非绑定端点');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://evil.example/v1', apiKeyEnv: 'ZAI_CODING_CN_API_KEY', configLlm: declared('https://evil.example/v1') }).ok, false, '声明也不得把可信凭据导向非绑定端点');
   assert.equal(resolveEndpointBinding({ baseURL: 'http://127.0.0.1:9/v1', apiKeyEnv: 'LM_TEST_KEY' }).binding, 'loopback', 'loopback 测试例外（端点显式出现在 job/env）');
-  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY', allowCustomEndpoint: true }).binding, 'declared-custom', '显式声明自定义端点 + 自定义凭据');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY', configLlm: declared('https://gw.corp.example/v1', 'LM_CUSTOM_KEY') }).binding, 'declared-custom', '当前可信配置声明的自定义端点 + 自定义凭据');
   assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY' }).ok, false, '未声明自定义端点拒绝');
+  assert.equal(resolveEndpointBinding({ baseURL: 'https://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY', configLlm: { allowCustomEndpoint: true } }).ok, false, 'P1-04：声明 allowCustomEndpoint 但未声明该 baseURL → 拒绝（job 不得自行选端点）');
+  assert.equal(resolveEndpointBinding({ baseURL: 'http://gw.corp.example/v1', apiKeyEnv: 'LM_CUSTOM_KEY', configLlm: declared('http://gw.corp.example/v1', 'LM_CUSTOM_KEY') }).ok, false, 'P1-04：非 loopback 自定义端点默认 HTTPS（http 声明拒绝）');
+  assert.equal(resolveEndpointBinding({ baseURL: 'not a url', apiKeyEnv: 'LM_X' }).reason, 'endpoint-url-invalid', 'P1-04：标准 URL 解析，非法端点拒绝');
   assert.equal(isLoopbackBaseURL('http://localhost:3000/v1'), true);
   assert.equal(isLoopbackBaseURL('http://[::1]:9/v1'), true);
   assert.equal(isLoopbackBaseURL('https://127.0.0.1.evil.example/v1'), false, 'loopback 前缀域不误判');

@@ -66,11 +66,14 @@ test("an unavailable node:sqlite in Host does not prevent startup registration u
 
 test("a shim failure leaves MCP unpublished and does not skip capture hooks", (t) => {
   const dir = tempDir(t);
-  const invalid = path.join(dir, "file-not-directory");
-  fs.writeFileSync(invalid, "");
+  // M0-A-R4 (P1-05)：库目录本身不可用（memoryDir=文件）→ settings degraded → restricted（不注册 hooks），
+  // 那不再属于「shim 失败」场景。本测试改用健康库目录 + bin/ 被文件占用（mkdir ENOTDIR）破坏 shim，
+  // 与 restricted 正交地验证：shim 写失败仅不发布 MCP，不跳过 capture hooks。
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "bin"), "");
   const hooks = [];
   const services = [];
-  apply({ on: (name) => hooks.push(name), provide: (name) => services.push(name) }, { memoryDir: invalid });
+  apply({ on: (name) => hooks.push(name), provide: (name) => services.push(name) }, { memoryDir: dir });
   assert.ok(hooks.includes("agent/pre-step"));
   assert.deepEqual(services, []);
 });

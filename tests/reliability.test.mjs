@@ -121,10 +121,12 @@ test('reclaimed helper cannot publish candidates with a stale owner',async()=>{
  const mock=http.createServer((req,res)=>{req.resume();req.on('end',()=>res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'[{"kind":"fact","content":"stale worker fact"}]'}}]})));});
  await new Promise(r=>mock.listen(0,'127.0.0.1',r));
  try {
+  const { writeConfigSource } = await import('../plugin/lib/settings.mjs');
+  writeConfigSource(f.dir, { allowRemote: true }); // M0-A-R4：settings 缺失态经实时事实源承载 YAML 授权（env 快照通道已废除）
   f.db.prepare("INSERT INTO extract_jobs(session_id,revision,status,owner,updated_at) VALUES ('lease','rev','running','new-owner',?)").run(new Date().toISOString());
   const job=path.join(f.dir,'job.json');
   fs.writeFileSync(job,JSON.stringify({sessionId:'lease',rev:'rev',date:'2026-11-17',texts:['合成输入甲','合成输入乙'],llm:{model:'fake',baseURL:'http://127.0.0.1:'+mock.address().port,apiKeyEnv:'LM_LEASE_TEST_KEY'}}));
-  const child=spawn(process.execPath,['plugin/lib/extract-helper.mjs',job],{env:{...process.env,LM_MEMORY_DIR:f.dir,LM_LEASE_TEST_KEY:'synthetic',LM_JOB_OWNER:'old-owner',LM_REMOTE_PATHS:'extract'},stdio:'ignore'}); // M0-A-R3：显式授权通道（聚焦租约语义；settings 缺失态生效）
+  const child=spawn(process.execPath,['plugin/lib/extract-helper.mjs',job],{env:{...process.env,LM_MEMORY_DIR:f.dir,LM_LEASE_TEST_KEY:'synthetic',LM_JOB_OWNER:'old-owner'},stdio:'ignore'}); // 授权由事实源承载（聚焦租约语义）
   const code=await new Promise((r,j)=>{child.on('exit',r);child.on('error',j)});
   assert.equal(code,1);assert.equal(fs.existsSync(path.join(f.dir,'pending-memories.jsonl')),false);
   assert.equal(fs.existsSync(job),true);

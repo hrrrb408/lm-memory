@@ -27,10 +27,10 @@ async function call(name, args) {
     await mcp.connect(new StdioClientTransport({
       command: process.execPath, args: [SERVER],
       // M0-A (R2-3/T1)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
-      // extract 路径授权实时判定（settings.json × LM_REMOTE_PATHS）；未授权 → server 子进程被禁远。
-      // M0-A-R3：转发 LM_REMOTE_PATHS 正向通道（仅在 server 侧 settings.json 正常不存在时承载 YAML 授权；
-      // settings 在场/异常时该通道绝不开启任何路径——两个 server 实例判定契约一致）。
-      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", forward: ["LM_REMOTE_PATHS"], set: { LM_MEMORY_DIR: MEM_DIR } }),
+      // extract 路径授权实时判定（settings.json × 事实源 remote-policy.json）；未授权 → server 子进程被禁远。
+      // M0-A-R4 (P0-01, I1)：正向通道 = LM_POLICY_SOURCE（YAML 授权事实源的位置，非授权内容），
+      // 子进程每次判定实时读取；LM_REMOTE_PATHS 快照通道已废除（不注入不消费）。
+      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", forward: ["LM_POLICY_SOURCE"], set: { LM_MEMORY_DIR: MEM_DIR } }),
     }));
   }
   try {
@@ -43,14 +43,14 @@ const ro = () => new DatabaseSync(DB_PATH, { readOnly: true });
 const rw = () => { const d = new DatabaseSync(DB_PATH); d.exec("PRAGMA busy_timeout=5000;"); return d; };
 // M0-A (R1-2/E3/E4 + T1/T5, ADR-0001)：viewer 远程处理分路径授权门 ——
 // LM_REMOTE_DISABLED 是最外层刹车；「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，
-// 旧版即恢复外发）。授权事实源 = settings.json（实时读，撤销即时生效）；LM_REMOTE_PATHS 正向通道仅在
-// settings.json 正常不存在时承载 YAML 显式授权（M0-A-R3 降级语义，见 settings.mjs resolveRuntimePolicy）。
-// 不消费历史 LM_REMOTE_ALLOWED——env 残留不构成放行（T5：不得仅凭历史 env 继承失效授权）。
+// 旧版即恢复外发）。授权事实源 = settings.json × remote-policy.json（实时读，撤销即时生效）；
+// LM_REMOTE_PATHS env 快照通道已废除（M0-A-R4 P0-01），历史 env 残留不构成放行（T5/I1）。
 // profile 与 conflictReview 是两条独立路径：Viewer 显式触发 ≠授权——必须对应路径显式 enabled 才外呼（T1 六条第 6 条）。
 // M0-A-R3（需求6）：GET /api/conflicts 永不触发远程复核（即使已授予 conflictReview）——远程复核只走显式 POST。
 const remoteAuthorized = (path) => resolveRuntimePolicy(MEM_DIR, path).allowed;
 // M0-A (R2-1/2)：ZAI_KEY 去 ~/.dsh/.credentials.yaml 直读 —— 凭据仅 env 来源（未声明来源 = 无凭据 = 不外呼）。
-// M0-A-R3（需求8）：凭据-端点绑定 —— ZAI 凭据只发往其绑定端点（端点硬编码 = 可信表内绑定，构造上成立）。
+// M0-A-R3（需求8）+ R4（P1-04）：凭据-端点绑定 —— ZAI 凭据只发往其绑定端点（端点硬编码 = 可信表内绑定，
+// 构造上成立）；fetch redirect:'error' —— 可信端点不应重定向，任何重定向都是异常：不跟随、凭据不外泄。
 const ZAI_KEY = () => process.env.ZAI_CODING_CN_API_KEY;
 async function llm(prompt, path) {
   for (let i = 0; i < 2; i++) {
@@ -61,6 +61,7 @@ async function llm(prompt, path) {
       const r = await fetch("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: prompt }], max_tokens: 8000, temperature: 0.2 }),
+        redirect: "error", // P1-04（I6）：重定向不得绕过凭据-端点绑定——硬编码可信端点，重定向即失败
       });
       const t = (await r.json()).choices?.[0]?.message?.content ?? "";
       if (t) return t;
