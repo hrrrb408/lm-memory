@@ -1,5 +1,6 @@
 // m0b-ba-transactions.test.mjs — M0-B B-A 验收测试（设计 v1.1 §6.1；分支 m0-b，基线 41da7da + 红灯 4b2170c）。
 // 绑定：B-A 用例随整改 commit 5083a0b 入库（T7 commit 绑定两段式，最终 hash 见 git log -- tests/m0b-ba-transactions.test.mjs）。
+// 绑定：B-A 定向整改批（外审 2026-12-03 裁决）随整改 commit a083566 入库（P0/R-7/R-6/IB-6 新增用例随该 commit）。
 // 覆盖：B1（RED-01 转绿：跨进程 wake×forget 不复活）/ B2（D-04 转绿：sleep 不休眠刚置顶记忆）/
 // B3（tombstone unpin 拒绝）/ B4（三处 BEGIN IMMEDIATE 行为级：锁窗口不静默丢轮）/
 // B5（状态机 CAS 表枚举）/ B6（feedback changes=0 可区分）/ B7（expected_version 提供即校验）/
