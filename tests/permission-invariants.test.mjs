@@ -6,6 +6,7 @@
 // 绑定：分支 m0-a，R5 四审定向整改批（基线 29347ef；R5 用例随整改 commit 3a9b00d 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 // 绑定：分支 m0-a，R6 五审定向收尾批（基线 21f79a9；R6 用例随整改 commit eeb4dfe 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 // 绑定：分支 m0-a，R7 六审复验整改批（基线 448784c；R7 用例随整改 commit f6f0457 入库，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
+// 绑定：分支 m0-a，R8 最终发布门禁批（基线 659bd90；R8 用例随整改 commit 2936003 入库：meta 三态裁决 G1/G2/G3 + B1b stub 归因增强，最终 hash 见 git log -- tests/permission-invariants.test.mjs）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
