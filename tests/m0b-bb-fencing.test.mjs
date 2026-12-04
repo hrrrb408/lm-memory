@@ -1,6 +1,7 @@
 // m0b-bb-fencing.test.mjs — M0-B B-B 验收测试（Worker epoch fencing；设计 v1.1 §2/§6.2；分支 m0-b，前基线 7b89840）。
 // 外审裁决点名七场景：真实并发接管+确定性屏障（旧 Worker 校验后暂停→新接管→旧迟到提交）、旧候选不污染新代次、
 // 旧回执不完成新任务、旧 Worker 不覆盖新回执、同 eid 新代次合法候选不受旧代次拒绝影响、缺失账本/非法 eids 拒绝结算。
+// 绑定：B-B 用例随整改 commit 6b28ab6 入库（T7 两段式；最终 hash 见 git log -- tests/m0b-bb-fencing.test.mjs）。
 // 红灯对照：tests/m0b-concurrency-red.test.mjs 的 RED-05/RED-06 在新协议下 fixture 形态不可达（fail = 旧缺陷形态消除，
 // 等价转绿场景由本文件 RED05-EQ/RED06-EQ 承载——真实接管经代次推进（epoch 0→1）重演）。
 import assert from 'node:assert/strict';
