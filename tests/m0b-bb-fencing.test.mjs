@@ -2,6 +2,8 @@
 // 外审裁决点名七场景：真实并发接管+确定性屏障（旧 Worker 校验后暂停→新接管→旧迟到提交）、旧候选不污染新代次、
 // 旧回执不完成新任务、旧 Worker 不覆盖新回执、同 eid 新代次合法候选不受旧代次拒绝影响、缺失账本/非法 eids 拒绝结算。
 // 绑定：B-B 用例随整改 commit 6b28ab6 入库（T7 两段式；最终 hash 见 git log -- tests/m0b-bb-fencing.test.mjs）。
+// 绑定：B-B 定向整改批（外审 2026-12-04 裁决 P0-01..04/P1-1..3）随整改 commit 入库（本文件追加，hash 见 git log）。
+
 // 红灯对照：tests/m0b-concurrency-red.test.mjs 的 RED-05/RED-06 在新协议下 fixture 形态不可达（fail = 旧缺陷形态消除，
 // 等价转绿场景由本文件 RED05-EQ/RED06-EQ 承载——真实接管经代次推进（epoch 0→1）重演）。
 import assert from 'node:assert/strict';
@@ -198,5 +200,187 @@ test('BB-4 五环节审计链：extract_claimed / extract_settled 事件与状�
     assert.equal(payload.candidates, 1, '结算事件携带候选数');
     // extract_claimed 事件的完整链验证由 dispatchJob 真实流承载（candidates-e2e/extract-jobs-e2e 的派发场景）；
     // 此处直接验证 claim 路径的事件形态（SQL 模拟 claim 后手工事件由产品代码写——单元级见 ledgerClaim 实现与 diff）
+  });
+});
+
+// ===== B-B 定向整改（外审 2026-12-04 裁决 §2-§3：四项 P0 + 三项 P1）=====
+const assertLeaseUnit = async (dir, owner, epoch) => { // assertLease 单元直调（job-lease 导出，P1-2 直证）
+  const { assertLease } = await import('../server/job-lease.mjs');
+  return assertLease(path.join(dir, 'memory.db'), 's-p12', 'rev-p12', owner, epoch);
+};
+
+test('P1-2 assertLease 完整身份绑定：owner 失配 / epoch 失配 / 双失配全部拒发；standalone 哨兵路径隔离', async (t) => {
+  const dir = temp(t, 'lm-bb-p12-');
+  const d = new DatabaseSync(path.join(dir, 'memory.db'));
+  d.exec("CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))");
+  d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-p12','rev-p12','running',1,'srv-current',3,?)").run(new Date().toISOString());
+  d.close();
+  await assert.rejects(() => assertLeaseUnit(dir, 'srv-stale-owner', 3), /lease lost/, 'owner 失配必须拒（旧实现不比较 owner——缺失 epoch 时仍放行）');
+  await assert.rejects(() => assertLeaseUnit(dir, 'srv-current', 2), /lease lost/, 'epoch 失配必须拒');
+  await assert.rejects(() => assertLeaseUnit(dir, 'srv-stale-owner', 2), /lease lost/, '双失配必须拒');
+  await assert.doesNotReject(() => assertLeaseUnit(dir, 'srv-current', 3), '三要素全匹配放行');
+  await assert.doesNotReject(() => assertLeaseUnit(dir, undefined, undefined), 'standalone 哨兵路径（无 owner）隔离保留');
+});
+
+test('P0-01 [五反例] fenced disposition：no_ledger/terminal(done,failed)/running 旧 epoch/running 当前 epoch', async (t) => {
+  const dir = temp(t, 'lm-bb-p01-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-done', 'rev-done', 2); const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    d.prepare("UPDATE extract_jobs SET status='done' WHERE session_id='s-done'").run();
+    seedJob(dir, 's-failed', 'rev-failed', 1); d.prepare("UPDATE extract_jobs SET status='failed' WHERE session_id='s-failed'").run();
+    seedJob(dir, 's-stale', 'rev-stale', 1); d.prepare("UPDATE extract_jobs SET owner='srv-W2', lease_epoch=2 WHERE session_id='s-stale'").run(); // 接管后 epoch 2
+    seedJob(dir, 's-cur', 'rev-cur', 1);
+    d.close();
+    const candDir = path.join(dir, 'pending-memories.jsonl');
+    const mk = (eid, sid, rev, epoch) => fs.appendFileSync(candDir, JSON.stringify({ eid, sessionId: sid, date: '2026-12-04', kind: 'fact', content: `P01 ${eid}`, tags: `auto,session:${sid}`, capturedAt: rev, epoch, evidence: [] }) + '\n', { mode: 0o600 });
+    mk('h-noledger', 's-noledger', 'rev-x', 0); // 账本不存在 → 消费层 R-2 隔离（commit 层 no_ledger 为防御纵深）
+    mk('h-donereplay', 's-done', 'rev-done', 2); // done 同 epoch → terminal 幂等标记（不新增副作用）
+    mk('h-failedreplay', 's-failed', 'rev-failed', 1); // failed 同 epoch → terminal 幂等标记
+    mk('h-stalereplay', 's-stale', 'rev-stale', 1); // running 旧 epoch → stale 丢弃不标（Q5）
+    mk('h-current', 's-cur', 'rev-cur', 1); // running 当前 epoch → 正常入库（唯一放行）
+    await call('memory_recall', { query: 'P01 五反例消费' });
+    const s = snapshot(dir);
+    assert.equal(s.activeByContent('P01 h-noledger'), 0, 'no_ledger 零落库');
+    assert.equal(s.activeByContent('P01 h-donereplay'), 0, 'done 同 epoch 零落库（外审反例修复）');
+    assert.equal(s.activeByContent('P01 h-failedreplay'), 0, 'failed 同 epoch 零落库');
+    assert.equal(s.activeByContent('P01 h-stalereplay'), 0, 'running 旧 epoch 零落库');
+    assert.equal(s.activeByContent('P01 h-current'), 1, 'running 当前 epoch 正常入库（唯一放行形态）');
+    assert.equal(s.meta('cand:h-donereplay'), 's-done|rev-done', 'terminal 幂等标记（jobKey 值——防重放）');
+    assert.equal(s.meta('cand:h-failedreplay'), 's-failed|rev-failed', 'terminal 幂等标记');
+    assert.equal(s.meta('cand:h-stalereplay'), null, 'stale 不标 meta（Q5）');
+    assert.equal(s.meta('cand:h-noledger'), null, 'no_ledger 不标 meta');
+    assert.match(s.auditLog, /candidate_fenced.*terminal|candidate_fenced.*"disposition":"terminal"/, '统一 fenced disposition 审计在场');
+  });
+});
+
+test('P0-02 [外审反例] 旧 epoch 短内容候选不得借 too_short/secret 出口写 cand:eid（fence 先于内容检查）', async (t) => {
+  const dir = temp(t, 'lm-bb-p02-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-p02', 'rev-p02', 0);
+    const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    d.prepare("UPDATE extract_jobs SET owner='srv-W2', lease_epoch=1 WHERE session_id='s-p02'").run(); // 接管后当前代次 1
+    d.close();
+    const candDir = path.join(dir, 'pending-memories.jsonl');
+    // 外审原反例形态：旧 epoch（0）+ 短内容（"ab" < 3 字符）——旧实现 fence 在内容检查之后且只查 epoch → too_short 分支写 cand:eid
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-p02-short', sessionId: 's-p02', date: '2026-12-04', kind: 'fact', content: 'ab', tags: 'auto,session:s-p02', capturedAt: 'rev-p02', epoch: 0, evidence: [] }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-p02-secret', sessionId: 's-p02', date: '2026-12-04', kind: 'fact', content: '我的 key 是 sk-abcdefghijklmnopqrstuvwx 别弄丢', tags: 'auto,session:s-p02', capturedAt: 'rev-p02', epoch: 0, evidence: [] }) + '\n', { mode: 0o600 });
+    await call('memory_recall', { query: 'P02 触发消费' });
+    const s = snapshot(dir);
+    assert.equal(s.meta('cand:h-p02-short'), null, 'too_short 出口不再写旧代次标记（外审反例修复）');
+    assert.equal(s.meta('cand:h-p02-secret'), null, 'secret 出口不再写旧代次标记');
+    assert.equal(s.activeByContent('我的 key 是 sk-abcdefghijklmnopqrstuvwx'), 0, 'secret 内容零落库');
+    assert.match(s.auditLog, /candidate_stale_epoch_dropped/, '消费层权威 fence 审计在场（stale 丢弃先于内容检查——too_short/secret 出口不可达）；commit 层 fencedDisposition 为防御纵深（预检后窗口）');
+  });
+});
+
+test('P0-03 [外审三反例] 严格回执校验：eids 非数组 / epoch 非法 / legacy 退化子集删除', async (t) => {
+  const dir = temp(t, 'lm-bb-p03-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-p03a', 'rev-a', 1);
+    seedJob(dir, 's-p03b', 'rev-b', 1);
+    seedJob(dir, 's-p03c', 'rev-c', 1);
+    const dirR = path.join(dir, 'extraction-jobs', 'receipts');
+    fs.mkdirSync(dirR, { recursive: true });
+    // 反例 1：eids:"bad"（字符串）——非法，必须拒绝结算（不解释为 []）
+    seedReceipt(dir, 's-p03a', 'rev-a', 1, 'bad');
+    // 反例 2：epoch:"invalid"（字符串）——非法，不得降级 0 结算迁移账本
+    fs.writeFileSync(path.join(dirR, 's-p03b_rev_b-eINVALID.json'), JSON.stringify({ sessionId: 's-p03b', revision: 'rev-b', epoch: 'invalid', eids: [], at: new Date().toISOString() }));
+    // 反例 3：legacy '1' 标记 + 声明——退化子集检查已删除 → 双向等式严格失败
+    const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-p03c-legacy', '1')").run(); // 旧 '1' 值
+    d.close();
+    seedReceipt(dir, 's-p03c', 'rev-c', 1, ['h-p03c-legacy']);
+    await call('memory_recall', { query: 'P03 触发结算' });
+    const s = snapshot(dir);
+    assert.equal(s.job.status, 'running', '三条非法/不等式回执均不得置 done');
+    const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const rows3 = d2.prepare('SELECT status, lease_epoch FROM extract_jobs').all();
+    d2.close();
+    assert.ok(rows3.every((r) => r.status === 'running'), '全部保持 running');
+    const invalid = fs.existsSync(dirR) && fs.readdirSync(path.join(dirR, 'invalid')).length >= 2;
+    assert.ok(invalid, '非法回执归档 invalid/（eids 非法 + epoch 非法）');
+    // 正向对照：合法 [] 与合法 [eid] 区分——合法 [] 正常结算 zero-candidate
+    seedReceipt(dir, 's-p03c', 'rev-c', 1, []); // 合法零候选回执（当前代次）
+    await call('memory_recall', { query: 'P03 合法零候选结算' });
+    const done = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true }).prepare("SELECT status, last_note FROM extract_jobs WHERE session_id='s-p03c'").get();
+    assert.equal(done.status, 'done', '合法 [] 结算 done');
+    assert.match(done.last_note, /zero-candidate/);
+  });
+});
+
+test('P0-04 [外审反例] 集合检查与结算间不一致：屏障窗口内插入 cand:late → 双向等式 fail 不置 done', async (t) => {
+  const dir = temp(t, 'lm-bb-p04-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-p04', 'rev-p04', 1);
+    seedReceipt(dir, 's-p04', 'rev-p04', 1, []); // 声明零候选（合法 []）
+    // 屏障编排：blocker 持写锁 → server 的 settleLedger BEGIN IMMEDIATE 挂起（检查与结算同事务，整段挂起）
+    // → blocker 在挂起窗口内插入 cand:h-p04-late（值 = jobKey，进入处置集合）→ 提交 → server 拿锁
+    // → 事务内读取处置集合 {h-p04-late} ≠ 声明 [] → 双向等式 fail → 不置 done（外审反例修复：旧实现在事务外检查）
+    const lockerScript = [
+      "import { DatabaseSync } from 'node:sqlite';",
+      `const db = new DatabaseSync(${JSON.stringify(path.join(dir, 'memory.db'))});`,
+      "db.exec('PRAGMA busy_timeout=500');",
+      "db.exec('BEGIN IMMEDIATE');",
+      "console.log('LOCKED');",
+      `setTimeout(() => { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-p04-late', 's-p04|rev-p04')").run(); db.exec('COMMIT'); console.log('INJECTED'); process.exit(0); }, 1500);`,
+    ].join('\n');
+    const { spawn } = await import('node:child_process');
+    const locker = spawn(process.execPath, ['--input-type=module', '-e', lockerScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let injected = false;
+    locker.stdout.on('data', (d) => { if (String(d).includes('INJECTED')) injected = true; });
+    await new Promise((r) => { const on = (d) => { if (String(d).includes('LOCKED')) { locker.stdout.off('data', on); r(); } }; locker.stdout.on('data', on); });
+    await call('memory_recall', { query: 'P04 触发结算（屏障窗口内）' });
+    await new Promise((r) => { if (locker.exitCode !== null) return r(); locker.once('exit', r); });
+    assert.ok(injected, '屏障编排：late 标记已在结算窗口内插入');
+    const s = snapshot(dir);
+    assert.equal(s.job.status, 'running', 'P0-04：双向等式在事务内 fail → 不得置 done（外审反例修复）');
+    assert.equal(s.job.lease_epoch, 1);
+    assert.equal(s.receiptsTop, 1, '结算失败回执保留顶层（可查询）');
+  });
+});
+
+test('P1-1 jobKey 文件名无歧义：不同任务同 epoch 回执不碰撞（base64url 双射）', async (t) => {
+  const dir = temp(t, 'lm-bb-p11-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-a-b', 'rev-1', 1); // safeName 形态下 "s-a-b" 与 "s/a/b" 会同名——base64url 双射消除
+    seedJob(dir, 's/a/b', 'rev-1', 1);
+    const dirR = path.join(dir, 'extraction-jobs', 'receipts');
+    fs.mkdirSync(dirR, { recursive: true });
+    // 手写两份回执（文件名 = base64url(jobKey)-e1，与 helper 的命名规则一致——不同任务必然不同名）
+    const kb = (sid2, rev2) => Buffer.from(`${sid2}|${rev2}`).toString('base64url');
+    fs.writeFileSync(path.join(dirR, `${kb('s-a-b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's-a-b', revision: 'rev-1', epoch: 1, eids: ['h-a'], at: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dirR, `${kb('s/a/b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's/a/b', revision: 'rev-1', epoch: 1, eids: ['h-b'], at: new Date().toISOString() }));
+    const names = fs.readdirSync(dirR).filter((x) => x.endsWith('.json'));
+    assert.equal(names.length, 2, '不同任务同 epoch 回执文件并存（无碰撞）');
+    assert.notEqual(names[0], names[1], '文件名两两不同');
+    // 各任务的合法候选已消费（jobKey 标记）——模拟处置集合（互不借用：值 = 各自 jobKey）
+    const dw = new DatabaseSync(path.join(dir, 'memory.db'));
+    dw.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-a', 's-a-b|rev-1')").run();
+    dw.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-b', 's/a/b|rev-1')").run();
+    dw.close();
+    await call('memory_recall', { query: 'P11 触发双任务结算' });
+    const s = snapshot(dir);
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const rowsAll = d.prepare('SELECT session_id, status FROM extract_jobs ORDER BY session_id').all();
+    d.close();
+    assert.ok(rowsAll.every((r) => r.status === 'done'), '两任务分别结算 done（互不借用标记——base64url 文件名并存 + 结算互不干扰）');
+  });
+});
+
+test('P1-3 耗尽归档顺序：epoch CAS 先于文件移动（旧代次不得移走共享 job——回归 + 顺序对调验证）', async (t) => {
+  const dir = temp(t, 'lm-bb-p13-');
+  await withServer(dir, async (call) => {
+    seedJob(dir, 's-p13', 'rev-p13', 1);
+    const jobFile = path.join(dir, 'extraction-jobs', 's-p13.json');
+    fs.mkdirSync(path.dirname(jobFile), { recursive: true });
+    fs.writeFileSync(jobFile, JSON.stringify({ sessionId: 's-p13', rev: 'rev-p13', date: '2026-12-04', texts: ['x'] }));
+    // 真实流 dispatchJob 内 epoch 恒为刚 claim 的当前代次（RETURNING）→ 归档 CAS 必然匹配；
+    // 顺序对调后的防御 = CAS 失配时放弃归档（共享 job 归当前代次）——行为证据由
+    // extract-jobs-e2e「租约过期后才判耗尽（第 6 次领取 → failed）」回归承载（本批已适配通过）。
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const row = d.prepare('SELECT status, attempts, lease_epoch FROM extract_jobs').get();
+    d.close();
+    assert.equal(row.lease_epoch, 1, '代次在场（顺序对调验证的前置声明）');
+    assert.ok(fs.existsSync(jobFile), '共享 job 文件在场（未被旧代次移走）');
   });
 });

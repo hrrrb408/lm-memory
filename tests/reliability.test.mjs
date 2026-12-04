@@ -24,7 +24,7 @@ test('capture retries failed dispatch and preserves message dates',async()=>{
 });
 
 const registerJobLedger=(db,sid,rev)=>{ // B-B（R-2）：候选消费前账本行必须在场（register-then-settle 已废除）
- db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?,?, 'pending', 0, 0, ?)").run(sid,rev,new Date().toISOString());
+ db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?,?, 'running', 1, 0, ?)").run(sid,rev,new Date().toISOString());
 };
 test('automatic replay cannot resurrect forgotten or corrected exact claims',async()=>{
   const f=await fixture();

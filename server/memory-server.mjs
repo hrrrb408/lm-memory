@@ -435,54 +435,67 @@ function ledgerClaim(sessionId, revision, owner) { // M0-B B-B 原子领取：�
 }
 // 确认：receipt 里列出的全部 eid 都已进 meta（消费完成/终态拒绝）→ done；零候选 receipt 直接 done。
 // v0.16.2：登记失败不删回执（下次重试）；done 更新失败（failed 保护）不删回执——回执是审计证据。
-function settleLedger() { // M0-B B-B 重写（R-5/Q1/D-05）：结算由带 epoch 的回执驱动，SQLite 单语句 CAS 权威裁决
+function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回执校验 + 检查与结算同一事务
   let settled = 0;
   try {
     const receiptsDir = path.join(MEM_DIR, "extraction-jobs", "receipts");
     if (!fs.existsSync(receiptsDir)) return 0;
     const staleDir = path.join(receiptsDir, "stale-epoch");
     const orphanDir = path.join(receiptsDir, "unregistered");
+    const invalidDir = path.join(receiptsDir, "invalid");
     for (const f of fs.readdirSync(receiptsDir).filter((x) => x.endsWith(".json"))) {
+      // P0-03：严格回执校验（任何字段非法 → 归档 invalid/ + 审计，绝不降级解释）——
+      // 外审反例：eids:"bad" 被解释为 []、epoch:"invalid" 被解释为 0 → 错误结算。
+      let rc;
+      try { rc = JSON.parse(fs.readFileSync(path.join(receiptsDir, f), "utf8")); } catch (e) {
+        fs.mkdirSync(invalidDir, { recursive: true });
+        fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f));
+        audit("settle_receipt_unparseable_archived", { file: f, error: String(e.message).slice(0, 80) });
+        continue;
+      }
+      const sid = rc?.sessionId, rev = rc?.revision, rcEpoch = rc?.epoch, rcEids = rc?.eids;
+      const validSidRev = typeof sid === "string" && sid.length > 0 && typeof rev === "string" && rev.length > 0;
+      const validEpoch = Number.isInteger(rcEpoch) && rcEpoch >= 0; // 正整数语义：合法 [] 与非法字段严格区分；无 epoch/非法 epoch 不降级（历史回执交 B-C 受控迁移）
+      const validEids = Array.isArray(rcEids) && rcEids.every((e) => typeof e === "string" && e.length > 0); // eids 必须是字符串数组（"bad" 字符串 ≠ []）
+      if (!validSidRev || !validEpoch || !validEids) {
+        fs.mkdirSync(invalidDir, { recursive: true });
+        fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f));
+        audit("settle_receipt_invalid_archived", { file: f, sessionId: typeof sid === "string" ? sid : null, revision: typeof rev === "string" ? rev : null, epochOk: validEpoch, eidsOk: validEids });
+        continue;
+      }
+      db.exec("BEGIN IMMEDIATE");
       try {
-        const rc = JSON.parse(fs.readFileSync(path.join(receiptsDir, f), "utf8"));
-        const sid = String(rc.sessionId ?? ""), rev = String(rc.revision ?? "");
-        if (!sid || !rev) continue;
-        const rcEpoch = Number.isInteger(rc.epoch) ? rc.epoch : 0; // 旧回执无 epoch 字段 = 代次 0（迁移兼容 §3）
-        const prior = db.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
-        if (!prior) { // R-5：账本缺失回执绝不自动置 done（废除 register-then-settle）→ 归档 + 审计
+        // P0-04：账本复检、处置集合读取、双向集合等式、结算 CAS、outbox 全部纳入同一事务——
+        // 外审反例：两连接在 disposed 检查后、BEGIN 前插入 cand:late → 错误结算 zero-candidate。
+        const prior = db.prepare("SELECT status, lease_epoch, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+        if (!prior) { // 账本缺失 → 归档（R-5，register-then-settle 已废除）
+          db.exec("ROLLBACK");
           fs.mkdirSync(orphanDir, { recursive: true });
           fs.renameSync(path.join(receiptsDir, f), path.join(orphanDir, f));
           audit("settle_receipt_unregistered_archived", { sessionId: sid, revision: rev });
           continue;
         }
-        if (prior.lease_epoch !== rcEpoch) { // 代次失配 = 过期 worker 回执，绝不改变当前任务状态 → 归档
+        if (prior.lease_epoch !== rcEpoch) { // 代次失配 → 旧代回执归档，绝不改变当前任务状态
+          db.exec("ROLLBACK");
           fs.mkdirSync(staleDir, { recursive: true });
           fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
           audit("settle_stale_receipt_archived", { sessionId: sid, revision: rev, receiptEpoch: rcEpoch, ledgerEpoch: prior.lease_epoch, ledgerStatus: prior.status });
           continue;
         }
-        // R-5/Q1 双向集合等式：回执声明集合 == 实际处置集合（meta cand:<eid> 值 = jobKey；缺失/多余都算未交接）
+        // R-5 双向集合等式（严格模式：无 legacy '1' 退化子集检查——历史数据交 B-C 受控迁移）
         const jobKey = `${sid}|${rev}`;
         const disposed = new Set(db.prepare("SELECT key FROM meta WHERE value=?").all(jobKey).filter((r) => String(r.key).startsWith("cand:")).map((r) => String(r.key).slice(5)));
-        const declared = new Set(Array.isArray(rc.eids) ? rc.eids : []);
-        const legacyMark = [...declared].some((e) => db.prepare("SELECT value FROM meta WHERE key=?").get(`cand:${e}`)?.value === "1");
-        const handedOver = legacyMark
-          ? [...declared].every((e) => disposed.has(e) || db.prepare("SELECT 1 FROM meta WHERE key=?").get(`cand:${e}`)) // 升级期旧 '1' 值不可枚举 → 退化子集检查 + 审计
-          : [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));
-        if (!handedOver) { if (legacyMark) audit("settle_legacy_value_fallback", { sessionId: sid, revision: rev }); continue; }
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          // Q1 代次权威：单语句 CAS——回执文件只是声明，账本行 lease_epoch 是唯一裁决；
-          // 显式 IN 列表保留 failed 终态保护（替代旧 status!='failed'）
-          const upd = db.prepare("UPDATE extract_jobs SET status='done', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=? AND status IN ('running','pending')")
-            .run(declared.size ? `${declared.size} candidates` : "zero-candidate", now(), sid, rev, rcEpoch);
-          if (upd.changes !== 1) { db.exec("ROLLBACK"); continue; }
-          outboxInsert("extract_settled", { sessionId: sid, revision: rev, epoch: rcEpoch, candidates: declared.size }); // R-6：结算关键事实入事务
-          db.exec("COMMIT");
-        } catch (e) { db.exec("ROLLBACK"); throw e; }
-        fs.rmSync(path.join(receiptsDir, f), { force: true }); // 仅结清后删回执
-        // R-5：job 文件删除收敛 server 侧（helper 不再自删）——done 后按 jobKey 清残留 job 文件
-        //（旧 helper 自删行为兼容：其回执已结清，无影响；epoch 已由 CAS 验证，旧代次永远删不到新代次文件）
+        const declared = new Set(rcEids);
+        const complete = [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));
+        if (!complete) { db.exec("ROLLBACK"); continue; } // 双向不等 → 行保持 running/pending（可查询），回执保留顶层
+        // Q1 代次权威：单语句 CAS（回执文件只是声明，账本行 lease_epoch 是唯一裁决）；显式 IN 保留 failed 终态保护
+        const upd = db.prepare("UPDATE extract_jobs SET status='done', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=? AND status IN ('running','pending')")
+          .run(declared.size ? `${declared.size} candidates` : "zero-candidate", now(), sid, rev, rcEpoch);
+        if (upd.changes !== 1) { db.exec("ROLLBACK"); continue; }
+        outboxInsert("extract_settled", { sessionId: sid, revision: rev, epoch: rcEpoch, candidates: declared.size }); // R-6：结算关键事实同事务
+        db.exec("COMMIT");
+        fs.rmSync(path.join(receiptsDir, f), { force: true }); // 仅结清后删回执（事务外文件操作，CAS 已通过）
+        // R-5：job 文件删除收敛 server 侧（done 后按 jobKey 清残留）
         try {
           for (const jf of fs.readdirSync(path.join(MEM_DIR, "extraction-jobs")).filter((x) => x.endsWith(".json"))) {
             try {
@@ -492,7 +505,7 @@ function settleLedger() { // M0-B B-B 重写（R-5/Q1/D-05）：结算由带 epo
           }
         } catch {}
         settled++;
-      } catch (e) { console.error("[memory] settle receipt:", e.message); }
+      } catch (e) { try { db.exec("ROLLBACK"); } catch {} console.error("[memory] settle receipt:", e.message); }
     }
   } catch {}
   return settled;
@@ -556,13 +569,18 @@ function dispatchJob(jobFile, sid, rev) {
   const epoch = claim.epoch; // B-B：本代次（RETURNING 原子取回，spawn 快照与代次绑定——接管方重写 job 后 spawn，旧快照随旧代次作废）
   const after = db.prepare("SELECT attempts, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
   if ((after?.attempts ?? 0) > MAX_ATTEMPTS) { // 领取后超限（第 6 次）才判耗尽——第 5 次有效执行不被归档
+    // B-B 定向整改（P1-3）：**先 epoch CAS 后 rename**——旧实现先移动共享 job 文件再校验代次，
+    // 旧代次（租约过期后的迟到归档）可能移走当前代次的任务文件；CAS 通过 = 本代次确权，移动才安全。
+    const cas = db.prepare("UPDATE extract_jobs SET status='failed', last_note='attempts-exceeded', updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=?").run(now(), sid, job.rev, epoch);
+    if (cas.changes !== 1) { // 代次已被接管（当前代次在跑）→ 放弃归档（共享 job 归当前代次）
+      audit("dispatch_archive_race_lost", { sessionId: sid, revision: job.rev });
+      return "busy";
+    }
     try {
       const failedDir = path.join(MEM_DIR, "extraction-jobs", "failed");
       fs.mkdirSync(failedDir, { recursive: true });
       fs.renameSync(jobFile, path.join(failedDir, path.basename(jobFile)));
     } catch {}
-    // B-B（R-5）：失败归档 UPDATE 补 epoch 谓词——过期 worker 视角的归档不得覆盖当前代次状态
-    db.prepare("UPDATE extract_jobs SET status='failed', last_note='attempts-exceeded', updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=?").run(now(), sid, job.rev, epoch);
     audit("extract_job_failed_terminal", { sessionId: sid, revision: job.rev, attempts: after.attempts, epoch });
     return "exhausted";
   }
@@ -751,20 +769,40 @@ function regenerateCurrentMdLocked() {
 // helper 直连 SQLite 用旧 schema INSERT，绕过凭据拦截/嵌入/current.md/热流/图谱。
 // 现在所有写入都收敛到 commitMemoryTx()（事务内落行 + announce），
 // 提炼 helper 降级为「只产候选文件」，由 server 消费。嵌入/索引/图谱在批次后统一刷新。
+// B-B 定向整改（P0-01）：事务内**完整** fencing——同时约束任务存在性、身份（owner）、代次（epoch）与
+// 允许产生新副作用的状态（running）。外审反例：账本不存在/done 同 epoch/failed 同 epoch → 旧实现
+// 错误新增记忆；running 旧 epoch 正确拒绝；running 当前 epoch 正常成功（唯一放行形态）。
+function checkJobFence(jobFence) {
+  if (!jobFence) return { ok: true, fenced: false }; // 非候选路径（agent remember/correct 等，无 worker 代次语义）
+  const jb = db.prepare("SELECT lease_epoch, status, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(jobFence.sessionId, jobFence.revision);
+  if (!jb) return { ok: false, disposition: "no_ledger" }; // 账本不存在 → 绝不新增副作用（隔离语义由消费层先行）
+  if (jb.status === "done" || jb.status === "failed") return { ok: false, disposition: "terminal", status: jb.status }; // 终态 → 仅幂等处置
+  if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending 等（未 claim）→ 不标
+  if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标
+  if (jobFence.owner && jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // P1-2：身份绑定
+  return { ok: true, fenced: true };
+}
+// B-B 定向整改（P0-02）：统一 fenced disposition——所有终态/拒绝出口在同一事务内落盘处置事实，
+// 杜绝「事务外 dedupe 写入绕过 jobFence」（外审反例：旧 epoch 短内容候选在 too_short 分支写 cand:eid）。
+//   terminal → 幂等标记 cand:eid=jobKey（防重放，不新增副作用）；stale_epoch/bad_status/no_ledger/owner_mismatch → 不标（Q5）。
+function fencedDisposition(dedupeKey, jobFence, fence, detail = {}) {
+  if (dedupeKey && fence.disposition === "terminal") markDedupe(dedupeKey, jobFence);
+  db.exec("COMMIT"); // 处置事实提交（无其他副作用则空事务释放写锁）
+  audit("candidate_fenced", { eid: dedupeKey, disposition: fence.disposition, status: fence.status, ...detail });
+  return { ok: false, reason: `jobfence_${fence.disposition}` };
+}
 function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision, dedupeKey, jobFence }) {
   const c = String(content ?? "").trim().slice(0, 2000);
-  if (c.length < 3) { if (dedupeKey) markDedupe(dedupeKey, jobFence); return { ok: false, reason: "too_short" }; } // R-5：终态出口穷举——事务外出口同样标 dedupeKey
-  const pat = checkSecret(c);
-  if (pat) { audit("commit_rejected", { reason: "secret-like", pattern: pat.slice(0, 30), source }); if (dedupeKey) markDedupe(dedupeKey, jobFence); return { ok: false, reason: "secret" }; }
-  // M0-B B-A（R-5）：提供 dedupeKey 时「候选采纳/终态拒绝」与 cand: 标记同事务——杜绝「提交成功但标记丢失→重放重复处理」
-  // 与「标记成功但提交失败→幽灵标记」。COMMIT 路径标记在事务内；ROLLBACK 返回路径在回滚后立即补记（单语句原子），七个终态出口全覆盖。
   let id;
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (jobFence) { // B-B（I-D）：账本行存在且代次不符 → 整体回滚（行缺失已在消费层隔离；此处防「预检后、事务前」窗口内接管）
-      const jbF = db.prepare("SELECT lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?").get(jobFence.sessionId, jobFence.revision);
-      if (jbF && jbF.lease_epoch !== jobFence.epoch) { db.exec("ROLLBACK"); return { ok: false, reason: "stale_epoch" }; } // Q5：stale 不标 dedupeKey（当前代次同 eid 孪生行保持可消费）
-    }
+    // P0-01/P0-02：fence 先于一切内容检查与副作用（too_short/secret 也在事务内）——
+    // 旧代次候选不得借任何出口写入 cand:eid（外审 P0-02 反例）。
+    const fence = checkJobFence(jobFence);
+    if (jobFence && !fence.ok) return fencedDisposition(dedupeKey, jobFence, fence, { source });
+    if (c.length < 3) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return { ok: false, reason: "too_short" }; }
+    const pat = checkSecret(c);
+    if (pat) { audit("commit_rejected", { reason: "secret-like", pattern: pat.slice(0, 30), source }); if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return { ok: false, reason: "secret" }; }
     // M0-B B-A 定向整改（R-7）：supersedes 权威校验**前置**——先于任何可能产生状态副作用的分支
     //（suppression 拦截 / dated / dedup+recordCorroboration）。外审反例：目标已 superseded 但内容
     // 命中既有 active 记录 → 旧实现走 exists 出口 + corroborated:true，新增佐证绕过目标校验。
@@ -788,8 +826,8 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
         return { ok: false, reason: "supersedes_conflict" };
       }
     }
-    if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey, jobFence); return {ok:false, reason:"suppressed"}; }
-    if (supersedesId && validityOf(supersedesId)) { db.exec('ROLLBACK'); if (dedupeKey) markDedupe(dedupeKey, jobFence); return { ok: false, reason: 'dated_requires_explicit_update' }; }
+    if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return {ok:false, reason:"suppressed"}; } // P0-02：终态处置事务化（标记+COMMIT，不 ROLLBACK 后补写）
+    if (supersedesId && validityOf(supersedesId)) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec('COMMIT'); return { ok: false, reason: 'dated_requires_explicit_update' }; } // P0-02：同上
     // Exact text first (indexed), then the same atomic claim in other punctuation or
     // width. Both lookups are kind-scoped: the same sentence stored as a fact and as
     // a procedure are two different memories (v0.19.4 复审实锤：跨类型被误判 EXISTS).

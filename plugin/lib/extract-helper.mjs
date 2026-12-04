@@ -306,7 +306,10 @@ const receiptsDir = path.join(MEM_DIR, "extraction-jobs", "receipts");
 try {
   assertOwner(); // B-B：epoch 快速失败层（权威在消费/结算端，TOCTOU 诚实声明）
   fs.mkdirSync(receiptsDir, { recursive: true });
-  const receiptPath = path.join(receiptsDir, `${safeName(job.sessionId)}-${safeName(JOB_REV)}-e${JOB_EPOCH}.json`); // Q1：jobKey + epoch 文件名（同名覆盖结构性消除）
+  // B-B 定向整改（P1-1）：真正无歧义的 jobKey 文件名——safeName 字符替换可碰撞（a-b/a_b 同名），
+  // 改用 base64url(`${sid}|${rev}`)（双射编码，不同任务必然不同名）；-e<epoch> 保留代次隔离。
+  const jobKeyB64 = Buffer.from(`${job.sessionId}|${JOB_REV}`).toString("base64url");
+  const receiptPath = path.join(receiptsDir, `${jobKeyB64}-e${JOB_EPOCH}.json`);
   const tmp = `${receiptPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, epoch: JOB_EPOCH, eids: producedEids, at: new Date().toISOString() }), { mode: 0o600 });
   fs.renameSync(tmp, receiptPath); // tmp+rename 原子写（对齐 job 重写/current.md 惯例）
