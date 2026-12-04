@@ -3,6 +3,8 @@
 // 旧回执不完成新任务、旧 Worker 不覆盖新回执、同 eid 新代次合法候选不受旧代次拒绝影响、缺失账本/非法 eids 拒绝结算。
 // 绑定：B-B 用例随整改 commit 6b28ab6 入库（T7 两段式；最终 hash 见 git log -- tests/m0b-bb-fencing.test.mjs）。
 // 绑定：B-B 定向整改批（外审 2026-12-04 裁决 P0-01..04/P1-1..3）随整改 commit 入库（本文件追加，hash 见 git log）。
+// 绑定：B-B 最终契约收口批（BBR-1 WorkerIdentity/BBR-2 统一处置入口+判定序/BBR-3 结算必须已 claim）随收口 commit 入库（hash 见 git log）。
+
 
 // 红灯对照：tests/m0b-concurrency-red.test.mjs 的 RED-05/RED-06 在新协议下 fixture 形态不可达（fail = 旧缺陷形态消除，
 // 等价转绿场景由本文件 RED05-EQ/RED06-EQ 承载——真实接管经代次推进（epoch 0→1）重演）。
@@ -125,7 +127,7 @@ test('BB-1 [确定性屏障] 预检通过后接管 → 事务内 stale_epoch fen
     locker.stderr.on('data', (d) => { lockerErr += String(d); });
     await new Promise((r) => { const on = (d) => { if (String(d).includes('LOCKED')) { locker.stdout.off('data', on); r(); } }; locker.stdout.on('data', on); });
     const candDir = path.join(dir, 'pending-memories.jsonl');
-    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-bb1-old', sessionId: 's-bb1', date: '2026-12-04', kind: 'fact', content: 'BB1 旧代次候选：fencing 窗口验证', tags: 'auto,session:s-bb1', capturedAt: 'rev-bb1', epoch: 0, evidence: [{ message_index: 1, text: 'fencing 窗口验证' }] }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-bb1-old', sessionId: 's-bb1', date: '2026-12-04', kind: 'fact', content: 'BB1 旧代次候选：fencing 窗口验证', tags: 'auto,session:s-bb1', capturedAt: 'rev-bb1', epoch: 0, owner: 'srv-0', evidence: [{ message_index: 1, text: 'fencing 窗口验证' }] }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'BB1 触发候选消费（屏障窗口内）' });
     await new Promise((r) => { if (locker.exitCode !== null) return r(); locker.once('exit', r); });
     const dbNow = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
@@ -138,7 +140,7 @@ test('BB-1 [确定性屏障] 预检通过后接管 → 事务内 stale_epoch fen
     assert.equal(s.job.lease_epoch, 1, '账本代次 = 1（接管后）');
     // Q5 后半：同 eid 的新代次（epoch 1）合法候选不受旧代次拒绝影响——正常入库并标记 jobKey
     seedJob(dir, 's-bb1', 'rev-bb1', 1); // 恢复当前代次 1（屏障后的行状态）
-    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-bb1-new', sessionId: 's-bb1', date: '2026-12-04', kind: 'fact', content: 'BB1 新代次候选：接管后合法产出', tags: 'auto,session:s-bb1', capturedAt: 'rev-bb1', epoch: 1, evidence: [{ message_index: 1, text: '接管后合法产出' }] }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-bb1-new', sessionId: 's-bb1', date: '2026-12-04', kind: 'fact', content: 'BB1 新代次候选：接管后合法产出', tags: 'auto,session:s-bb1', capturedAt: 'rev-bb1', epoch: 1, owner: 'srv-W2', evidence: [{ message_index: 1, text: '接管后合法产出' }] }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'BB1 新代次候选消费' });
     const s2 = snapshot(dir);
     assert.equal(s2.activeByContent('接管后合法产出'), 1, '新代次合法候选正常入库（Q5 后半判据）');
@@ -232,11 +234,12 @@ test('P0-01 [五反例] fenced disposition：no_ledger/terminal(done,failed)/run
     seedJob(dir, 's-cur', 'rev-cur', 1);
     d.close();
     const candDir = path.join(dir, 'pending-memories.jsonl');
-    const mk = (eid, sid, rev, epoch) => fs.appendFileSync(candDir, JSON.stringify({ eid, sessionId: sid, date: '2026-12-04', kind: 'fact', content: `P01 ${eid}`, tags: `auto,session:${sid}`, capturedAt: rev, epoch, evidence: [] }) + '\n', { mode: 0o600 });
+    // BBR-1：候选携带完整身份 owner（= 各账本行 owner srv-<epoch>）——缺失 owner 会被 bad_identity 拒（生产禁止直通）
+    const mk = (eid, sid, rev, epoch) => fs.appendFileSync(candDir, JSON.stringify({ eid, sessionId: sid, date: '2026-12-04', kind: 'fact', content: `P01 ${eid}`, tags: `auto,session:${sid}`, capturedAt: rev, epoch, owner: `srv-${epoch}`, evidence: [] }) + '\n', { mode: 0o600 });
     mk('h-noledger', 's-noledger', 'rev-x', 0); // 账本不存在 → 消费层 R-2 隔离（commit 层 no_ledger 为防御纵深）
     mk('h-donereplay', 's-done', 'rev-done', 2); // done 同 epoch → terminal 幂等标记（不新增副作用）
     mk('h-failedreplay', 's-failed', 'rev-failed', 1); // failed 同 epoch → terminal 幂等标记
-    mk('h-stalereplay', 's-stale', 'rev-stale', 1); // running 旧 epoch → stale 丢弃不标（Q5）
+    mk('h-stalereplay', 's-stale', 'rev-stale', 1); // running 旧 epoch → stale 丢弃不标（Q5）——账本接管后 epoch 2/owner srv-W2，但身份先于状态判定 → stale_epoch 优先
     mk('h-current', 's-cur', 'rev-cur', 1); // running 当前 epoch → 正常入库（唯一放行）
     await call('memory_recall', { query: 'P01 五反例消费' });
     const s = snapshot(dir);

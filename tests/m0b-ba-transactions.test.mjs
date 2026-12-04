@@ -265,7 +265,7 @@ test('A-m3/A3 [RED-03 转绿] 候选×correct 交错：supersedes_conflict 终�
   await withServer(dir, async (call) => {
     const oldId = idOf(await call('memory_remember', { kind: 'fact', content: 'A3 旧条：项目使用 React' }));
     // B-B（R-2）：候选消费前账本行必须在场（登记前置）+ 候选携带代次（隔离区分流判据）
-    seedJobRow(dir, 's-a3', '2026-12-03T00:00:00.000Z', 0);
+    seedJobRow(dir, 's-a3', '2026-12-03T00:00:00.000Z', 1); // epoch 1 = 生产 claim 形态（BBR-1 身份检查 epoch≥1）
     // 用户 correct：旧条 superseded（版本链前进）
     await call('memory_correct', { id: oldId, content: 'A3 用户修正：项目改用 Vue', reason: 'a3', expected_version: 1 });
     // 迟到候选（supersedesId 指向已被 correct 的行）——构造带 eid 的候选入队
@@ -273,10 +273,11 @@ test('A-m3/A3 [RED-03 转绿] 候选×correct 交错：supersedes_conflict 终�
     fs.appendFileSync(candDir, JSON.stringify({
       eid: 'h-a3-late-candidate', sessionId: 's-a3', date: '2026-12-03', kind: 'fact',
       content: 'A3 迟到候选：项目使用 React v18', tags: `auto,session:s-a3`,
-      capturedAt: '2026-12-03T00:00:00.000Z', eventDate: '2026-12-03', epoch: 0,
+      capturedAt: '2026-12-03T00:00:00.000Z', eventDate: '2026-12-03', epoch: 1, owner: 'srv-1',
       supersedesId: oldId, evidence: [{ message_index: 1, text: 'A3 迟到候选：项目使用 React v18' }], evidenceQuote: '项目使用 React v18',
     }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'A3 触发候选消费' }); // recall 前置 ingestAll（memory_sleep 不消费队列）
+    console.error('[DIAG-A3] queue after:', fs.existsSync(candDir) ? fs.readFileSync(candDir, 'utf8').trim().slice(0, 150) : '(gone)');
     const dbr = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
     // IB-2 判定 SQL ①：双 active 并存（同一 supersedes 目标）
     const dupActive = dbr.prepare("SELECT supersedes FROM memories WHERE status='active' AND supersedes IS NOT NULL GROUP BY supersedes HAVING count(*) > 1").all();
@@ -286,7 +287,9 @@ test('A-m3/A3 [RED-03 转绿] 候选×correct 交错：supersedes_conflict 终�
     assert.deepEqual(brokenChain, [], 'IB-2 ②：无断链（迟到候选不得建链）');
     // supersedes_conflict 终态：候选 eid 已标 meta（终态拒绝、不可重试、重放被拦）
     const marked = dbr.prepare("SELECT value FROM meta WHERE key='cand:h-a3-late-candidate'").get();
-    assert.ok(marked, 'supersedes_conflict 终态：候选已标 dedupeKey（重放拦截）');
+    console.error('[DIAG-A3] all-meta:', JSON.stringify(dbr.prepare("SELECT key, value FROM meta WHERE key LIKE 'cand:%'").all()));
+    console.error('[DIAG-A3] memories:', JSON.stringify(dbr.prepare('SELECT id, status, substr(content,1,20) c FROM memories').all()));
+        assert.ok(marked, 'supersedes_conflict 终态：候选已标 dedupeKey（重放拦截）');
     // 新 active 行未被迟到候选插入
     const ghost = dbr.prepare("SELECT count(*) n FROM memories WHERE content LIKE '%React v18%' AND status='active'").get().n;
     assert.equal(ghost, 0, '迟到候选未建链（内容未以 active 形态出现）');
@@ -312,11 +315,11 @@ test('A8 revision 序回归：旧 revision 候选不得覆盖新 revision（先�
     const q = (d) => JSON.stringify(d).replace(/'/g, "''");
     const candDir = path.join(dir, 'pending-memories.jsonl');
     // 新 revision 先消费（建立新版本链）
-    seedJobRow(dir, sid, '2026-12-03T10:00:00.000Z', 0); // B-B（R-2）登记前置
-    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-a8-new', sessionId: sid, date: '2026-12-03', kind: 'episode', content: '会话摘要 2026-12-03：项目迁到华北区', tags: `summary,session:${sid}`, capturedAt: '2026-12-03T10:00:00.000Z', eventDate: '2026-12-03', epoch: 0 }) + '\n', { mode: 0o600 });
+    seedJobRow(dir, sid, '2026-12-03T10:00:00.000Z', 1); // B-B（R-2）登记前置（epoch 1 = 生产 claim 形态）
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-a8-new', sessionId: sid, date: '2026-12-03', kind: 'episode', content: '会话摘要 2026-12-03：项目迁到华北区', tags: `summary,session:${sid}`, capturedAt: '2026-12-03T10:00:00.000Z', eventDate: '2026-12-03', epoch: 1, owner: 'srv-1' }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'A8 触发第一次消费' });
     // 旧 revision 重放（summary 分支版本序拦截）
-    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-a8-old', sessionId: sid, date: '2026-12-01', kind: 'episode', content: '会话摘要 2026-12-01：项目还在华东区', tags: `summary,session:${sid}`, capturedAt: '2026-12-01T10:00:00.000Z', eventDate: '2026-12-01', epoch: 0 }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-a8-old', sessionId: sid, date: '2026-12-01', kind: 'episode', content: '会话摘要 2026-12-01：项目还在华东区', tags: `summary,session:${sid}`, capturedAt: '2026-12-01T10:00:00.000Z', eventDate: '2026-12-01', epoch: 1, owner: 'srv-1' }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'A8 触发重放消费' });
     const dbr = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
     const summary = dbr.prepare("SELECT content FROM memories WHERE status='active' AND tags LIKE 'summary,%' AND tags LIKE ?").get(`%session:${sid}%`);
@@ -428,7 +431,7 @@ test('R-7 [外审反例] 目标 superseded + 内容命中既有 active：superse
   await withServer(dir, async (call) => {
     const oldId = idOf(await call('memory_remember', { kind: 'fact', content: 'R7B 目标条目：项目使用 Postgres' }));
     const corrId = idOf(await call('memory_remember', { kind: 'fact', content: 'R7B 佐证宿主：团队数据库选型是 Postgres 与 Redis' }));
-    seedJobRow(dir, 's-r7b', '2026-12-03T12:00:00.000Z', 0); // B-B（R-2）登记前置
+    seedJobRow(dir, 's-r7b', '2026-12-03T12:00:00.000Z', 1); // B-B（R-2）登记前置（epoch 1 = 生产 claim 形态）
     // 目标被用户动作移出 active（等价 correct/forget 已提交的终态）
     const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
     dbw.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(oldId);
@@ -441,7 +444,7 @@ test('R-7 [外审反例] 目标 superseded + 内容命中既有 active：superse
     fs.appendFileSync(candDir, JSON.stringify({
       eid: 'h-r7b-bypass', sessionId: 's-r7b', date: '2026-12-03', kind: 'fact',
       content: 'R7B 佐证宿主：团队数据库选型是 Postgres 与 Redis', tags: 'auto,session:s-r7b',
-      capturedAt: '2026-12-03T12:00:00.000Z', eventDate: '2026-12-03', epoch: 0,
+      capturedAt: '2026-12-03T12:00:00.000Z', eventDate: '2026-12-03', epoch: 1, owner: 'srv-1',
       supersedesId: oldId, evidence: [{ message_index: 1, text: 'Postgres 与 Redis' }], evidenceQuote: 'Postgres 与 Redis',
     }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'R7B 触发候选消费' });

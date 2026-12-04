@@ -276,7 +276,7 @@ const appendCandidate = (kind, content, tags, update = {}) => {
   const eid = candEid(kind, content);
   try {
     assertOwner();
-    appendQueue(CANDIDATES, { ...update, eid, sessionId: job.sessionId, date: job.date, kind, content: String(content).slice(0, 2000), tags, evidence, capturedAt: JOB_REV, extractedAt: new Date().toISOString(), eventDate: job.date, ...(Number.isInteger(JOB_EPOCH) ? { epoch: JOB_EPOCH } : {}) }); // B-B：发布携带代次（消费端权威 fence）
+    appendQueue(CANDIDATES, { ...update, eid, sessionId: job.sessionId, date: job.date, kind, content: String(content).slice(0, 2000), tags, evidence, capturedAt: JOB_REV, extractedAt: new Date().toISOString(), eventDate: job.date, owner: process.env.LM_JOB_OWNER ?? null, ...(Number.isInteger(JOB_EPOCH) ? { epoch: JOB_EPOCH } : {}) }); // B-B/BBR-1：发布携带完整身份（owner+epoch，消费端权威 fence）
     producedEids.push(eid);
     return true;
   } catch (e) { console.error(`[extract] candidate enqueue failed: ${e.message}`); return false; }
@@ -311,7 +311,7 @@ try {
   const jobKeyB64 = Buffer.from(`${job.sessionId}|${JOB_REV}`).toString("base64url");
   const receiptPath = path.join(receiptsDir, `${jobKeyB64}-e${JOB_EPOCH}.json`);
   const tmp = `${receiptPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, epoch: JOB_EPOCH, eids: producedEids, at: new Date().toISOString() }), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, epoch: JOB_EPOCH, owner: process.env.LM_JOB_OWNER ?? null, eids: producedEids, at: new Date().toISOString() }), { mode: 0o600 }); // BBR-1：回执携带 owner（结算与账本 owner 相等强制）
   fs.renameSync(tmp, receiptPath); // tmp+rename 原子写（对齐 job 重写/current.md 惯例）
 } catch (e) { failJob("extract_receipt_write_failed", { error: String(e.message || e).slice(0, 80) }); } // 回执写失败=任务未交接，保留重跑（候选 eid 幂等）
 // B-B（R-5）：删除 helper 自删 job 行为——job 文件生命周期收敛 server 侧：

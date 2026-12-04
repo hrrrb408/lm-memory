@@ -76,14 +76,15 @@ const queuePath = path.join(MEM_DIR, "pending-memories.jsonl");
 const runHelper = (jp) => new Promise((resolve) => {
   // M0-A-R4：直启 helper 同样过 resolveRuntimePolicy 门——授权由事实源实时承载（settings.json 缺失态生效），
   // helper 逐次读取确认，保持各场景聚焦自身命题。
-  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_EPOCH: "0" } }); // B-B：候选携带代次 0（与登记行 lease_epoch=0 匹配，消费 fence 直通）
+  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_OWNER: "e2e-standalone", LM_JOB_EPOCH: "0" } }); // B-B：候选携带代次 0 + owner（与登记行匹配——BBR-1 身份绑定；登记行 owner 同值）
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; ch.kill("SIGKILL"); resolve({ status: null }); } }, 60000);
   ch.on("exit", (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ status: code }); } });
 });
-const registerLedger = (rev) => { // B-B（R-2）：登记前置——模拟 server 正常流 dispatchJob 的 ledgerRegister
+const registerLedger = (rev) => { // B-B（R-2）：登记前置——running = 模拟「已 claim」形态（直启 helper 等价 claim 后运行；assertLease 要求 running + epoch/owner 匹配）
   const d = new DatabaseSync(DB);
-  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES ('s-ej', ?, 'pending', 0, 0, ?)").run(rev, new Date().toISOString());
+  d.exec(`CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`); // 与 server schema 一致（场景 1 在 server 首启前直启 helper）
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-ej', ?, 'running', 1, 'e2e-standalone', 0, ?)").run(rev, new Date().toISOString());
   d.close();
 };
 const mkJob = (name, texts, extra = {}) => {
@@ -99,6 +100,7 @@ const mkJob = (name, texts, extra = {}) => {
 const tailFix = "更正：最终结论是 B 方案，前面说的 A 方案作废。".padStart(0, "");
 const longMsg = "背景介绍：".padEnd(600, "背景内容填充。") + tailFix; // 600+ 字，纠正在尾部（旧版 500 字截断必丢）
 const j1 = mkJob("ej-tail.json", ["短消息一", "短消息二", longMsg], { rev: "2026-11-17T03:00:01.000Z" });
+registerLedger("2026-11-17T03:00:01.000Z"); // B-B（R-2）登记前置（assertLease 需账本行；rev = 场景 1 job 的 rev）
 const r1 = await runHelper(j1);
 t("场景1 helper 成功", r1.status === 0, `exit=${r1.status}`);
 t("尾部纠正进入 LLM prompt（先选窗后截断，保两头）", lastBody.includes("B 方案"), `含尾部=${lastBody.includes("B 方案")} 含头部=${lastBody.includes("背景介绍")}`);
@@ -226,8 +228,9 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   await (await c2.callTool({ name: "memory_recall", arguments: { query: "触发旧库迁移结算" } }));
   const odb2 = new DatabaseSync(path.join(oldDir, "memory.db"), { readOnly: true });
   t("旧表迁移：running→pending（CHECK 含 pending 可写）", odb2.prepare("SELECT status FROM extract_jobs WHERE revision='R-old'").get()?.status === "pending");
-  t("旧表迁移后零候选回执能结清 done", odb2.prepare("SELECT status, last_note FROM extract_jobs WHERE revision='R-old2'").get()?.status === "done", JSON.stringify(odb2.prepare("SELECT status, last_note FROM extract_jobs WHERE revision='R-old2'").get()));
-  t("回执仅在结清后删除", !fs.existsSync(path.join(oldDir, "extraction-jobs", "receipts", "s-old2-R-old2.json")));
+  // BBR-3：旧格式回执（无 epoch）不通过正常结算——invalid 归档（历史数据交 B-C 受控迁移），行保持 pending
+  t("旧表迁移后零候选回执归档 invalid（不通过正常结算）", odb2.prepare("SELECT status, last_note FROM extract_jobs WHERE revision='R-old2'").get()?.status === "pending", JSON.stringify(odb2.prepare("SELECT status FROM extract_jobs WHERE revision='R-old2'").get()));
+  t("回执归档 invalid/（BBR-3：无 epoch 回执交 B-C 迁移）", fs.existsSync(path.join(oldDir, "extraction-jobs", "receipts", "invalid")) && fs.readdirSync(path.join(oldDir, "extraction-jobs", "receipts", "invalid")).some((f) => f.includes("R-old2")));
   await c2.close();
   fs.rmSync(oldDir, { recursive: true, force: true });
 }
@@ -243,7 +246,8 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   const seen = await waitFor(() => !!db().prepare("SELECT 1 FROM extract_jobs WHERE revision='2026-11-17T04:00:00.000Z'").get(), 5000);
   const ledgerDisp = db().prepare("SELECT status, attempts FROM extract_jobs WHERE revision='2026-11-17T04:00:00.000Z'").get();
   t("通知被消费且任务经领取登记（attempts≥1）", seen && ledgerDisp?.attempts >= 1, JSON.stringify(ledgerDisp));
-  const receiptSeen = await waitFor(() => { const d = path.join(MEM_DIR, "extraction-jobs", "receipts"); return fs.existsSync(d) && fs.readdirSync(d).some((f) => f.startsWith("s-disp")); }, 20000);
+  // B-B（P1-1）：回执文件名 = base64url(jobKey)-eN——出现判定改内容校验（sessionId 匹配）
+  const receiptSeen = await waitFor(() => { const d = path.join(MEM_DIR, "extraction-jobs", "receipts"); if (!fs.existsSync(d)) return false; return fs.readdirSync(d).some((f) => { try { return JSON.parse(fs.readFileSync(path.join(d, f), "utf8")).sessionId === "s-disp"; } catch { return false; } }); }, 20000);
   t("server 拉起的 helper 完成后写回执", receiptSeen);
   await call("memory_recall", { query: "派发入口测试 消费候选" }); // 消费 PF 候选 + settle
   t("首次派发任务经统一入口结算 done", db().prepare("SELECT status FROM extract_jobs WHERE revision='2026-11-17T04:00:00.000Z'").get()?.status === "done");

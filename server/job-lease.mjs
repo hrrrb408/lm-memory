@@ -16,7 +16,7 @@ export function assertLease(dbPath, sessionId, revision, owner, epoch) {
     // 生产执行身份三要素完整绑定：owner 相等 + 代次相等 + 活性窗内 + running。
     if (!row || row.status !== "running"
       || row.owner !== owner // P1-2：owner 相等（接管后旧 owner 必拒，无论 epoch 如何）
-      || (Number.isInteger(epoch) && row.lease_epoch !== epoch) // 代次校验（权威；无 epoch 的旧 helper 走迁移期兼容，见设计 §3）
+      || row.lease_epoch !== epoch // BBR-1：代次强制（**无兼容形态**——生产路径禁止缺失/非法 epoch 直通；standalone 走哨兵入口不经此处）
       || Date.now() - Date.parse(row.updated_at) >= LEASE_WINDOW_MS) // 活性窗（B-C 起由心跳续期维持）
       throw new Error("Worker lease lost; publication refused");
   } finally { db.close(); }

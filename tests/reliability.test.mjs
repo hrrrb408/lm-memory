@@ -23,8 +23,8 @@ test('capture retries failed dispatch and preserves message dates',async()=>{
   globalThis.__lmCaptureSessions.delete(session);
 });
 
-const registerJobLedger=(db,sid,rev)=>{ // B-B（R-2）：候选消费前账本行必须在场（register-then-settle 已废除）
- db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?,?, 'running', 1, 0, ?)").run(sid,rev,new Date().toISOString());
+const registerJobLedger=(db,sid,rev)=>{ // B-B（R-2）：候选消费前账本行必须在场（register-then-settle 已废除）；owner 与候选身份绑定
+ db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?,?, 'running', 1, 'srv-e2e', 0, ?)").run(sid,rev,new Date().toISOString());
 };
 test('automatic replay cannot resurrect forgotten or corrected exact claims',async()=>{
   const f=await fixture();
@@ -33,12 +33,12 @@ test('automatic replay cannot resurrect forgotten or corrected exact claims',asy
     const id=await f.remember(content);
     await f.call('memory_forget',{id,hard:true});
   registerJobLedger(f.db,'s','2026-11-17T01:00:00Z');
-  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'fresh-revision',kind:'fact',content,sessionId:'s',tags:'auto,session:s',capturedAt:'2026-11-17T01:00:00Z',epoch:0})+'\n');
+  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'fresh-revision',kind:'fact',content,sessionId:'s',tags:'auto,session:s',capturedAt:'2026-11-17T01:00:00Z',epoch:0,owner:'srv-e2e'})+'\n');
     await f.recall({query:'城市甲'});
     assert.equal(f.db.prepare("SELECT count(*) n FROM memories WHERE status='active' AND content=?").get(content).n,0);
     const old=await f.remember('测试旧的工作城市是城市乙');
     await f.call('memory_correct',{id:old,expected_version:1,content:'测试新的工作城市是城市丙'});
-  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'old-recapture',kind:'fact',content:'测试旧的工作城市是城市乙',sessionId:'s',tags:'auto,session:s',capturedAt:'2026-11-17T02:00:00Z',epoch:0})+'\n');
+  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'old-recapture',kind:'fact',content:'测试旧的工作城市是城市乙',sessionId:'s',tags:'auto,session:s',capturedAt:'2026-11-17T02:00:00Z',epoch:0,owner:'srv-e2e'})+'\n');
     await f.recall({query:'城市乙'});
     assert.equal(f.db.prepare("SELECT count(*) n FROM memories WHERE status='active' AND content=?").get('测试旧的工作城市是城市乙').n,0);
   } finally {await f.close();}
@@ -48,7 +48,7 @@ test('candidate source is persisted and hard deletion removes its source row',as
  const f=await fixture();
  try {
   registerJobLedger(f.db,'evidence-session','2026-11-17T00:00:00Z'); // B-B（R-2）：登记前置
-  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'with-source',kind:'fact',content:'证据测试用户使用工具甲',sessionId:'evidence-session',tags:'auto',evidence:[{message_index:1,text:'我使用工具甲'}],capturedAt:'2026-11-17T00:00:00Z',epoch:0})+'\n');
+  fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify({eid:'with-source',kind:'fact',content:'证据测试用户使用工具甲',sessionId:'evidence-session',tags:'auto',evidence:[{message_index:1,text:'我使用工具甲'}],capturedAt:'2026-11-17T00:00:00Z',epoch:0,owner:'srv-e2e'})+'\n');
   const [hit]=await f.recall({query:'工具甲'});
   assert.equal(hit.evidence_available,true);
   assert.match(await f.call('memory_source',{id:hit.id}),/我使用工具甲/);
@@ -109,13 +109,13 @@ test('evidence-backed same-session revision supersedes old fact; cross-session u
  const enqueue=r=>fs.writeFileSync(path.join(f.dir,'pending-memories.jsonl'),JSON.stringify(r)+'\n');
  try {
   registerJobLedger(f.db,'s','2026-11-01T00:00:00Z');registerJobLedger(f.db,'s','2026-11-02T00:00:00Z');registerJobLedger(f.db,'other','2026-11-03T00:00:00Z'); // B-B（R-2）登记前置
-  enqueue({eid:'r1',sessionId:'s',kind:'fact',content:'修订测试用户住城市甲',tags:'auto,session:s',capturedAt:'2026-11-01T00:00:00Z',epoch:0});
+  enqueue({eid:'r1',sessionId:'s',kind:'fact',content:'修订测试用户住城市甲',tags:'auto,session:s',capturedAt:'2026-11-01T00:00:00Z',epoch:0,owner:'srv-e2e'});
   const [old]=await f.recall({query:'修订测试'});
-  enqueue({eid:'r2',sessionId:'s',kind:'fact',content:'修订测试用户住城市乙',tags:'auto,session:s',capturedAt:'2026-11-02T00:00:00Z',supersedesId:old.id,evidenceQuote:'搬到城市乙',evidence:[{message_index:2,text:'我搬到城市乙'}],epoch:0});
+  enqueue({eid:'r2',sessionId:'s',kind:'fact',content:'修订测试用户住城市乙',tags:'auto,session:s',capturedAt:'2026-11-02T00:00:00Z',supersedesId:old.id,evidenceQuote:'搬到城市乙',evidence:[{message_index:2,text:'我搬到城市乙'}],epoch:0,owner:'srv-e2e'});
   await f.recall({query:'修订测试'});
   assert.equal(f.db.prepare('SELECT status FROM memories WHERE id=?').get(old.id).status,'superseded');
   const current=f.db.prepare("SELECT id FROM memories WHERE status='active'").get();
-  enqueue({eid:'r3',sessionId:'other',kind:'fact',content:'非法跨会话取代',tags:'auto,session:other',capturedAt:'2026-11-03T00:00:00Z',supersedesId:current.id,evidenceQuote:'任何文字',evidence:[{text:'任何文字'}],epoch:0});
+  enqueue({eid:'r3',sessionId:'other',kind:'fact',content:'非法跨会话取代',tags:'auto,session:other',capturedAt:'2026-11-03T00:00:00Z',supersedesId:current.id,evidenceQuote:'任何文字',evidence:[{text:'任何文字'}],epoch:0,owner:'srv-e2e'});
   await f.recall({query:'修订测试'});
   assert.equal(f.db.prepare("SELECT count(*) n FROM memories WHERE status='active'").get().n,1);
  }finally{await f.close();}

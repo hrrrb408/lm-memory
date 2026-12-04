@@ -645,13 +645,17 @@ test('T4d 合成随机凭据全值扫描：完整提炼链路后 MEM_DIR 全部�
   });
   // ③ 链路真实跑通的正证据：helper 回执出现（server 派发 → helper 外呼 stub → 候选入队 → 回执）
   const receipts = path.join(jobsDir, 'receipts');
+  // B-B（P1-1）：回执文件名 = base64url(jobKey)-eN——不以可读 sid 开头，出现判定改内容校验
+  const receiptForT4d = () => {
+    if (!fs.existsSync(receipts)) return false;
+    return fs.readdirSync(receipts).some((f) => {
+      try { const j = JSON.parse(fs.readFileSync(path.join(receipts, f), 'utf8')); return j.sessionId === 's-t4d' && j.revision === '2026-11-30T05:00:00.000Z'; } catch { return false; }
+    });
+  };
   const deadline = Date.now() + 30000;
-  while (Date.now() < deadline) {
-    if (fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => f.startsWith('s-t4d'))) break;
-    await new Promise((r) => setTimeout(r, 150));
-  }
+  while (Date.now() < deadline) { if (receiptForT4d()) break; await new Promise((r) => setTimeout(r, 150)); }
   try { child.kill('SIGTERM'); } catch {}
-  assert.ok(fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => f.startsWith('s-t4d')), '提炼链路未真实完成（无回执）——零泄漏断言须以链路跑通为前提');
+  assert.ok(receiptForT4d(), '提炼链路未真实完成（无回执）——零泄漏断言须以链路跑通为前提');
   assert.ok(hits >= 2, `stub 应收到 facts+summary 两次外呼，实际 ${hits}`);
   assert.equal(authSeen, `Bearer ${KEY_A}`, '合成凭据只应出现在请求头（端点绑定：loopback stub）');
   const logText = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
@@ -1302,7 +1306,10 @@ test('M11 已授权正常链路：授权 + loopback stub + 合成凭据 → 完�
   assert.match(candidates, /M11 链路回归专用事实条目/, '候选入队');
   assert.match(candidates, /M11 链路回归专用摘要/, '摘要候选入队');
   const receipts = path.join(jobsDir, 'receipts');
-  assert.ok(fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => f.startsWith('s-m11')), '回执交接');
+  const m11Receipt = fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => {
+    try { const j = JSON.parse(fs.readFileSync(path.join(receipts, f), 'utf8')); return j.sessionId === 's-m11'; } catch { return false; }
+  });
+  assert.ok(m11Receipt, '回执交接（B-B：文件名为 base64url(jobKey)-eN，判定改内容校验）');
   assert.match(fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8'), /"op":"extract_done"/, '审计含链路完成事件');
   // B-B：helper 不再自删 job（生命周期收敛 server 侧——settle epoch-CAS 后删）。本场景直启 helper
   // 为 standalone 形态（无账本行），job 保留属预期终态；清理路径由 extract-jobs-e2e 派发链场景覆盖。
