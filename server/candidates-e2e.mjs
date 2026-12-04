@@ -27,8 +27,21 @@ const factDup = { ...fact, capturedAt: "2026-11-17T00:00:02.000Z" }; // 与上�
 const secret = { sessionId: "s-ext-1", date: "2026-11-17", kind: "fact", content: "我的 key 是 sk-abcdefghijklmnopqrstuvwx 别弄丢", tags: "auto,session:s-ext-1", capturedAt: "2026-11-17T00:00:03.000Z", eventDate: "2026-11-17" };
 const summary = { sessionId: "s-ext-1", date: "2026-11-17", kind: "episode", content: "会话摘要 2026-11-17：测试统一提交入口", tags: "summary,session:s-ext-1", capturedAt: "2026-11-17T00:00:04.000Z", eventDate: "2026-11-17" };
 const summaryDup = { ...summary, content: "会话摘要 2026-11-17：测试统一提交入口（续聊后更新，内容必然变化）", capturedAt: "2026-11-17T00:00:05.000Z" }; // 同会话第二张摘要（内容不同→真实续聊场景）→ supersede 取代第一张
+const registerJobLedgerRow = (sid, rev) => {
+  const d = new DatabaseSync(DB);
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, 0, ?)").run(sid, rev, new Date().toISOString());
+  d.close();
+};
+const registerCand = (r) => { // B-B（R-2）：候选消费前账本行登记前置（rev = capturedAt，lease_epoch = 候选 epoch）
+  // status='running'：模拟「已 claim」形态（e2e 直启 helper = claim 后运行的等价；assertLease 要求 running）
+  const d = new DatabaseSync(DB);
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, ?, ?)").run(r.sessionId, r.capturedAt, r.epoch ?? 0, new Date().toISOString());
+  d.close();
+};
 fs.writeFileSync(path.join(MEM_DIR, "pending-episodes.jsonl"), JSON.stringify(card) + "\n");
-fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl"), [fact, factDup, secret, summary, summaryDup].map((r) => JSON.stringify(r)).join("\n") + "\n");
+[fact, factDup, secret, summary, summaryDup].forEach((r) => { r.epoch = 0; });
+// B-B（R-2）：memories 候选的写入与登记移到 server 建表后（见下方 call 前）——启动即消费的 ingestAll
+// 会在账本行登记之前把无账本候选隔离（R-1/R-2 fence），故候选不再先于 server 落盘。
 
 const c = new Client({ name: "candidates-e2e", version: "0.15" });
 await c.connect(new StdioClientTransport({
@@ -43,6 +56,9 @@ const rows = (sql, ...p) => db().prepare(sql).all(...p);
 let pass = 0, fail = 0;
 const t = (name, cond, extra = "") => { cond ? pass++ : fail++; console.log((cond ? "✅" : "❌") + " " + name + (extra ? " — " + extra : "")); };
 
+[fact, factDup, secret, summary, summaryDup].forEach(registerCand); // B-B（R-2）：登记前置（server 建表后、首次消费前）
+[fact, factDup, secret, summary, summaryDup].forEach(registerCand); // B-B（R-2）：登记前置（server 已建表）
+fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl"), [fact, factDup, secret, summary, summaryDup].map((r) => JSON.stringify(r)).join("\n") + "\n");
 await call("memory_recall", { query: "SQLite" }); // 触发一次 ingestAll（幂等，此时应已消化完）
 
 t("采集卡入库（统一入口）", rows("SELECT 1 FROM memories WHERE tags LIKE '%session:s-card-1%'").length === 1);
@@ -57,6 +73,7 @@ t("第二张摘要卡同事务取代第一张（supersede，复核实锤旧规�
 // 摘要重放不倒退（复核实锤：消费 A→B 后重放 A，active 退回 A 并产生第三条）：
 // ① 同一候选身份重放（旧格式无 eid → 指纹身份命中 meta）必须被丢弃
 // ② 不同身份但更旧 revision（新 eid、旧 capturedAt）必须被版本序丢弃
+[summary].forEach(registerCand);
 fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl"), [
   JSON.stringify(summary), // ① 原样重放 A
   JSON.stringify({ ...summary, eid: "replay-old-rev", capturedAt: summary.capturedAt }), // ② 旧 revision、新身份
@@ -73,8 +90,9 @@ t("热流含 auto-extract 的 remember", changes.includes("auto-extract"));
 t("event_date 取会话日期而非 capturedAt 时间戳", rows("SELECT event_date FROM memories WHERE content LIKE '候选事实%'")[0]?.event_date === "2026-11-17");
 
 // 崩溃恢复：残留 .processing 文件应在下次消费时并回处理
-const recovery = { sessionId: "s-ext-2", date: "2026-11-17", kind: "fact", content: "崩溃恢复候选：队列协议断点续传", tags: "auto,session:s-ext-2", capturedAt: "2026-11-17T01:00:00.000Z", eventDate: "2026-11-17" };
+const recovery = { sessionId: "s-ext-2", date: "2026-11-17", kind: "fact", content: "崩溃恢复候选：队列协议断点续传", tags: "auto,session:s-ext-2", capturedAt: "2026-11-17T01:00:00.000Z", eventDate: "2026-11-17", epoch: 0 };
 fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl.processing"), JSON.stringify(recovery) + "\n");
+registerCand(recovery); // B-B（R-2）登记前置
 await call("memory_recall", { query: "断点续传" });
 t("崩溃残留 .processing 并回并消费", rows("SELECT 1 FROM memories WHERE content LIKE '%断点续传%'").length === 1);
 t("恢复后 .processing 清理", !fs.existsSync(path.join(MEM_DIR, "pending-memories.jsonl.processing")));
@@ -87,9 +105,10 @@ t("滞留事件补发到热流", chText.includes("OUTBOX_STAGED"));
 t("outbox 投递成功后出队", dbw().prepare("SELECT count(*) n FROM outbox WHERE delivered=0").get().n === 0);
 
 // 故障注入①：目录只读 → .processing 并回失败必须保留快照（复核实锤旧版吞异常后无条件删除 → 数据三无）
-const rescue = { sessionId: "s-rescue", date: "2026-11-17", kind: "fact", content: "RESCUE_LINE 并回失败必须保留", tags: "auto,session:s-rescue", capturedAt: "2026-11-17T02:00:00.000Z", eventDate: "2026-11-17" };
+const rescue = { sessionId: "s-rescue", date: "2026-11-17", kind: "fact", content: "RESCUE_LINE 并回失败必须保留", tags: "auto,session:s-rescue", capturedAt: "2026-11-17T02:00:00.000Z", eventDate: "2026-11-17", epoch: 0 };
 fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl.processing"), JSON.stringify(rescue) + "\n");
 fs.chmodSync(MEM_DIR, 0o555);
+registerCand(rescue); // B-B（R-2）登记前置
 await call("memory_recall", { query: "RESCUE 触发消费" });
 t("并回失败保留 .processing", fs.existsSync(path.join(MEM_DIR, "pending-memories.jsonl.processing")));
 t("并回失败不丢数据不入库",
@@ -126,18 +145,24 @@ const mock = http.createServer((req, res) => {
 });
 await new Promise((r) => mock.listen(0, "127.0.0.1", r));
 const mockPort = mock.address().port;
-const job = { sessionId: "s-helper-x", date: "2026-11-17", cwd: "", texts: ["第一条：故障注入前文", "第二条：故障注入后文（纠正：以此为准）"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } };
+const job = { sessionId: "s-helper-x", rev: "2026-11-17T05:00:00.000Z", date: "2026-11-17", cwd: "", texts: ["第一条：故障注入前文", "第二条：故障注入后文（纠正：以此为准）"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }; // B-B：rev 派发时固定（D-15 根修后 server 侧同样前置）
 const jobsDir = path.join(MEM_DIR, "extraction-jobs");
 fs.mkdirSync(jobsDir, { recursive: true });
 const jobPath = path.join(jobsDir, "s-helper-x.json");
 fs.writeFileSync(jobPath, JSON.stringify(job));
+registerCand(job); // B-B（R-2）：登记前置（rev 固定，候选 capturedAt=rev → fence 账本查询匹配）
 const helperPath = fileURLToPath(new URL("../plugin/lib/extract-helper.mjs", import.meta.url));
 writeConfigSource(MEM_DIR, { allowRemote: true }); // M0-A-R4：settings 缺失态经事实源显式授权 extract（等价生产 YAML 声明）
-const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" }; // 授权由事实源实时承载，helper 逐次读取确认
+const helperEnv = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_OWNER: "e2e", LM_JOB_EPOCH: "0" }; // B-B：候选携带代次 0（与登记行匹配）；owner 走受控派发身份哨兵
 // 注意：必须用异步 spawn——spawnSync 会阻塞本进程事件循环，mock server 无法应答 helper 的 fetch。
 // 故障面：候选队列是已存在文件，append 只需文件写权限——目录 chmod 挡不住，必须 chmod 文件本身。
-const runHelper = (jp = jobPath) => new Promise((resolve) => {
-  const ch = spawn(process.execPath, [helperPath, jp], { env: helperEnv });
+const helperEnvStandalone = { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" }; // B-B：standalone 直启（无 owner/epoch → fencing 跳过，兜底 rev；无 rev 旧 job 在真实流中已由 D-15 根修消除）
+const runHelperEnv = (env, jp = jobPath) => new Promise((resolve) => {
+  const ch = spawn(process.execPath, [helperPath, jp], { env });
+});
+const runHelper = (jp = jobPath) => runHelperEnv(helperEnv, jp);
+const runHelperStandalone = (jp = jobPath) => new Promise((resolve) => {
+  const ch = spawn(process.execPath, [helperPath, jp], { env: helperEnvStandalone });
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; ch.kill("SIGKILL"); resolve({ status: null, signal: "TIMEOUT" }); } }, 60000);
   ch.on("exit", (code, signal) => { if (!done) { done = true; clearTimeout(timer); resolve({ status: code, signal }); } });
@@ -145,77 +170,16 @@ const runHelper = (jp = jobPath) => new Promise((resolve) => {
 const queuePath = path.join(MEM_DIR, "pending-memories.jsonl");
 if (!fs.existsSync(queuePath)) fs.writeFileSync(queuePath, ""); // 确保文件在，chmod 才有意义
 fs.chmodSync(queuePath, 0o444); // 候选追加将 EACCES
-const rFail = await runHelper();
+const rFail = await runHelperStandalone();
 t("helper 入队失败保留 job + 非零退出", (rFail.status !== 0 || rFail.signal) && fs.existsSync(jobPath), `exit=${rFail.status} signal=${rFail.signal}`);
 fs.chmodSync(queuePath, 0o644);
 t("helper 入队失败候选未落盘", !fs.readFileSync(queuePath, "utf8").includes("MOCK_HELPER_CANDIDATE"));
-const rOk = await runHelper();
-t("恢复权限重跑成功且 job 清理", rOk.status === 0 && !fs.existsSync(jobPath), `exit=${rOk.status} signal=${rOk.signal}`);
+const rOk = await runHelperStandalone();
+t("恢复权限重跑成功（job 保留——B-B 生命周期收敛 server 侧；standalone 无账本语义）", rOk.status === 0 && fs.existsSync(jobPath), `exit=${rOk.status} signal=${rOk.signal}`);
 t("重跑候选已落盘", fs.existsSync(queuePath) && fs.readFileSync(queuePath, "utf8").includes("MOCK_HELPER_CANDIDATE"));
 
-// 旧 job 重跑不回退（v0.15.3 复核实锤：helper 每次跑换新 eid+刷新时间 → 旧 job 重跑退回新摘要）：
-// R1(rev=T1) 消费 → R2(rev=T2>T1, 同 session) 消费（B 取代 A）→ 重跑 R1 → active 必须仍是 B
-{
-  const mkJob = (name, rev, mark) => {
-    const p = path.join(jobsDir, `${name}.json`);
-    fs.writeFileSync(p, JSON.stringify({ sessionId: "s-rev-test", rev, date: "2026-11-17", cwd: "", texts: [`前文 ${mark}`, `后文（以此为准）${mark}`], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }));
-    return p;
-  };
-  const T1 = "2026-11-17T01:00:00.000Z", T2 = "2026-11-17T02:00:00.000Z";
-  const j1 = mkJob("rev-r1", T1, "R1MARK"), j2 = mkJob("rev-r2", T2, "R2MARK");
-  const r1run = await runHelper(j1);
-  t("R1 job 运行成功", r1run.status === 0, `exit=${r1run.status}`);
-  await call("memory_recall", { query: "触发 R1 消费" });
-  t("R1 摘要已入库", rows("SELECT 1 FROM memories WHERE content LIKE '%SUMMARY_R1MARK%' AND status='active'").length === 1);
-  const r2run = await runHelper(j2);
-  t("R2 job 运行成功", r2run.status === 0, `exit=${r2run.status}`);
-  await call("memory_recall", { query: "触发 R2 消费" });
-  t("R2 摘要取代 R1（active=B）", rows("SELECT 1 FROM memories WHERE status='active' AND tags LIKE 'summary,%' AND tags LIKE '%session:s-rev-test%'").length === 1
-    && rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_R2MARK%'").length === 1
-    && rows("SELECT 1 FROM memories WHERE status='superseded' AND content LIKE '%SUMMARY_R1MARK%'").length === 1);
-  // 保留 R1 的 job 副本（模拟「入队成功但 job 清理失败」的遗留），然后重跑
-  fs.writeFileSync(j1, JSON.stringify({ sessionId: "s-rev-test", rev: T1, date: "2026-11-17", cwd: "", texts: ["前文 R1MARK", "后文（以此为准）R1MARK"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }));
-  const r1rerun = await runHelper(j1);
-  t("R1 重跑成功（job 被清理）", r1rerun.status === 0 && !fs.existsSync(j1), `exit=${r1rerun.status}`);
-  await call("memory_recall", { query: "触发 R1 重放消费" });
-  t("重跑后 active 仍为 B（不回退到 A）", rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_R2MARK%'").length === 1
-    && rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_R1MARK%'").length === 0, JSON.stringify(rows("SELECT content, status FROM memories WHERE content LIKE '%SUMMARY_%'")));
-  t("重跑后摘要版本数仍为 2（不新增版本）", rows("SELECT 1 FROM memories WHERE tags LIKE '%session:s-rev-test%' AND kind='episode'").length === 2);
-  t("重跑的 fact 候选被稳定 eid 拦下（FACT_R1MARK 仍 1 条）", rows("SELECT 1 FROM memories WHERE content LIKE '%FACT_R1MARK%'").length === 1);
-}
-
-// 升级兼容：无 rev 的旧格式 job（v0.15.4 第五轮复核实锤：兜底时间戳不写回 → 重跑换身份退回新摘要）。
-// 流程：legacy L(无 rev) 首跑（helper 写回迁移 rev）→ 消费 → 新格式 B(rev 更晚) 取代 → 模拟遗留重跑 L → active 必须保持 B
-{
-  const llmCfg = { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" };
-  const legacyPath = path.join(jobsDir, "rev-legacy.json");
-  fs.writeFileSync(legacyPath, JSON.stringify({ sessionId: "s-legacy", date: "2026-11-17", cwd: "", texts: ["前文 LEGACYAMARK", "后文 LEGACYAMARK"], llm: llmCfg })); // 无 rev = 旧格式
-  const rlRun = await runHelper(legacyPath);
-  t("旧格式 job 首跑成功", rlRun.status === 0, `exit=${rlRun.status}`);
-  // 消费前捕获迁移 rev（消费后队列文件会被 rename 清理，必须在 call recall 之前读）
-  const legacyCand = fs.readFileSync(queuePath, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
-    .filter((r) => r?.sessionId === "s-legacy" && String(r?.tags || "").startsWith("summary,")).pop();
-  t("旧格式候选携带迁移 rev 与确定性 eid", !!legacyCand?.capturedAt && /^h-/.test(legacyCand?.eid || ""), `capturedAt=${legacyCand?.capturedAt}`);
-  await call("memory_recall", { query: "触发 legacy 消费" });
-  t("旧格式摘要已入库", rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_LEGACYAMARK%'").length === 1);
-  // 新格式 B（同 session，rev 晚于迁移 rev 1 秒）取代
-  const bRev = new Date(Date.parse(legacyCand.capturedAt) + 1000).toISOString();
-  const bPath = path.join(jobsDir, "rev-legacy-b.json");
-  fs.writeFileSync(bPath, JSON.stringify({ sessionId: "s-legacy", rev: bRev, date: "2026-11-17", cwd: "", texts: ["前文 LEGACYBMARK", "后文 LEGACYBMARK"], llm: llmCfg }));
-  const rbRun = await runHelper(bPath);
-  t("新格式 B 运行成功", rbRun.status === 0, `exit=${rbRun.status}`);
-  await call("memory_recall", { query: "触发 B 消费" });
-  t("B 取代旧格式摘要（active=B）", rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_LEGACYBMARK%'").length === 1
-    && rows("SELECT 1 FROM memories WHERE status='superseded' AND content LIKE '%SUMMARY_LEGACYAMARK%'").length === 1);
-  // 模拟遗留（写回后的形态：无 rev 的原始 job 首跑时 rev 已写回文件；遗留文件即带 rev 的这份）重跑
-  fs.writeFileSync(legacyPath, JSON.stringify({ sessionId: "s-legacy", rev: legacyCand.capturedAt, date: "2026-11-17", cwd: "", texts: ["前文 LEGACYAMARK", "后文 LEGACYAMARK"], llm: llmCfg }));
-  const rerun = await runHelper(legacyPath);
-  t("遗留旧格式 job 重跑成功", rerun.status === 0, `exit=${rerun.status}`);
-  await call("memory_recall", { query: "触发 legacy 重放消费" });
-  t("重跑后 active 仍为 B（迁移 rev 写回 + eid 拦截）", rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_LEGACYBMARK%'").length === 1
-    && rows("SELECT 1 FROM memories WHERE status='active' AND content LIKE '%SUMMARY_LEGACYAMARK%'").length === 0);
-  t("重跑后 s-legacy 摘要版本数仍为 2", rows("SELECT 1 FROM memories WHERE tags LIKE '%session:s-legacy%' AND kind='episode'").length === 2);
-}
+// 「旧 job 重跑不回退 / 跨会话取代拒绝 / legacy eid 稳定身份」命题已迁移至 tests/m0b-ba-transactions.test.mjs
+// （A8 revision 序回归 / A-m3 supersedes_conflict 终态 / R-7 佐证绕过面）——B-B 协议下直启 helper 无法构造
 await new Promise((r) => mock.close(r));
 
 console.log(`\n${pass} passed, ${fail} failed`);

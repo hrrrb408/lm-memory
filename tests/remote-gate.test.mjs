@@ -1304,5 +1304,7 @@ test('M11 已授权正常链路：授权 + loopback stub + 合成凭据 → 完�
   const receipts = path.join(jobsDir, 'receipts');
   assert.ok(fs.existsSync(receipts) && fs.readdirSync(receipts).some((f) => f.startsWith('s-m11')), '回执交接');
   assert.match(fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8'), /"op":"extract_done"/, '审计含链路完成事件');
-  assert.equal(fs.existsSync(jobPath), false, '成功后 job 清理（终态）');
+  // B-B：helper 不再自删 job（生命周期收敛 server 侧——settle epoch-CAS 后删）。本场景直启 helper
+  // 为 standalone 形态（无账本行），job 保留属预期终态；清理路径由 extract-jobs-e2e 派发链场景覆盖。
+  assert.equal(fs.existsSync(jobPath), true, 'B-B 协议：job 保留（清理收敛 server 侧，standalone 无账本语义）');
 });

@@ -5,8 +5,12 @@ import { test } from 'node:test';
 import { fixture } from './helpers.mjs';
 
 const sid = n => `session-00000000-0000-0000-0000-00000000000${n}`;
+const capAt = n => new Date(Date.UTC(2026, 10, n, 9)).toISOString();
+const registerJobLedger = (f, n) => { // B-B（R-2）：候选消费前账本行登记前置（rev = candidate 的 capturedAt）
+  f.db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?, ?, 'pending', 0, 0, ?)").run(sid(n), capAt(n), new Date().toISOString());
+};
 const candidate = (n, content, evidence, kind = 'fact') => JSON.stringify({
-  eid: `confirmed-${n}-${kind}-${content.length}-${content.charCodeAt(0)}`, sessionId: sid(n), kind, content, capturedAt: new Date(Date.UTC(2026,10,n,9)).toISOString(),
+  eid: `confirmed-${n}-${kind}-${content.length}-${content.charCodeAt(0)}`, sessionId: sid(n), kind, content, capturedAt: capAt(n), epoch: 0,
   eventDate: `2026-11-0${n}`, tags: `confirmed-outcome,session:${sid(n)}`,
   evidence: [{ message_index: 4, text: `确认结论：${evidence}` }],
 });
@@ -17,6 +21,7 @@ test('the same confirmed fact from two sessions stays one row and gains corrobor
   const file = path.join(f.dir, 'pending-memories.jsonl');
   appendFileSync(file, candidate(1, 'Viewer port is 7640.', 'Viewer port is 7640.') + '\n');
   appendFileSync(file, candidate(2, 'ｖｉｅｗｅｒ port is 7640', 'Viewer port is 7640.') + '\n');
+  registerJobLedger(f, 1); registerJobLedger(f, 2); // B-B（R-2）登记前置
   const hits = await f.recall({ query: 'Viewer port 7640' });
   assert.equal(hits.length, 1);
   const source = JSON.parse(await f.call('memory_source', { id: hits[0].id }));
@@ -37,6 +42,7 @@ test('different wording, a different kind, or the same session does not fabricat
   appendFileSync(file, candidate(1, 'Viewer port is 7640 now', 'Viewer port is 7640 now') + '\n');
   appendFileSync(file, candidate(3, 'viewer port is 7640', 'viewer port is 7640', 'procedure') + '\n');
   appendFileSync(file, candidate(1, 'Viewer port is 7640', 'Viewer port is 7640') + '\n');
+  registerJobLedger(f, 1); registerJobLedger(f, 3); // B-B（R-2）登记前置（n=1/3 两会话）
   const hits = await f.recall({ query: 'Viewer port 7640', limit: 20 });
   // fact 归一为 1 条（宽半角并入），procedure 是独立 kind（复审实锤：跨类型不是 EXISTS）
   assert.equal(hits.length, 3);

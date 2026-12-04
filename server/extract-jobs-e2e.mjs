@@ -76,11 +76,16 @@ const queuePath = path.join(MEM_DIR, "pending-memories.jsonl");
 const runHelper = (jp) => new Promise((resolve) => {
   // M0-A-R4：直启 helper 同样过 resolveRuntimePolicy 门——授权由事实源实时承载（settings.json 缺失态生效），
   // helper 逐次读取确认，保持各场景聚焦自身命题。
-  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0" } });
+  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_EPOCH: "0" } }); // B-B：候选携带代次 0（与登记行 lease_epoch=0 匹配，消费 fence 直通）
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; ch.kill("SIGKILL"); resolve({ status: null }); } }, 60000);
   ch.on("exit", (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ status: code }); } });
 });
+const registerLedger = (rev) => { // B-B（R-2）：登记前置——模拟 server 正常流 dispatchJob 的 ledgerRegister
+  const d = new DatabaseSync(DB);
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES ('s-ej', ?, 'pending', 0, 0, ?)").run(rev, new Date().toISOString());
+  d.close();
+};
 const mkJob = (name, texts, extra = {}) => {
   const p = path.join(jobsDir, name);
   fs.writeFileSync(p, JSON.stringify({
@@ -116,15 +121,18 @@ t("截断输出保留 job", fs.existsSync(j2b));
 
 // —— 场景 3：恢复 → 重跑成功 → 消费 → 账本 done（v0.16.1：全部候选处置完毕才 done）——
 mockMode = "healthy";
+registerLedger("2026-11-17T03:00:02.000Z");
 const r3 = await runHelper(j2);
-t("场景3 恢复重跑成功且 job 清理", r3.status === 0 && !fs.existsSync(j2), `exit=${r3.status}`);
+t("场景3 恢复重跑成功（job 保留至结算——B-B 生命周期收敛 server 侧）", r3.status === 0 && fs.existsSync(j2), `exit=${r3.status}`);
 await call("memory_recall", { query: "EJ_LLM_OK 触发消费" });
 t("重跑候选恰好入库一次", db().prepare("SELECT count(*) n FROM memories WHERE content LIKE '%EJ_LLM_OK%'").get().n === 1);
 const ledger = db().prepare("SELECT status, last_note FROM extract_jobs WHERE session_id='s-ej' AND revision='2026-11-17T03:00:02.000Z'").get();
 t("任务账本 done（回执全量核对）", ledger?.status === "done", JSON.stringify(ledger));
+t("结算 done 后 job 清理（server 侧收敛）", !fs.existsSync(j2), "settle 删除残留 job");
 
 // —— 场景 3b：双候选部分失败 → 账本不得 done；恢复后全部处置 → done（第八轮复核实锤：任意一条成功就 done）——
 const j3b = mkJob("ej-partial.json", ["部分失败场景消息 PFMARK"], { rev: "2026-11-17T03:00:04.000Z" });
+registerLedger("2026-11-17T03:00:04.000Z");
 const r3b = await runHelper(j3b);
 t("场景3b job 运行成功", r3b.status === 0, `exit=${r3b.status}`);
 { // 注入：拦截 PF summary 的写库——fact 成功、summary 失败留重试队列（内容唯一，不会被 EXISTS 绕过）
@@ -143,9 +151,11 @@ t("全部候选处置完毕后 done", done3b?.status === "done", JSON.stringify(
 // —— 场景 3c：零候选任务有明确终态（第八轮复核实锤：删文件后无账本记录）——
 mockMode = "zero";
 const j3c = mkJob("ej-zero.json", ["寒暄消息一", "寒暄消息二"], { rev: "2026-11-17T03:00:05.000Z" });
+registerLedger("2026-11-17T03:00:05.000Z");
 const r3c = await runHelper(j3c);
-t("场景3c 零候选 job 成功清理", r3c.status === 0 && !fs.existsSync(j3c), `exit=${r3c.status}`);
+t("场景3c 零候选 job 成功（保留至结算）", r3c.status === 0 && fs.existsSync(j3c), `exit=${r3c.status}`);
 await call("memory_recall", { query: "ZERO 触发结算" });
+t("零候选结算后 job 清理（server 侧收敛）", !fs.existsSync(j3c), "settle 删除残留 job");
 const zero = db().prepare("SELECT status, last_note FROM extract_jobs WHERE session_id='s-ej' AND revision='2026-11-17T03:00:05.000Z'").get();
 t("零候选任务终态 done(zero)，账本可查询", zero?.status === "done" && /zero/.test(zero?.last_note || ""), JSON.stringify(zero));
 mockMode = "healthy";
@@ -159,12 +169,12 @@ mockMode = "healthy";
   c1.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES ('s-ej', ?, 'pending', 0, ?)").run(revX, new Date().toISOString());
   const CLAIM = `UPDATE extract_jobs SET status='running', attempts=attempts+1, owner=?, updated_at=?
     WHERE session_id='s-ej' AND revision=? AND (status='pending' OR (status='running' AND updated_at < ?))`;
-  const leaseAgo = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+  const leaseAgo = new Date(Date.now() - 31 * 60 * 1000).toISOString(); // B-B：窗宽 30min（B-C 5min）下均过期
   const rA = c1.prepare(CLAIM).run("srv-A", new Date().toISOString(), revX, leaseAgo);
   const rB = c2.prepare(CLAIM).run("srv-B", new Date().toISOString(), revX, leaseAgo); // lease 内 → 必须抢不到
   const rowA = c1.prepare("SELECT owner, attempts FROM extract_jobs WHERE revision=?").get(revX);
   t("lease 内第二 server 抢不到（原子领取）", rA.changes === 1 && rB.changes === 0 && rowA.owner === "srv-A" && rowA.attempts === 1, `A=${rA.changes} B=${rB.changes} owner=${rowA.owner}`);
-  c1.prepare("UPDATE extract_jobs SET updated_at=? WHERE revision=?").run(new Date(Date.now() - 15 * 60 * 1000).toISOString(), revX); // 拨回租约外（与 leaseAgo 差 4 分钟，避免同毫秒生成导致严格小于不成立）
+  c1.prepare("UPDATE extract_jobs SET updated_at=? WHERE revision=?").run(new Date(Date.now() - 40 * 60 * 1000).toISOString(), revX); // 拨回租约外（>窗宽 30min；与 leaseAgo 差 9 分钟，避免同毫秒生成导致严格小于不成立）
   const rC = c2.prepare(CLAIM).run("srv-B", new Date().toISOString(), revX, leaseAgo);
   const rowC = c1.prepare("SELECT owner, attempts FROM extract_jobs WHERE revision=?").get(revX);
   t("lease 过期后可重领（attempts 递增）", rC.changes === 1 && rowC.owner === "srv-B" && rowC.attempts === 2, `C=${rC.changes} owner=${rowC.owner} attempts=${rowC.attempts}`);
@@ -207,6 +217,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
     attempts INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, revision))`);
   odb.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES (?,?,?,?,?)").run("s-old", "R-old", "running", 2, new Date().toISOString());
+  odb.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES (?,?,?,?,?)").run("s-old2", "R-old2", "running", 0, new Date().toISOString()); // B-B（R-2）：登记前置（旧表 CHECK 无 pending → seed running，启动迁移 running→pending）——零候选回执结清需账本行在场（register-then-settle 已废除）
   fs.mkdirSync(path.join(oldDir, "extraction-jobs", "receipts"), { recursive: true });
   fs.writeFileSync(path.join(oldDir, "extraction-jobs", "receipts", "s-old2-R-old2.json"), JSON.stringify({ sessionId: "s-old2", revision: "R-old2", eids: [], at: new Date().toISOString() }));
   odb.close();
@@ -252,7 +263,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   await startSecond();
   const alive = db().prepare("SELECT status, attempts FROM extract_jobs WHERE revision='2026-11-17T04:01:00.000Z'").get();
   t("有效租约内第五次执行不被归档（attempts=5 保留）", alive?.status === "running" && alive?.attempts === 5, JSON.stringify(alive));
-  dbw().prepare("UPDATE extract_jobs SET updated_at=? WHERE session_id='s-lease'").run(new Date(Date.now() - 11 * 60 * 1000).toISOString()); // 租约过期
+  dbw().prepare("UPDATE extract_jobs SET updated_at=? WHERE session_id='s-lease'").run(new Date(Date.now() - 31 * 60 * 1000).toISOString()); // 租约过期（>窗宽 30min）
   await startSecond();
   const dead = db().prepare("SELECT status FROM extract_jobs WHERE revision='2026-11-17T04:01:00.000Z'").get();
   t("租约过期后才判耗尽（第 6 次领取 → failed）", dead?.status === "failed", JSON.stringify(dead));
@@ -278,7 +289,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
 {
   const exJob = path.join(jobsDir, "s-exhaust-2026-11-17T04-03-00-000Z.json");
   fs.writeFileSync(exJob, JSON.stringify({ sessionId: "s-exhaust", rev: "2026-11-17T04:03:00.000Z", date: "2026-11-17", cwd: "", texts: ["耗尽测试甲", "耗尽测试乙"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }));
-  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, updated_at) VALUES ('s-exhaust','2026-11-17T04:03:00.000Z','running',5,'srv-other',NULL,?)").run(new Date(Date.now() - 11 * 60 * 1000).toISOString()); // 租约过期
+  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, updated_at) VALUES ('s-exhaust','2026-11-17T04:03:00.000Z','running',5,'srv-other',NULL,?)").run(new Date(Date.now() - 31 * 60 * 1000).toISOString()); // 租约过期（>窗宽）
   fs.appendFileSync(path.join(MEM_DIR, "pending-jobs.jsonl"), JSON.stringify({ sessionId: "s-exhaust", rev: "2026-11-17T04:03:00.000Z", jobFile: path.basename(exJob) }) + "\n");
   await call("memory_recall", { query: "耗尽测试" });
   const ex = db().prepare("SELECT status, attempts FROM extract_jobs WHERE revision='2026-11-17T04:03:00.000Z'").get();

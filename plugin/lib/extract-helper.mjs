@@ -40,6 +40,8 @@ if (job.llm?.model) {
   MODEL = process.env.LM_LLM_MODEL || "glm-5.3-flash"; MODEL_SRC = job.sessionModel ? `default(session provider ${job.sessionModel.provider} 不可映射)` : "default";
   BASE = process.env.LM_LLM_BASE || PROVIDER_MAP["zai-coding-cn"].baseURL;
 }
+// M0-B B-B（I-D）：spawn 快照绑定代次——LM_JOB_EPOCH 由 server claim 后注入；NaN → undefined → 候选无 epoch 字段 → 消费端隔离（R-1），不直通
+const JOB_EPOCH = Number.parseInt(process.env.LM_JOB_EPOCH, 10);
 const KEY_ENV = resolveJobKeyEnv(job); // M0-A: 单一事实源（job.llm.apiKeyEnv > 会话 provider 映射 > 默认 ZAI）
 console.error(`[extract] LLM: ${MODEL} @ ${BASE.replace(/^https?:\/\//, "").split("/")[0]} (来源: ${MODEL_SRC})`);
 // v0.16.4（第十一轮复核实锤：无 key 的提前返回在禁外发检查之前 → 禁外发+无 key 时 job 被删）：
@@ -268,13 +270,13 @@ if (!JOB_REV) {
   catch (e) { failJob("extract_rev_writeback_failed", { error: String(e.message || e).slice(0, 80) }); }
 }
 // A timed-out/reclaimed worker may not publish into a newer claim's task.
-const assertOwner = () => assertLease(path.join(MEM_DIR,"memory.db"),job.sessionId,JOB_REV,process.env.LM_JOB_OWNER);
+const assertOwner = () => assertLease(path.join(MEM_DIR,"memory.db"),job.sessionId,JOB_REV,process.env.LM_JOB_OWNER,Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // B-B：epoch 权威校验（无 epoch 的旧形态走迁移兼容，见 job-lease §3）
 const candEid = (kind, content) => "h-" + createHash("sha256").update(`${job.sessionId}|${JOB_REV}|${kind}|${content}`).digest("hex").slice(0, 24);
 const appendCandidate = (kind, content, tags, update = {}) => {
   const eid = candEid(kind, content);
   try {
     assertOwner();
-    appendQueue(CANDIDATES, { ...update, eid, sessionId: job.sessionId, date: job.date, kind, content: String(content).slice(0, 2000), tags, evidence, capturedAt: JOB_REV, extractedAt: new Date().toISOString(), eventDate: job.date });
+    appendQueue(CANDIDATES, { ...update, eid, sessionId: job.sessionId, date: job.date, kind, content: String(content).slice(0, 2000), tags, evidence, capturedAt: JOB_REV, extractedAt: new Date().toISOString(), eventDate: job.date, ...(Number.isInteger(JOB_EPOCH) ? { epoch: JOB_EPOCH } : {}) }); // B-B：发布携带代次（消费端权威 fence）
     producedEids.push(eid);
     return true;
   } catch (e) { console.error(`[extract] candidate enqueue failed: ${e.message}`); return false; }
@@ -302,11 +304,15 @@ if (enqueueFailed > 0) { // 未安全落盘的候选：保留 job 供重跑，�
 const safeName = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 const receiptsDir = path.join(MEM_DIR, "extraction-jobs", "receipts");
 try {
-  assertOwner();
+  assertOwner(); // B-B：epoch 快速失败层（权威在消费/结算端，TOCTOU 诚实声明）
   fs.mkdirSync(receiptsDir, { recursive: true });
-  fs.writeFileSync(path.join(receiptsDir, `${safeName(job.sessionId)}-${safeName(JOB_REV)}.json`),
-    JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, eids: producedEids, at: new Date().toISOString() }));
+  const receiptPath = path.join(receiptsDir, `${safeName(job.sessionId)}-${safeName(JOB_REV)}-e${JOB_EPOCH}.json`); // Q1：jobKey + epoch 文件名（同名覆盖结构性消除）
+  const tmp = `${receiptPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, epoch: JOB_EPOCH, eids: producedEids, at: new Date().toISOString() }), { mode: 0o600 });
+  fs.renameSync(tmp, receiptPath); // tmp+rename 原子写（对齐 job 重写/current.md 惯例）
 } catch (e) { failJob("extract_receipt_write_failed", { error: String(e.message || e).slice(0, 80) }); } // 回执写失败=任务未交接，保留重跑（候选 eid 幂等）
-fs.rmSync(jobPath, { force: true });
+// B-B（R-5）：删除 helper 自删 job 行为——job 文件生命周期收敛 server 侧：
+//   成功 → settleLedger done 后删除（epoch 已由结算 CAS 验证，旧代次永远删不到新代次的文件）；
+//   失败 → failJob 保留（不变）；耗尽 → dispatchJob 归档 failed/（领取后执行，代次一致）。
 console.error(`[extract] ${job.sessionId}: ${items.length} 条提炼, ${candidates} 候选入队, ${rejected} 凭据拒收`);
 process.exit(0);
