@@ -776,18 +776,36 @@ function checkJobFence(jobFence) {
   if (!jobFence) return { ok: true, fenced: false }; // 非候选路径（agent remember/correct 等，无 worker 代次语义）
   const jb = db.prepare("SELECT lease_epoch, status, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(jobFence.sessionId, jobFence.revision);
   if (!jb) return { ok: false, disposition: "no_ledger" }; // 账本不存在 → 绝不新增副作用（隔离语义由消费层先行）
-  if (jb.status === "done" || jb.status === "failed") return { ok: false, disposition: "terminal", status: jb.status }; // 终态 → 仅幂等处置
-  if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending 等（未 claim）→ 不标
-  if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标
-  if (jobFence.owner && jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // P1-2：身份绑定
+  // B-B 最终契约收口（BBR-1/BBR-2）判定序：身份完整性（owner/epoch 强制）→ 代次 → owner 相等 →
+  // **最后**才是任务状态（terminal 幂等确认）——外审反例「stale-terminal 组合仍写标记」由判定序修复。
+  // 身份四元组缺失任一 → bad_identity（生产禁止直通；standalone 测试走独立受控入口，不经本函数）。
+  if (typeof jobFence.owner !== "string" || !jobFence.owner || !Number.isInteger(jobFence.epoch) || jobFence.epoch < 1)
+    return { ok: false, disposition: "bad_identity" };
+  if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending（未 claim）等非执行态 → 不标
+  if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标（先于一切状态语义）
+  if (jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // BBR-1：owner 相等强制
+  if (jb.status === "done" || jb.status === "failed") return { ok: false, disposition: "terminal", status: jb.status }; // 当前代次终态 → 仅幂等确认
   return { ok: true, fenced: true };
 }
 // B-B 定向整改（P0-02）：统一 fenced disposition——所有终态/拒绝出口在同一事务内落盘处置事实，
 // 杜绝「事务外 dedupe 写入绕过 jobFence」（外审反例：旧 epoch 短内容候选在 too_short 分支写 cand:eid）。
 //   terminal → 幂等标记 cand:eid=jobKey（防重放，不新增副作用）；stale_epoch/bad_status/no_ledger/owner_mismatch → 不标（Q5）。
+// BBR-2：统一拒绝处置入口（事务外预检分支的标记全部收口于此）——事务内 fence 复检：
+// 当前代次匹配 → 标记 cand:eid=jobKey（正常终态拒绝，防重放）；接管/失配 → 零持久化（旧代次不写标记）。
+function fencedReject(metaKey, jobFence, reason, detail = {}) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const fence = checkJobFence(jobFence);
+    if (!fence.ok) { db.exec("COMMIT"); audit(reason, detail); return false; } // 零持久化（旧代次/身份不符）
+    if (metaKey) markDedupe(metaKey, jobFence);
+    db.exec("COMMIT");
+    audit(reason, detail);
+    return true;
+  } catch (e) { try { db.exec("ROLLBACK"); } catch {} console.error("[memory] fenced reject:", e.message); return false; }
+}
 function fencedDisposition(dedupeKey, jobFence, fence, detail = {}) {
-  if (dedupeKey && fence.disposition === "terminal") markDedupe(dedupeKey, jobFence);
-  db.exec("COMMIT"); // 处置事实提交（无其他副作用则空事务释放写锁）
+  // BBR-2：terminal 重复候选只允许**确认已有处置结果**——不创建新的消费标记（零持久化业务副作用）。
+  db.exec("COMMIT"); // 空事务释放写锁
   audit("candidate_fenced", { eid: dedupeKey, disposition: fence.disposition, status: fence.status, ...detail });
   return { ok: false, reason: `jobfence_${fence.disposition}` };
 }
@@ -980,7 +998,7 @@ function ingestCandidates() {
         const candRev = String(rec.capturedAt || "");
         if (candRev && oldRev && candRev <= oldRev) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(metaKey); return true; }
       }
-      const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), epoch: rec.epoch } }); // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
+      const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
       // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
       return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict"].includes(c.reason);
     }
@@ -995,7 +1013,7 @@ function ingestCandidates() {
       }
       supersedesId = old.id;
     }
-    const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, supersedesId, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), epoch: rec.epoch } }); // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
+    const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, supersedesId, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
     // M0-B B-A（R-7）：supersedes_conflict = 终态拒绝（目标行已被用户动作移出 active 链，迟到候选重试永不可能成功）——
     // 标记与审计由 commitMemoryTx 终态出口负责；此处审计消费端视角（终态丢弃）
     if (c.reason === "supersedes_conflict") audit("candidate_supersedes_conflict", { eid: rec.eid, supersedesId });
