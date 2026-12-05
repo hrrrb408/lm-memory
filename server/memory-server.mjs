@@ -412,6 +412,33 @@ try {
     try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0"); } catch {} // B-B：现有库回填 0（幂等增列惯例，重复启动无副作用）
     try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"); } catch {} // BC-1：租约到期时刻（NULL=历史行，视为已过期可接管）
     try { db.exec("ALTER TABLE extract_jobs ADD COLUMN hb_seq INTEGER"); } catch {} // BC-1：心跳单调序号（积压旧 seq 不可续活）
+    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0"); } catch {} // BC-3：旧版本 Worker 遗产行隔离标记
+    // ---------- BC-3 迁移门（五步顺序固定，schema_version 幂等；设计 docs/m0-b/bc/00-bc-design.md §3.1） ----------
+    const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? "1"; } catch { return "1"; } })();
+    if (schemaVersion !== "2") {
+      audit("bc3_migration_start", { from: schemaVersion });
+      // 步 1：停派发——迁移在启动同步序列内完成，respawn/派发在迁移之后启动（顺序天然满足）；显式落审计。
+      audit("bc3_migration_step1_dispatch_paused", {});
+      // 步 2：隔离旧 Worker——升级时刻的全部存量 running 行打 legacy_fenced（旧版本遗产，新版本不信任：心跳/续租/结算全拒）。
+      const step2 = db.prepare("UPDATE extract_jobs SET legacy_fenced=1 WHERE status='running' AND legacy_fenced=0").run();
+      audit("bc3_migration_step2_legacy_fenced", { count: step2.changes });
+      // 步 3：幂等加列（上方 ALTER 已完成——本步为显式里程碑审计）。
+      audit("bc3_migration_step3_columns_ready", {});
+      // 步 4：历史数据只打标不伪造——epoch=0/旧标记/异常 owner。
+      const step4a = db.prepare("UPDATE extract_jobs SET legacy_fenced=1 WHERE lease_epoch=0 AND legacy_fenced=0").run(); // epoch=0 历史行：保持原状态，打标隔离（不伪造合法代次）
+      const nullOwner = db.prepare("SELECT session_id, revision FROM extract_jobs WHERE status IN ('running','pending') AND (owner IS NULL OR owner='')").all();
+      const step4b = db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-owner-null-migrated' WHERE status IN ('running','pending') AND (owner IS NULL OR owner='')").run(); // 异常历史账本隔离（外审非阻断边界：该形态永不作为合法 claim）
+      audit("bc3_migration_step4_history_tagged", { epoch0: step4a.changes, ownerNullFenced: step4b.changes });
+      const legacyMarks = db.prepare("SELECT key, value FROM meta WHERE value='1' AND key LIKE 'cand:%'").all();
+      for (const r of legacyMarks) { // cand:eid=1 旧标记迁出等式集合（保留审计，value 语义不变）
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`legacy-1:${r.key}`, r.value);
+        db.prepare("DELETE FROM meta WHERE key=?").run(r.key);
+      }
+      audit("bc3_migration_step4_legacy_marks_migrated", { count: legacyMarks.length });
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run();
+      // 步 5：恢复派发（迁移同步完成后由既有启动序列自然恢复）。
+      audit("bc3_migration_step5_complete", { ownerNullSessions: nullOwner.length });
+    }
   }
 } catch (e) { console.error("[memory] extract_jobs ledger init:", e.message); }
 const LEDGER_LEASE_MS = LEASE_WINDOW_MS; // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
@@ -474,7 +501,14 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
       try {
         // P0-04：账本复检、处置集合读取、双向集合等式、结算 CAS、outbox 全部纳入同一事务——
         // 外审反例：两连接在 disposed 检查后、BEGIN 前插入 cand:late → 错误结算 zero-candidate。
-        const prior = db.prepare("SELECT status, lease_epoch, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+        const prior = db.prepare("SELECT status, lease_epoch, owner, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+        if (prior && prior.legacy_fenced) { // BC-3：遗产行回执 → stale 归档（不结算、不升级）
+          db.exec("ROLLBACK");
+          fs.mkdirSync(staleDir, { recursive: true });
+          fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
+          audit("settle_receipt_legacy_fenced_archived", { sessionId: sid, revision: rev });
+          continue;
+        }
         if (!prior) { // 账本缺失 → 归档（R-5，register-then-settle 已废除）
           db.exec("ROLLBACK");
           fs.mkdirSync(orphanDir, { recursive: true });
@@ -489,6 +523,12 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
           if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true }); // BC-2/B2-03：已归档过 → 顶层副本是冗余，收敛
           else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
           audit("settle_stale_receipt_archived", { sessionId: sid, revision: rev, receiptEpoch: rcEpoch, ledgerEpoch: prior.lease_epoch, ledgerStatus: prior.status });
+          continue;
+        }
+        if (typeof prior.owner !== "string" || !prior.owner) { // BC-3：账本侧 owner 非空强制（外审非阻断边界——NULL/空 owner 账本行=异常历史，行转 failed 隔离，永不作为合法 claim）
+          db.exec("ROLLBACK");
+          db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-owner-null-migrated' WHERE session_id=? AND revision=?").run(sid, rev);
+          audit("settle_ledger_owner_null_fenced", { sessionId: sid, revision: rev });
           continue;
         }
         if (prior.owner !== rcOwner) { // BBR-1：回执 owner 与账本 owner 必须相等（错误 owner 绝不置 done）——回执保留顶层
@@ -799,7 +839,7 @@ function regenerateCurrentMdLocked() {
 // 错误新增记忆；running 旧 epoch 正确拒绝；running 当前 epoch 正常成功（唯一放行形态）。
 function checkJobFence(jobFence) {
   if (!jobFence) return { ok: true, fenced: false }; // 非候选路径（agent remember/correct 等，无 worker 代次语义）
-  const jb = db.prepare("SELECT lease_epoch, status, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(jobFence.sessionId, jobFence.revision);
+  const jb = db.prepare("SELECT lease_epoch, status, owner, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(jobFence.sessionId, jobFence.revision);
   if (!jb) return { ok: false, disposition: "no_ledger" }; // 账本不存在 → 绝不新增副作用（隔离语义由消费层先行）
   // B-B 最终契约收口（BBR-1/BBR-2）判定序：身份完整性（owner/epoch 强制）→ 代次 → owner 相等 →
   // **最后**才是任务状态（terminal 幂等确认）——外审反例「stale-terminal 组合仍写标记」由判定序修复。
@@ -807,6 +847,7 @@ function checkJobFence(jobFence) {
   if (typeof jobFence.owner !== "string" || !jobFence.owner || !Number.isInteger(jobFence.epoch) || jobFence.epoch < 1)
     return { ok: false, disposition: "bad_identity" };
   if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending（未 claim）等非执行态 → 不标
+  if (jb.legacy_fenced) return { ok: false, disposition: "legacy_fenced" }; // BC-3：旧版本 Worker 遗产行——心跳/续租/结算/标记全拒（不自动升级为合法当前代次）
   if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标（先于一切状态语义）
   if (jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // BBR-1：owner 相等强制
   // 不可达分支清理（BBR 最终收口）：done/failed 已被上方 bad_status 拦截（非 running），terminal 幂等确认
