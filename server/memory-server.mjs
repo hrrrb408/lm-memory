@@ -520,8 +520,10 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         if (prior.lease_epoch !== rcEpoch) { // 代次失配 → 旧代回执归档，绝不改变当前任务状态
           db.exec("ROLLBACK");
           fs.mkdirSync(staleDir, { recursive: true });
+          faultPoint("beforeArchiveRename");
           if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true }); // BC-2/B2-03：已归档过 → 顶层副本是冗余，收敛
           else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
+          faultPoint("afterArchiveRename");
           audit("settle_stale_receipt_archived", { sessionId: sid, revision: rev, receiptEpoch: rcEpoch, ledgerEpoch: prior.lease_epoch, ledgerStatus: prior.status });
           continue;
         }
@@ -945,7 +947,9 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 事件与内容同事务持久（outbox）：COMMIT 后二者要么都在、要么都不在
     db.prepare("INSERT INTO outbox (eid, ts, op, payload) VALUES (?,?,?,?)").run(randomUUID(), t, announceOp, JSON.stringify({ id, kind, content: clip200(c), tags: String(tags), source })); // v0.16.1：事务内事件也带 eid（复核实锤：主路径 remember 事件一直 eid=null，重放重复注入）
     if (dedupeKey) markDedupe(dedupeKey, jobFence); // 成功路径：标记在提交事务内（R-5，B-B 值=jobKey）
+    faultPoint("beforeCommit");
     db.exec("COMMIT");
+    faultPoint("afterCommit");
   } catch (e) { db.exec("ROLLBACK"); throw e; }
   flushOutbox(); // 事务外尽力投递；失败留队，后续补发（不回滚已提交内容）
   return { ok: true, id };
@@ -1097,6 +1101,15 @@ function ingestCandidates() {
 const HEARTBEAT_DIR = path.join(MEM_DIR, "extraction-jobs", "heartbeat");
 const HEARTBEAT_SKEW_MS = 10_000; // 心跳新鲜度容忍偏移
 const HEARTBEAT_MAX_AGE_MS = 60 * 60 * 1000; // 拒绝心跳文件的残留清理阈值
+// ---------- BC-4 故障注入钩子（仅 env 显式启用；生产零开销） ----------
+// LM_FAULT=<point>：命中点位时审计 fault_injected 并按 LM_FAULT_ACTION 执行（exit=进程即死，模拟崩溃）。
+// 用途：事务提交前后 / 文件归档前后的真实崩溃恢复验证（B4 矩阵）。
+function faultPoint(name) {
+  if (process.env.LM_FAULT !== name) return;
+  audit("fault_injected", { point: name, action: process.env.LM_FAULT_ACTION ?? "exit" });
+  if ((process.env.LM_FAULT_ACTION ?? "exit") === "exit") process.exit(9);
+  if (process.env.LM_FAULT_ACTION === "sleep30") { const t0 = Date.now(); while (Date.now() - t0 < 30_000) {} } // 同步挂起（阻塞事件循环——事务保持开启，供 SIGKILL 注入）
+}
 function renewHeartbeats() {
   if (!fs.existsSync(HEARTBEAT_DIR)) return;
   const t = now();
