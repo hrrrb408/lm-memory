@@ -5,8 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 // 本机可执行 helper 即本机信任域，与 M0-A 授权模型正交，不扩大不收缩）。代次由 ledgerClaim
 // 原子分配（递增+取值同语句），接管必然 +1；旧代次的任何发布被此处快速失败（权威在消费端
 // fence 与结算端 CAS——分层见设计 v1.1 §2.3，发布层 TOCTOU 诚实声明）。
-// 窗宽单一事实源：server 侧 import 本常量（B-C 按 Q3 调整为 5min，压力测试后可调，调整须修订记录）。
-export const LEASE_WINDOW_MS = 30 * 60 * 1000;
+// 窗宽单一事实源：server 侧 import 本常量。B-C（2026-12-05）调整为 5min + 心跳 30s 续期：assertLease 活性窗以 updated_at 为准（续租同写 updated_at），ledger_claim/settle 的租约过期判定以 lease_until 为准。
+export const LEASE_WINDOW_MS = 5 * 60 * 1000; // BC-1：5min 租约（心跳 30s 续期；裁决 2026-12-05 任务书顺序值）
 export function assertLease(dbPath, sessionId, revision, owner, epoch) {
   if (!owner) return; // standalone recovery/test helper（隔离哨兵路径：生产执行身份必须完整绑定，见下）
   const db = new DatabaseSync(dbPath, { readOnly: true });

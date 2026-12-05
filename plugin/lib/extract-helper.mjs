@@ -42,6 +42,28 @@ if (job.llm?.model) {
 }
 // M0-B B-B（I-D）：spawn 快照绑定代次——LM_JOB_EPOCH 由 server claim 后注入；NaN → undefined → 候选无 epoch 字段 → 消费端隔离（R-1），不直通
 const JOB_EPOCH = Number.parseInt(process.env.LM_JOB_EPOCH, 10);
+// —— BC-1 心跳通道（helper 不写生产库；心跳写文件，由 server 10s 节拍消费续租）——
+const HB_DIR = path.join(MEM_DIR, "extraction-jobs", "heartbeat");
+let HB_SEQ = 0;
+let HB_TIMER = null;
+function startHeartbeat(sid, rev, owner, epoch) {
+  if (!owner || !Number.isInteger(epoch)) return; // standalone 哨兵路径（无身份）不写心跳
+  try {
+    fs.mkdirSync(HB_DIR, { recursive: true });
+    const key = Buffer.from(`${sid}|${rev}`).toString("base64url");
+    const fp = path.join(HB_DIR, `${key}-e${epoch}.json`);
+    const beat = () => {
+      HB_SEQ += 1;
+      const tmp = `${fp}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ sessionId: sid, revision: rev, owner, epoch, seq: HB_SEQ, at: new Date().toISOString() }), { mode: 0o600 });
+      fs.renameSync(tmp, fp); // 原子写（server 读到半写文件的唯一形态是 rename 前的旧版/无文件）
+    };
+    beat();
+    HB_TIMER = setInterval(beat, 30_000); // 心跳 30s（任务书 B-C 顺序值）；进程退出自然终止
+    HB_TIMER.unref?.();
+  } catch (e) { console.error("[helper] heartbeat start:", e.message); }
+}
+function stopHeartbeat() { if (HB_TIMER) { clearInterval(HB_TIMER); HB_TIMER = null; } }
 const KEY_ENV = resolveJobKeyEnv(job); // M0-A: 单一事实源（job.llm.apiKeyEnv > 会话 provider 映射 > 默认 ZAI）
 console.error(`[extract] LLM: ${MODEL} @ ${BASE.replace(/^https?:\/\//, "").split("/")[0]} (来源: ${MODEL_SRC})`);
 // v0.16.4（第十一轮复核实锤：无 key 的提前返回在禁外发检查之前 → 禁外发+无 key 时 job 被删）：
@@ -167,7 +189,7 @@ async function postWithBoundRedirects(url, bodyObj, maxHops = 2) {
 }
 // 任务失败：保留 job 文件（server 孤儿回收会重跑；幂等由候选 eid 保证）+ 非零退出。
 // 覆盖：LLM 调用失败 / rev 写回失败 / 候选入队失败——绝不把「没提炼成」伪装成「成功跑完」（第七轮外审 §4）。
-const failJob = (op, detail) => {
+const failJob = (op, detail) => { stopHeartbeat();
   audit(op, { sessionId: job.sessionId, ...detail });
   console.error(`[extract] ${job.sessionId}: ${op} ${JSON.stringify(detail)} —— job 保留待重跑`);
   process.exit(1);
@@ -269,6 +291,7 @@ if (!JOB_REV) {
   try { fs.writeFileSync(jobPath, JSON.stringify({ ...job, rev: JOB_REV }), { mode: 0o600 }); } // M0-A (R2-5)：job 重写保持 0600
   catch (e) { failJob("extract_rev_writeback_failed", { error: String(e.message || e).slice(0, 80) }); }
 }
+startHeartbeat(job.sessionId, JOB_REV, process.env.LM_JOB_OWNER, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // BC-1：身份就绪即开始心跳（standalone 无身份不跳）
 // A timed-out/reclaimed worker may not publish into a newer claim's task.
 const assertOwner = () => assertLease(path.join(MEM_DIR,"memory.db"),job.sessionId,JOB_REV,process.env.LM_JOB_OWNER,Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // B-B：epoch 权威校验（无 epoch 的旧形态走迁移兼容，见 job-lease §3）
 const candEid = (kind, content) => "h-" + createHash("sha256").update(`${job.sessionId}|${JOB_REV}|${kind}|${content}`).digest("hex").slice(0, 24);

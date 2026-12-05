@@ -84,7 +84,10 @@ const runHelper = (jp) => new Promise((resolve) => {
 const registerLedger = (rev) => { // B-B（R-2）：登记前置——running = 模拟「已 claim」形态（直启 helper 等价 claim 后运行；assertLease 要求 running + epoch/owner 匹配）
   const d = new DatabaseSync(DB);
   d.exec(`CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`); // 与 server schema 一致（场景 1 在 server 首启前直启 helper）
-  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-ej', ?, 'running', 1, 'e2e-standalone', 1, ?)").run(rev, new Date().toISOString());
+  // BC-1：server 10s 节拍会在 job 文件落地后自动登记 pending 行（先于本登记）——upsert 升级为
+  // 「已 claim」形态（running + 有效租约），确保直启 helper 的 assertLease 放行。
+  d.prepare(`INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, updated_at) VALUES ('s-ej', ?, 'running', 1, 'e2e-standalone', 1, ?, 0, ?)
+    ON CONFLICT(session_id, revision) DO UPDATE SET status='running', attempts=1, owner='e2e-standalone', lease_epoch=1, lease_until=excluded.lease_until, hb_seq=0, updated_at=excluded.updated_at`).run(rev, new Date(Date.now() + 5 * 60_000).toISOString(), new Date().toISOString());
   d.close();
 };
 const mkJob = (name, texts, extra = {}) => {
@@ -258,7 +261,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   const leaseJob = path.join(jobsDir, "s-lease-2026-11-17T04-01-00-000Z.json");
   fs.writeFileSync(leaseJob, JSON.stringify({ sessionId: "s-lease", rev: "2026-11-17T04:01:00.000Z", date: "2026-11-17", cwd: "", texts: ["租约测试甲", "租约测试乙"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }));
   const oldT = new Date(Date.now() - 3 * 60 * 1000); fs.utimesSync(leaseJob, oldT, oldT);
-  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, updated_at) VALUES ('s-lease','2026-11-17T04:01:00.000Z','running',5,'srv-other',NULL,?)").run(new Date().toISOString());
+  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, lease_until, hb_seq, updated_at) VALUES ('s-lease','2026-11-17T04:01:00.000Z','running',5,'srv-other',NULL,?,0,?)").run(new Date(Date.now() + 4 * 60_000).toISOString(), new Date().toISOString()); // BC-1：租约还有 4min（有效租约内）
   const startSecond = () => new Promise((resolve) => {
     // M0-A-R4：授权由事实源承载（本场景聚焦租约耗尽语义，不测授权门——授权态见 6g/6h/M5）
     const ch = spawn(process.execPath, [fileURLToPath(new URL("./memory-server.mjs", import.meta.url))], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_EMBED: "0" }, stdio: ["ignore", "ignore", "ignore"] });
@@ -267,7 +270,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   await startSecond();
   const alive = db().prepare("SELECT status, attempts FROM extract_jobs WHERE revision='2026-11-17T04:01:00.000Z'").get();
   t("有效租约内第五次执行不被归档（attempts=5 保留）", alive?.status === "running" && alive?.attempts === 5, JSON.stringify(alive));
-  dbw().prepare("UPDATE extract_jobs SET updated_at=? WHERE session_id='s-lease'").run(new Date(Date.now() - 31 * 60 * 1000).toISOString()); // 租约过期（>窗宽 30min）
+  dbw().prepare("UPDATE extract_jobs SET lease_until=? WHERE session_id='s-lease'").run(new Date(Date.now() - 1000).toISOString()); // BC-1：租约过期（lease_until 拨回过去——接管条件字段）
   await startSecond();
   const dead = db().prepare("SELECT status FROM extract_jobs WHERE revision='2026-11-17T04:01:00.000Z'").get();
   t("租约过期后才判耗尽（第 6 次领取 → failed）", dead?.status === "failed", JSON.stringify(dead));
@@ -293,7 +296,7 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
 {
   const exJob = path.join(jobsDir, "s-exhaust-2026-11-17T04-03-00-000Z.json");
   fs.writeFileSync(exJob, JSON.stringify({ sessionId: "s-exhaust", rev: "2026-11-17T04:03:00.000Z", date: "2026-11-17", cwd: "", texts: ["耗尽测试甲", "耗尽测试乙"], llm: { model: "mock", baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: "LM_TEST_KEY" } }));
-  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, updated_at) VALUES ('s-exhaust','2026-11-17T04:03:00.000Z','running',5,'srv-other',NULL,?)").run(new Date(Date.now() - 31 * 60 * 1000).toISOString()); // 租约过期（>窗宽）
+  dbw().prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, last_note, lease_until, hb_seq, updated_at) VALUES ('s-exhaust','2026-11-17T04:03:00.000Z','running',5,'srv-other',NULL,?,0,?)").run(new Date(Date.now() - 60_000).toISOString(), new Date(Date.now() - 6 * 60_000).toISOString()); // BC-1：租约已过期 1min
   fs.appendFileSync(path.join(MEM_DIR, "pending-jobs.jsonl"), JSON.stringify({ sessionId: "s-exhaust", rev: "2026-11-17T04:03:00.000Z", jobFile: path.basename(exJob) }) + "\n");
   await call("memory_recall", { query: "耗尽测试" });
   const ex = db().prepare("SELECT status, attempts FROM extract_jobs WHERE revision='2026-11-17T04:03:00.000Z'").get();

@@ -410,6 +410,8 @@ try {
       PRIMARY KEY (session_id, revision))`);
     try { db.exec("ALTER TABLE extract_jobs ADD COLUMN owner TEXT"); } catch {}
     try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0"); } catch {} // B-B：现有库回填 0（幂等增列惯例，重复启动无副作用）
+    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"); } catch {} // BC-1：租约到期时刻（NULL=历史行，视为已过期可接管）
+    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN hb_seq INTEGER"); } catch {} // BC-1：心跳单调序号（积压旧 seq 不可续活）
   }
 } catch (e) { console.error("[memory] extract_jobs ledger init:", e.message); }
 const LEDGER_LEASE_MS = LEASE_WINDOW_MS; // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
@@ -423,10 +425,13 @@ function ledgerRegister(sessionId, revision) { // 接收即登记；返回是否
 function ledgerClaim(sessionId, revision, owner) { // M0-B B-B 原子领取：租约窗条件 + epoch 单调递增 + RETURNING 同语句取值（R-2）+ extract_claimed 事件同事务（R-6）
   db.exec("BEGIN IMMEDIATE");
   try {
-    const claimed = db.prepare(`UPDATE extract_jobs SET status='running', attempts=attempts+1, owner=?, lease_epoch=lease_epoch+1, updated_at=?
-      WHERE session_id=? AND revision=? AND (status='pending' OR (status='running' AND updated_at < ?))
-      RETURNING lease_epoch`) // R-2：代次返回值与递增同一原子语句（RETURNING）；Q4：attempts 与 epoch 同语句双计数
-      .get(String(owner), now(), String(sessionId), String(revision), new Date(Date.now() - LEDGER_LEASE_MS).toISOString());
+    const t = now();
+    const until = new Date(Date.now() + LEDGER_LEASE_MS).toISOString(); // BC-1：领取即赋租约（5min 窗，心跳续期）
+    const claimed = db.prepare(`UPDATE extract_jobs SET status='running', attempts=attempts+1, owner=?, lease_epoch=lease_epoch+1, updated_at=?, lease_until=?, hb_seq=0
+      WHERE session_id=? AND revision=? AND (status='pending' OR (status='running' AND (lease_until IS NULL OR lease_until < ?)))
+      RETURNING lease_epoch`) // R-2：代次返回值与递增同一原子语句（RETURNING）；Q4：attempts 与 epoch 同语句双计数。
+      // BC-1：接管条件 = 租约过期（lease_until IS NULL 视为历史行已过期；NULL 永不复活——过期租约只能被更高代次接管）
+      .get(String(owner), t, until, String(sessionId), String(revision), t);
     if (!claimed) { db.exec("COMMIT"); return null; } // 抢不到：他人持有效租约 / 已终态（空事务仅释放写锁）
     outboxInsert("extract_claimed", { sessionId: String(sessionId), revision: String(revision), epoch: claimed.lease_epoch, owner: String(owner) }); // R-6：领取事实入事务
     db.exec("COMMIT");
@@ -1028,6 +1033,37 @@ function ingestCandidates() {
   });
   if (r.read) audit("ingest_candidates", r);
   return r.ok;
+}
+// ---------- BC-1 心跳续租（M0-B B-C 批次） ----------
+// helper 心跳通道：心跳写文件 extraction-jobs/heartbeat/<b64url(jobKey)>-e<epoch>.json（helper 不写生产库）；
+// server 10s 节拍读心跳 → 事务内**条件续租 CAS**（五重联合约束：owner+epoch+running+租约有效+seq 单调），
+// 另有心跳新鲜度校验（|now-at|≤10s 容忍偏移）——seq 单调性**不替代**新鲜度校验（裁决 2026-12-05 明示）。
+// 过期租约不可重新激活（续租 CAS 带 lease_until > now）；接管只能由 ledgerClaim 走更高代次。
+const HEARTBEAT_DIR = path.join(MEM_DIR, "extraction-jobs", "heartbeat");
+const HEARTBEAT_SKEW_MS = 10_000; // 心跳新鲜度容忍偏移
+const HEARTBEAT_MAX_AGE_MS = 60 * 60 * 1000; // 拒绝心跳文件的残留清理阈值
+function renewHeartbeats() {
+  if (!fs.existsSync(HEARTBEAT_DIR)) return;
+  const t = now();
+  const nowMs = Date.now();
+  for (const f of fs.readdirSync(HEARTBEAT_DIR).filter((x) => x.endsWith(".json"))) {
+    const fp = path.join(HEARTBEAT_DIR, f);
+    try {
+      const hb = JSON.parse(fs.readFileSync(fp, "utf8"));
+      if (Math.abs(nowMs - Date.parse(hb.at)) > HEARTBEAT_SKEW_MS) { // 新鲜度校验（独立于 seq 单调）
+        audit("hb_clock_skew_rejected", { file: f, at: hb.at });
+        if (nowMs - fs.statSync(fp).mtimeMs > HEARTBEAT_MAX_AGE_MS) fs.rmSync(fp, { force: true });
+        continue;
+      }
+      const until = new Date(nowMs + LEDGER_LEASE_MS).toISOString();
+      const upd = db.prepare(`UPDATE extract_jobs SET lease_until=?, hb_seq=?, updated_at=?
+        WHERE session_id=? AND revision=? AND owner=? AND lease_epoch=? AND status='running'
+          AND lease_until > ? AND (hb_seq IS NULL OR hb_seq < ?)`)
+        .run(until, Number(hb.seq) || 0, t, String(hb.sessionId), String(hb.revision), String(hb.owner), Number(hb.epoch), t, Number(hb.seq) || 0);
+      if (upd.changes === 1) fs.rmSync(fp, { force: true }); // 消费掉（同 seq 重放天然拒绝：hb_seq >= seq）
+      else audit("hb_rejected", { file: f, owner: String(hb.owner ?? ""), epoch: hb.epoch, seq: hb.seq }); // 五重约束任一失败（含旧代次迟到心跳/过期租约）
+    } catch (e) { console.error("[memory] heartbeat renew:", e.message); }
+  }
 }
 function ingestAll() { // 先消化自动采集与提炼候选，保证刚结束的会话可被检索；有新增则刷新派生视图
   let n = 0;
@@ -1637,6 +1673,7 @@ ingestAll(); // 启动即消化采集卡与提炼候选队列（v0.15 统一提�
 if (EMB_ENABLED) { void getEmbedder().then(() => getEmbedderEn()); void backfillEmbeddings(); } // 启动即预热双模型 + 后台回填（空库时 backfill 无活，预热让首次写入免付冷启动）
 try { const sr = sleepPassAnnounced(); } catch (e) { console.error("[memory] startup sleep pass:", e.message); } // v0.7 启动整理
 setInterval(() => { try { ingestAll(); sleepPassAnnounced(); void backfillEmbeddings(); } catch {} }, 12 * 3600 * 1000).unref(); // 每 12h 巡检：消化队列 + 休眠整理 + 补嵌
+setInterval(() => { try { renewHeartbeats(); ingestAll(); } catch {} }, 10_000).unref(); // BC-1：10s 节拍 = 心跳续租 + 消费检查（任务书 B-C 顺序值）
 void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取 → spawn（v0.16.2：耗尽判定在领取之后）
   const MAX_ATTEMPTS = 5;
   const respawnOldJobs = async (label) => {
