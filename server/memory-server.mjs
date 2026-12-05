@@ -453,9 +453,9 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         audit("settle_receipt_unparseable_archived", { file: f, error: String(e.message).slice(0, 80) });
         continue;
       }
-      const sid = rc?.sessionId, rev = rc?.revision, rcEpoch = rc?.epoch, rcEids = rc?.eids;
+      const sid = rc?.sessionId, rev = rc?.revision, rcEpoch = rc?.epoch, rcEids = rc?.eids, rcOwner = rc?.owner;
       const validSidRev = typeof sid === "string" && sid.length > 0 && typeof rev === "string" && rev.length > 0;
-      const validEpoch = Number.isInteger(rcEpoch) && rcEpoch >= 0; // 正整数语义：合法 [] 与非法字段严格区分；无 epoch/非法 epoch 不降级（历史回执交 B-C 受控迁移）
+      const validEpoch = Number.isInteger(rcEpoch) && rcEpoch >= 1; // BBR-3：epoch 必须 ≥1（claim RETURNING 从 1 递增）——epoch=0 历史/缺失/非法不降级，交 B-C 受控迁移
       const validEids = Array.isArray(rcEids) && rcEids.every((e) => typeof e === "string" && e.length > 0); // eids 必须是字符串数组（"bad" 字符串 ≠ []）
       if (!validSidRev || !validEpoch || !validEids) {
         fs.mkdirSync(invalidDir, { recursive: true });
@@ -482,6 +482,11 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
           audit("settle_stale_receipt_archived", { sessionId: sid, revision: rev, receiptEpoch: rcEpoch, ledgerEpoch: prior.lease_epoch, ledgerStatus: prior.status });
           continue;
         }
+        if (prior.owner !== rcOwner) { // BBR-1：回执 owner 与账本 owner 必须相等（错误 owner 绝不置 done）——回执保留顶层
+          db.exec("ROLLBACK"); // 释放写锁（漏 ROLLBACK 会让后续所有结算 BEGIN 抛 nested-transaction 被吞）
+          audit("settle_receipt_owner_mismatch_kept", { sessionId: sid, revision: rev, receiptOwner: rcOwner, ledgerOwner: prior.owner });
+          continue;
+        }
         // R-5 双向集合等式（严格模式：无 legacy '1' 退化子集检查——历史数据交 B-C 受控迁移）
         const jobKey = `${sid}|${rev}`;
         const disposed = new Set(db.prepare("SELECT key FROM meta WHERE value=?").all(jobKey).filter((r) => String(r.key).startsWith("cand:")).map((r) => String(r.key).slice(5)));
@@ -489,7 +494,7 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         const complete = [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));
         if (!complete) { db.exec("ROLLBACK"); continue; } // 双向不等 → 行保持 running/pending（可查询），回执保留顶层
         // Q1 代次权威：单语句 CAS（回执文件只是声明，账本行 lease_epoch 是唯一裁决）；显式 IN 保留 failed 终态保护
-        const upd = db.prepare("UPDATE extract_jobs SET status='done', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=? AND status IN ('running','pending')")
+        const upd = db.prepare("UPDATE extract_jobs SET status='done', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=? AND status='running'") // BBR-3：正常结算必须已 claim（pending epoch=0 交 B-C 迁移）
           .run(declared.size ? `${declared.size} candidates` : "zero-candidate", now(), sid, rev, rcEpoch);
         if (upd.changes !== 1) { db.exec("ROLLBACK"); continue; }
         outboxInsert("extract_settled", { sessionId: sid, revision: rev, epoch: rcEpoch, candidates: declared.size }); // R-6：结算关键事实同事务
@@ -510,6 +515,7 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
   } catch {}
   return settled;
 }
+
 const clip200 = (s) => String(s ?? "").slice(0, 200);
 // —— v0.16.2 首次派发入口（第九轮复核实锤：插件「写 job → spawn helper」绕过登记/领取协议，
 // 双 worker 可出现在首次执行）。插件现在只写 job 文件 + pending-jobs.jsonl 通知；
@@ -784,7 +790,8 @@ function checkJobFence(jobFence) {
   if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending（未 claim）等非执行态 → 不标
   if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标（先于一切状态语义）
   if (jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // BBR-1：owner 相等强制
-  if (jb.status === "done" || jb.status === "failed") return { ok: false, disposition: "terminal", status: jb.status }; // 当前代次终态 → 仅幂等确认
+  // 不可达分支清理（BBR 最终收口）：done/failed 已被上方 bad_status 拦截（非 running），terminal 幂等确认
+  // 语义由 bad_status 分支承载（非 running 全部不标）——此处不再有可达的 terminal 出口。
   return { ok: true, fenced: true };
 }
 // B-B 定向整改（P0-02）：统一 fenced disposition——所有终态/拒绝出口在同一事务内落盘处置事实，
@@ -996,7 +1003,7 @@ function ingestCandidates() {
         // 版本序约束：旧 revision（或同 revision）的重放不得覆盖新 revision——A→B 后重放 A 仍保持 B
         const oldRev = String(old.created_at || "");
         const candRev = String(rec.capturedAt || "");
-        if (candRev && oldRev && candRev <= oldRev) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')").run(metaKey); return true; }
+        if (candRev && oldRev && candRev <= oldRev) { fencedReject(metaKey, { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch }, "candidate_superseded_replay", { eid: rec.eid, sessionId: sid, candRev, oldRev }); return true; } // BBR-2：统一 fenced 入口（事务内复检——接管后旧代次零持久化）
       }
       const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
       // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
@@ -1008,8 +1015,7 @@ function ingestCandidates() {
       const quote = String(rec.evidenceQuote ?? "").trim();
       const supported = quote.length >= 3 && Array.isArray(rec.evidence) && rec.evidence.some(e=>String(e.text ?? "").includes(quote));
       if (!old || old.kind !== rec.kind || old.source !== "auto-extract" || !old.tags.split(",").includes(`session:${sid}`) || !(rec.capturedAt > old.created_at) || !supported) {
-        audit("candidate_update_rejected",{eid:rec.eid,reason:"invalid-revision-or-evidence"});
-        db.prepare("INSERT OR REPLACE INTO meta VALUES (?, '1')").run(metaKey); return true;
+        fencedReject(metaKey, { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch }, "candidate_update_rejected", { eid: rec.eid, sessionId: sid, reason: "invalid-revision-or-evidence" }); return true; // BBR-2：统一 fenced 入口（事务内复检）
       }
       supersedesId = old.id;
     }

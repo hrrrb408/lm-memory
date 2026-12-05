@@ -28,7 +28,8 @@ async function withServer(dir, fn) {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
   const c = new Client({ name: 'm0b-bb', version: '1' });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: mcpEnv(dir), stderr: 'ignore' }));
+  const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env: mcpEnv(dir), stderr: 'ignore' });
+  await c.connect(transport);
   try { return await fn(async (name, args) => (await c.callTool({ name, arguments: args })).content?.[0]?.text ?? ''); } finally { await c.close(); }
 }
 const seedJob = (dir, sid, rev, epoch) => { // 模拟 claim 后的账本行（epoch 值 = 该代次；正常流由 ledgerClaim RETURNING 原子分配）
@@ -37,11 +38,11 @@ const seedJob = (dir, sid, rev, epoch) => { // 模拟 claim 后的账本行（ep
     .run(sid, rev, `srv-${epoch}`, epoch, new Date().toISOString());
   d.close();
 };
-const seedReceipt = (dir, sid, rev, epoch, eids) => {
+const seedReceipt = (dir, sid, rev, epoch, eids, owner = null) => {
   const dirR = path.join(dir, 'extraction-jobs', 'receipts');
   fs.mkdirSync(dirR, { recursive: true });
   fs.writeFileSync(path.join(dirR, `${sid}-${rev.replace(/[^\w]/g, '_')}-e${epoch}.json`),
-    JSON.stringify({ sessionId: sid, revision: rev, epoch, eids, at: new Date().toISOString() }));
+    JSON.stringify({ sessionId: sid, revision: rev, epoch, owner, eids, at: new Date().toISOString() }));
 };
 const snapshot = (dir) => {
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
@@ -67,7 +68,7 @@ test('RED05-EQ [D-05 转绿] 真实接管（epoch 0→1）后旧代回执 → st
   const dir = temp(t, 'lm-bb-red05-');
   await withServer(dir, async (call) => {
     seedJob(dir, 's-d05', 'rev-d05', 1); // W1 代次 1（生产 claim 形态；接管后 2）
-    seedReceipt(dir, 's-d05', 'rev-d05', 1, ['h-d05-w1']); // W1 回执（代次 1）
+    seedReceipt(dir, 's-d05', 'rev-d05', 1, ['h-d05-w1'], 'srv-1'); // W1 回执（代次 1，owner 与账本一致）
     // 真实接管：W1 租约过期 → W2 claim → epoch 0→1（与产品 ledgerClaim 的 UPDATE 同语句语义）
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
     d.prepare("UPDATE extract_jobs SET owner='srv-W2', lease_epoch=lease_epoch+1, updated_at=? WHERE session_id='s-d05'").run(new Date().toISOString());
@@ -85,7 +86,8 @@ test('RED06-EQ [D-06 转绿] 双代次回执文件名隔离：旧代不覆盖新
   const dir = temp(t, 'lm-bb-red06-');
   await withServer(dir, async (call) => {
     seedJob(dir, 's-d06', 'rev-d06', 1); // W1 代次 1（接管后 2）
-    seedReceipt(dir, 's-d06', 'rev-d06', 1, ['h-d06-w1']); // W1 回执（代次 1）
+    seedReceipt(dir, 's-d06', 'rev-d06', 1, ['h-d06-w1'], 'srv-1'); // W1 回执（代次 1，owner 与账本行一致——BBR-1）
+    // W2 回执（代次 2，owner srv-W2——与接管后账本 owner 一致）
     // W2 接管（epoch 1）完成并写自己的回执（e1）——文件名 -e0/-e1 不同：同名覆盖结构性消除
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
     d.prepare("UPDATE extract_jobs SET owner='srv-W2', lease_epoch=lease_epoch+1, updated_at=? WHERE session_id='s-d06'").run(new Date().toISOString());
@@ -95,7 +97,12 @@ test('RED06-EQ [D-06 转绿] 双代次回执文件名隔离：旧代不覆盖新
     fs.writeFileSync(path.join(dirR, 's-d06_rev_d06-e2.json'), JSON.stringify({ sessionId: 's-d06', revision: 'rev-d06', epoch: 2, owner: 'srv-W2', eids: ['h-d06-w2'], at: new Date().toISOString() }));
     await call('memory_recall', { query: 'RED06 触发结算' });
     const s = snapshot(dir);
-    assert.equal(s.job.status, 'done', '当前代（e1）回执正常结算 done');
+    if (s.job.status !== 'done') {
+      const rd = path.join(dir, 'extraction-jobs', 'receipts');
+      for (const f of fs.readdirSync(rd)) {
+      }
+    }
+    assert.equal(s.job.status, 'done', '当前代（e2）回执正常结算 done');
     assert.equal(fs.existsSync(path.join(dirR, 's-d06_rev_d06-e2.json')), false, 'e2 回执结清后删除');
     assert.equal(s.stale, 1, 'W1 旧代回执（e0）归档 stale-epoch/——未被覆盖也未被采信（D-06 转绿判据）');
     assert.equal(s.job.lease_epoch, 2);
@@ -143,11 +150,7 @@ test('BB-1 [确定性屏障] 预检通过后接管 → 事务内 stale_epoch fen
     { const dW = new DatabaseSync(path.join(dir, 'memory.db')); dW.prepare("UPDATE extract_jobs SET owner='srv-W2' WHERE session_id='s-bb1'").run(); dW.close(); } // owner 对齐接管者（与候选 owner 一致）
     fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-bb1-new', sessionId: 's-bb1', date: '2026-12-04', kind: 'fact', content: 'BB1 新代次候选：接管后合法产出', tags: 'auto,session:s-bb1', capturedAt: 'rev-bb1', epoch: 2, owner: 'srv-W2', evidence: [{ message_index: 1, text: '接管后合法产出' }] }) + '\n', { mode: 0o600 });
     await call('memory_recall', { query: 'BB1 新代次候选消费' });
-    console.error('[DIAG-BB1] queue:', fs.existsSync(candDir) ? fs.readFileSync(candDir, 'utf8').trim().slice(0, 300) : '(gone)');
-    console.error('[DIAG-BB1] quarantine:', fs.existsSync(path.join(dir, 'extraction-jobs', 'quarantine')) ? fs.readFileSync(path.join(dir, 'extraction-jobs', 'quarantine', 'pending-memories.jsonl'), 'utf8').slice(0, 300) : '(none)');
-    console.error('[DIAG-BB1] audit tail:', fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8').split('\n').filter(l => l.includes('candidate')).slice(-4).map(l => { try { const j = JSON.parse(l); return j.op + ' ' + JSON.stringify({ d: j.disposition, e: j.epoch, st: j.status }); } catch { return '?'; } }).join(' | '));
     const s2 = snapshot(dir);
-    console.error('[DIAG-BB1] active:', s2.activeByContent('接管后合法产出'), 'meta:', s2.meta('cand:h-bb1-new'));
     assert.equal(s2.activeByContent('接管后合法产出'), 1, '新代次合法候选正常入库（Q5 后半判据）');
     assert.equal(s2.meta('cand:h-bb1-new'), 's-bb1|rev-bb1', '新代次消费标记 = jobKey（R-5 集合等式基础）');
   });
@@ -174,13 +177,13 @@ test('BB-3 [R-5] 缺失账本回执拒绝结算（归档 unregistered）；非�
   const dir = temp(t, 'lm-bb-settle-');
   await withServer(dir, async (call) => {
     // a) 无账本行回执 → 归档 unregistered，绝不置 done（账本行都不存在）
-    seedReceipt(dir, 's-ghost', 'rev-ghost', 0, []);
+    seedReceipt(dir, 's-ghost', 'rev-ghost', 1, [], 'srv-ghost'); // 账本缺失回执（epoch≥1+owner 合法在场 → 过严格校验 → unregistered 归档路径）
     // b) 非法 eids：声明 h-x（未处置）且处置集合多出 h-y（jobKey 标记存在）→ 双向等式不成立 → 行保持 running
     seedJob(dir, 's-bb3', 'rev-bb3', 2);
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
     d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-y-extra', 's-bb3|rev-bb3')").run(); // 多余处置
     d.close();
-    seedReceipt(dir, 's-bb3', 'rev-bb3', 2, ['h-x-missing']); // 声明了未处置的 eid
+    seedReceipt(dir, 's-bb3', 'rev-bb3', 2, ['h-x-missing'], 'srv-2'); // 声明了未处置的 eid
     await call('memory_recall', { query: 'BB3 触发结算' });
     const s = snapshot(dir);
     assert.equal(s.unreg, 1, '无账本回执归档 unregistered/');
@@ -193,7 +196,7 @@ test('BB-4 五环节审计链：extract_claimed / extract_settled 事件与状�
   const dir = temp(t, 'lm-bb-audit-');
   await withServer(dir, async (call) => {
     seedJob(dir, 's-bb4', 'rev-bb4', 1);
-    seedReceipt(dir, 's-bb4', 'rev-bb4', 1, ['h-bb4-a']);
+    seedReceipt(dir, 's-bb4', 'rev-bb4', 1, ['h-bb4-a'], 'srv-1');
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
     d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('cand:h-bb4-a', 's-bb4|rev-bb4')").run();
     d.close();
@@ -311,7 +314,7 @@ test('P0-03 [外审三反例] 严格回执校验：eids 非数组 / epoch 非法
     const invalid = fs.existsSync(dirR) && fs.readdirSync(path.join(dirR, 'invalid')).length >= 2;
     assert.ok(invalid, '非法回执归档 invalid/（eids 非法 + epoch 非法）');
     // 正向对照：合法 [] 与合法 [eid] 区分——合法 [] 正常结算 zero-candidate
-    seedReceipt(dir, 's-p03c', 'rev-c', 1, []); // 合法零候选回执（当前代次）
+    seedReceipt(dir, 's-p03c', 'rev-c', 1, [], 'srv-1'); // 合法零候选回执（owner 与账本行匹配——正向对照）
     await call('memory_recall', { query: 'P03 合法零候选结算' });
     const done = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true }).prepare("SELECT status, last_note FROM extract_jobs WHERE session_id='s-p03c'").get();
     assert.equal(done.status, 'done', '合法 [] 结算 done');
@@ -359,8 +362,8 @@ test('P1-1 jobKey 文件名无歧义：不同任务同 epoch 回执不碰撞（b
     fs.mkdirSync(dirR, { recursive: true });
     // 手写两份回执（文件名 = base64url(jobKey)-e1，与 helper 的命名规则一致——不同任务必然不同名）
     const kb = (sid2, rev2) => Buffer.from(`${sid2}|${rev2}`).toString('base64url');
-    fs.writeFileSync(path.join(dirR, `${kb('s-a-b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's-a-b', revision: 'rev-1', epoch: 1, eids: ['h-a'], at: new Date().toISOString() }));
-    fs.writeFileSync(path.join(dirR, `${kb('s/a/b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's/a/b', revision: 'rev-1', epoch: 1, eids: ['h-b'], at: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dirR, `${kb('s-a-b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's-a-b', revision: 'rev-1', epoch: 1, owner: 'srv-1', eids: ['h-a'], at: new Date().toISOString() })); // BBR-1：回执携带 owner（与账本行一致）
+    fs.writeFileSync(path.join(dirR, `${kb('s/a/b', 'rev-1')}-e1.json`), JSON.stringify({ sessionId: 's/a/b', revision: 'rev-1', epoch: 1, owner: 'srv-1', eids: ['h-b'], at: new Date().toISOString() }));
     const names = fs.readdirSync(dirR).filter((x) => x.endsWith('.json'));
     assert.equal(names.length, 2, '不同任务同 epoch 回执文件并存（无碰撞）');
     assert.notEqual(names[0], names[1], '文件名两两不同');
