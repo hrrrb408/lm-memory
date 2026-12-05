@@ -7,10 +7,10 @@ import { fixture } from './helpers.mjs';
 const sid = n => `session-00000000-0000-0000-0000-00000000000${n}`;
 const capAt = n => new Date(Date.UTC(2026, 10, n, 9)).toISOString();
 const registerJobLedger = (f, n) => { // B-B（R-2）：候选消费前账本行登记前置——running = 「已 claim」形态（fence 要求 running 才允许副作用；pending 未 claim 即有候选属矛盾形态被拒）；owner 与候选绑定
-  f.db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, 'srv-0', 0, ?)").run(sid(n), capAt(n), new Date().toISOString());
+  f.db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, 'srv-0', 1, ?)").run(sid(n), capAt(n), new Date().toISOString());
 };
 const candidate = (n, content, evidence, kind = 'fact') => JSON.stringify({
-  eid: `confirmed-${n}-${kind}-${content.length}-${content.charCodeAt(0)}`, sessionId: sid(n), kind, content, capturedAt: capAt(n), epoch: 0, owner: 'srv-0',
+  eid: `confirmed-${n}-${kind}-${content.length}-${content.charCodeAt(0)}`, sessionId: sid(n), kind, content, capturedAt: capAt(n), epoch: 1, owner: 'srv-0',
   eventDate: `2026-11-0${n}`, tags: `confirmed-outcome,session:${sid(n)}`,
   evidence: [{ message_index: 4, text: `确认结论：${evidence}` }],
 });

@@ -35,11 +35,11 @@ const registerJobLedgerRow = (sid, rev) => {
 const registerCand = (r) => { // B-B（R-2）：候选消费前账本行登记前置（rev = capturedAt，lease_epoch = 候选 epoch）
   // status='running'：模拟「已 claim」形态（e2e 直启 helper = claim 后运行的等价；assertLease 要求 running）
   const d = new DatabaseSync(DB);
-  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, ?, ?)").run(r.sessionId, r.capturedAt, r.epoch ?? 0, new Date().toISOString());
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, ?, ?, ?)").run(r.sessionId, r.capturedAt, r.owner ?? `srv-${r.epoch ?? 0}`, r.epoch ?? 0, new Date().toISOString()); // BBR-1：owner 与候选身份绑定
   d.close();
 };
 fs.writeFileSync(path.join(MEM_DIR, "pending-episodes.jsonl"), JSON.stringify(card) + "\n");
-[fact, factDup, secret, summary, summaryDup].forEach((r) => { r.epoch = 0; });
+[fact, factDup, secret, summary, summaryDup].forEach((r) => { r.epoch = 1; r.owner = "srv-e2e"; }); // BBR-1：候选携带完整身份
 // B-B（R-2）：memories 候选的写入与登记移到 server 建表后（见下方 call 前）——启动即消费的 ingestAll
 // 会在账本行登记之前把无账本候选隔离（R-1/R-2 fence），故候选不再先于 server 落盘。
 
@@ -90,7 +90,7 @@ t("热流含 auto-extract 的 remember", changes.includes("auto-extract"));
 t("event_date 取会话日期而非 capturedAt 时间戳", rows("SELECT event_date FROM memories WHERE content LIKE '候选事实%'")[0]?.event_date === "2026-11-17");
 
 // 崩溃恢复：残留 .processing 文件应在下次消费时并回处理
-const recovery = { sessionId: "s-ext-2", date: "2026-11-17", kind: "fact", content: "崩溃恢复候选：队列协议断点续传", tags: "auto,session:s-ext-2", capturedAt: "2026-11-17T01:00:00.000Z", eventDate: "2026-11-17", epoch: 0 };
+const recovery = { sessionId: "s-ext-2", date: "2026-11-17", kind: "fact", content: "崩溃恢复候选：队列协议断点续传", tags: "auto,session:s-ext-2", capturedAt: "2026-11-17T01:00:00.000Z", eventDate: "2026-11-17", epoch: 1, owner: "srv-e2e" };
 fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl.processing"), JSON.stringify(recovery) + "\n");
 registerCand(recovery); // B-B（R-2）登记前置
 await call("memory_recall", { query: "断点续传" });
@@ -105,7 +105,7 @@ t("滞留事件补发到热流", chText.includes("OUTBOX_STAGED"));
 t("outbox 投递成功后出队", dbw().prepare("SELECT count(*) n FROM outbox WHERE delivered=0").get().n === 0);
 
 // 故障注入①：目录只读 → .processing 并回失败必须保留快照（复核实锤旧版吞异常后无条件删除 → 数据三无）
-const rescue = { sessionId: "s-rescue", date: "2026-11-17", kind: "fact", content: "RESCUE_LINE 并回失败必须保留", tags: "auto,session:s-rescue", capturedAt: "2026-11-17T02:00:00.000Z", eventDate: "2026-11-17", epoch: 0 };
+const rescue = { sessionId: "s-rescue", date: "2026-11-17", kind: "fact", content: "RESCUE_LINE 并回失败必须保留", tags: "auto,session:s-rescue", capturedAt: "2026-11-17T02:00:00.000Z", eventDate: "2026-11-17", epoch: 1, owner: "srv-e2e" };
 fs.writeFileSync(path.join(MEM_DIR, "pending-memories.jsonl.processing"), JSON.stringify(rescue) + "\n");
 fs.chmodSync(MEM_DIR, 0o555);
 registerCand(rescue); // B-B（R-2）登记前置

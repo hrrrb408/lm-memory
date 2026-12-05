@@ -76,7 +76,7 @@ const queuePath = path.join(MEM_DIR, "pending-memories.jsonl");
 const runHelper = (jp) => new Promise((resolve) => {
   // M0-A-R4：直启 helper 同样过 resolveRuntimePolicy 门——授权由事实源实时承载（settings.json 缺失态生效），
   // helper 逐次读取确认，保持各场景聚焦自身命题。
-  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_OWNER: "e2e-standalone", LM_JOB_EPOCH: "0" } }); // B-B：候选携带代次 0 + owner（与登记行匹配——BBR-1 身份绑定；登记行 owner 同值）
+  const ch = spawn(process.execPath, [helperPath, jp], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR, LM_TEST_KEY: "test", LM_EMBED: "0", LM_JOB_OWNER: "e2e-standalone", LM_JOB_EPOCH: "1" } }); // B-B：候选携带代次 0 + owner（与登记行匹配——BBR-1 身份绑定；登记行 owner 同值）
   let done = false;
   const timer = setTimeout(() => { if (!done) { done = true; ch.kill("SIGKILL"); resolve({ status: null }); } }, 60000);
   ch.on("exit", (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ status: code }); } });
@@ -84,7 +84,7 @@ const runHelper = (jp) => new Promise((resolve) => {
 const registerLedger = (rev) => { // B-B（R-2）：登记前置——running = 模拟「已 claim」形态（直启 helper 等价 claim 后运行；assertLease 要求 running + epoch/owner 匹配）
   const d = new DatabaseSync(DB);
   d.exec(`CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`); // 与 server schema 一致（场景 1 在 server 首启前直启 helper）
-  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-ej', ?, 'running', 1, 'e2e-standalone', 0, ?)").run(rev, new Date().toISOString());
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-ej', ?, 'running', 1, 'e2e-standalone', 1, ?)").run(rev, new Date().toISOString());
   d.close();
 };
 const mkJob = (name, texts, extra = {}) => {
