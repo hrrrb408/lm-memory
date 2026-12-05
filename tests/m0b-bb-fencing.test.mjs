@@ -398,3 +398,24 @@ test('P1-3 耗尽归档顺序：epoch CAS 先于文件移动（旧代次不得�
     assert.ok(fs.existsSync(jobFile), '共享 job 文件在场（未被旧代次移走）');
   });
 });
+
+test('P0-02b [外审最终反例] 错误 owner 走 superseded-replay 与 invalid-revision 两出口 → fencedReject 事务内复检 owner_mismatch → 零消费标记', async (t) => {
+  const dir = temp(t, 'lm-bb-p02b-');
+  await withServer(dir, async (call) => {
+    // 账本行（running claim 形态）——但候选携带错误 owner srv-W2
+    seedJob(dir, 's-p02b', 'rev-p02b', 1);
+    // 先放一条既有 active 记忆（供旧摘要重放出口命中）
+    await call('memory_remember', { content: 'P02B 既有记忆：重放出口目标', kind: 'fact' });
+    const candDir = path.join(dir, 'pending-memories.jsonl');
+    // 候选 1：错误 owner + capturedAt 旧于既有记录 → superseded-replay 出口
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-p02b-old', sessionId: 's-p02b', date: '2026-12-05', kind: 'fact', content: 'P02B 既有记忆：重放出口目标', tags: 'auto,session:s-p02b', capturedAt: '2020-01-01T00:00:00.000Z', epoch: 1, owner: 'srv-W2', evidence: [{ message_index: 1, text: '重放出口目标' }] }) + '\n', { mode: 0o600 });
+    // 候选 2：错误 owner + 非法 revision（空 capturedAt）→ invalid-revision 出口
+    fs.appendFileSync(candDir, JSON.stringify({ eid: 'h-p02b-bad', sessionId: 's-p02b', date: '2026-12-05', kind: 'fact', content: 'P02B 非法修订候选：出口二', tags: 'auto,session:s-p02b', capturedAt: '', epoch: 1, owner: 'srv-W2', evidence: [] }) + '\n', { mode: 0o600 });
+    await call('memory_recall', { query: 'P02B 触发两出口' });
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const marks = d.prepare("SELECT key, value FROM meta WHERE key LIKE 'cand:%'").all();
+    d.close();
+    assert.equal(marks.filter((m) => m.value === 's-p02b|rev-p02b').length, 0, '错误 owner 两出口：零消费标记（fencedReject 复检 owner_mismatch → 零持久化）');
+    assert.equal(marks.filter((m) => m.value === '1').length, 0, '零 legacy 1 值标记（统一入口收口）');
+  });
+});
