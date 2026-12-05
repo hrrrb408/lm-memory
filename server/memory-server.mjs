@@ -454,7 +454,8 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
       let rc;
       try { rc = JSON.parse(fs.readFileSync(path.join(receiptsDir, f), "utf8")); } catch (e) {
         fs.mkdirSync(invalidDir, { recursive: true });
-        fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f));
+        if (fs.existsSync(path.join(invalidDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
+        else fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f)); // BC-2/B2-03：归档幂等
         audit("settle_receipt_unparseable_archived", { file: f, error: String(e.message).slice(0, 80) });
         continue;
       }
@@ -464,7 +465,8 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
       const validEids = Array.isArray(rcEids) && rcEids.every((e) => typeof e === "string" && e.length > 0); // eids 必须是字符串数组（"bad" 字符串 ≠ []）
       if (!validSidRev || !validEpoch || !validEids) {
         fs.mkdirSync(invalidDir, { recursive: true });
-        fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f));
+        if (fs.existsSync(path.join(invalidDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
+        else fs.renameSync(path.join(receiptsDir, f), path.join(invalidDir, f)); // BC-2/B2-03：归档幂等
         audit("settle_receipt_invalid_archived", { file: f, sessionId: typeof sid === "string" ? sid : null, revision: typeof rev === "string" ? rev : null, epochOk: validEpoch, eidsOk: validEids });
         continue;
       }
@@ -476,14 +478,16 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         if (!prior) { // 账本缺失 → 归档（R-5，register-then-settle 已废除）
           db.exec("ROLLBACK");
           fs.mkdirSync(orphanDir, { recursive: true });
-          fs.renameSync(path.join(receiptsDir, f), path.join(orphanDir, f));
+          if (fs.existsSync(path.join(orphanDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
+          else fs.renameSync(path.join(receiptsDir, f), path.join(orphanDir, f)); // BC-2/B2-03：归档幂等
           audit("settle_receipt_unregistered_archived", { sessionId: sid, revision: rev });
           continue;
         }
         if (prior.lease_epoch !== rcEpoch) { // 代次失配 → 旧代回执归档，绝不改变当前任务状态
           db.exec("ROLLBACK");
           fs.mkdirSync(staleDir, { recursive: true });
-          fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
+          if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true }); // BC-2/B2-03：已归档过 → 顶层副本是冗余，收敛
+          else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
           audit("settle_stale_receipt_archived", { sessionId: sid, revision: rev, receiptEpoch: rcEpoch, ledgerEpoch: prior.lease_epoch, ledgerStatus: prior.status });
           continue;
         }
@@ -501,7 +505,17 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         // Q1 代次权威：单语句 CAS（回执文件只是声明，账本行 lease_epoch 是唯一裁决）；显式 IN 保留 failed 终态保护
         const upd = db.prepare("UPDATE extract_jobs SET status='done', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=? AND status='running'") // BBR-3：正常结算必须已 claim（pending epoch=0 交 B-C 迁移）
           .run(declared.size ? `${declared.size} candidates` : "zero-candidate", now(), sid, rev, rcEpoch);
-        if (upd.changes !== 1) { db.exec("ROLLBACK"); continue; }
+        if (upd.changes !== 1) {
+          // BC-2/B2-02：CAS 未命中——若行已 done 且同代次同 owner（结算后回执删除崩溃的残留），幂等清理回执；
+          // 其余形态（被接管等）仅回滚保留现场。
+          db.exec("ROLLBACK");
+          const fresh = db.prepare("SELECT status, lease_epoch, owner FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+          if (fresh && fresh.status === "done" && fresh.lease_epoch === rcEpoch && fresh.owner === rcOwner) {
+            fs.rmSync(path.join(receiptsDir, f), { force: true });
+            audit("settle_receipt_cleanup_done", { sessionId: sid, revision: rev });
+          }
+          continue;
+        }
         outboxInsert("extract_settled", { sessionId: sid, revision: rev, epoch: rcEpoch, candidates: declared.size }); // R-6：结算关键事实同事务
         db.exec("COMMIT");
         fs.rmSync(path.join(receiptsDir, f), { force: true }); // 仅结清后删回执（事务外文件操作，CAS 已通过）
@@ -1064,6 +1078,27 @@ function renewHeartbeats() {
       else audit("hb_rejected", { file: f, owner: String(hb.owner ?? ""), epoch: hb.epoch, seq: hb.seq }); // 五重约束任一失败（含旧代次迟到心跳/过期租约）
     } catch (e) { console.error("[memory] heartbeat renew:", e.message); }
   }
+}
+// BC-2/B2-04：终态行收敛——done/failed 行的残留 job 文件直接清理（恢复扫描不重派发终态任务；10s 节拍全量扫）
+function sweepTerminalJobs() {
+  const jobsDir = path.join(MEM_DIR, "extraction-jobs");
+  if (!fs.existsSync(jobsDir)) return;
+  let cleaned = 0;
+  for (const f of fs.readdirSync(jobsDir).filter((x) => x.endsWith(".json"))) {
+    const fp = path.join(jobsDir, f);
+    let sid = path.basename(f), rev = "";
+    try { const j = JSON.parse(fs.readFileSync(fp, "utf8")); sid = j.sessionId; rev = j.rev || ""; } catch {}
+    if (!rev) continue;
+    try {
+      const trow = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(String(sid), String(rev));
+      if (trow && (trow.status === "done" || trow.status === "failed")) {
+        fs.rmSync(fp, { force: true });
+        cleaned++;
+        audit("orphan_job_terminal_cleaned", { file: f, sessionId: String(sid), status: trow.status });
+      }
+    } catch {}
+  }
+  if (cleaned) audit("orphan_terminal_sweep", { cleaned });
 }
 function ingestAll() { // 先消化自动采集与提炼候选，保证刚结束的会话可被检索；有新增则刷新派生视图
   let n = 0;
@@ -1673,7 +1708,7 @@ ingestAll(); // 启动即消化采集卡与提炼候选队列（v0.15 统一提�
 if (EMB_ENABLED) { void getEmbedder().then(() => getEmbedderEn()); void backfillEmbeddings(); } // 启动即预热双模型 + 后台回填（空库时 backfill 无活，预热让首次写入免付冷启动）
 try { const sr = sleepPassAnnounced(); } catch (e) { console.error("[memory] startup sleep pass:", e.message); } // v0.7 启动整理
 setInterval(() => { try { ingestAll(); sleepPassAnnounced(); void backfillEmbeddings(); } catch {} }, 12 * 3600 * 1000).unref(); // 每 12h 巡检：消化队列 + 休眠整理 + 补嵌
-setInterval(() => { try { renewHeartbeats(); ingestAll(); } catch {} }, 10_000).unref(); // BC-1：10s 节拍 = 心跳续租 + 消费检查（任务书 B-C 顺序值）
+setInterval(() => { try { renewHeartbeats(); sweepTerminalJobs(); ingestAll(); } catch {} }, 10_000).unref(); // BC-1：10s 节拍 = 心跳续租 + 终态收敛 + 消费检查（任务书 B-C 顺序值）
 void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取 → spawn（v0.16.2：耗尽判定在领取之后）
   const MAX_ATTEMPTS = 5;
   const respawnOldJobs = async (label) => {
@@ -1686,13 +1721,13 @@ void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取
         return;
       }
       const cand = fs.readdirSync(jobsDir).filter((f) => f.endsWith(".json")).map((f) => path.join(jobsDir, f))
-        .filter((f) => Date.now() - fs.statSync(f).mtimeMs > 120000).slice(0, 3);
+        .filter((f) => fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs > 120000).slice(0, 3);
       if (!cand.length) return;
       let spawned = 0;
       for (const jobFile of cand) {
         let sid = path.basename(jobFile), rev = "";
         try { const j = JSON.parse(fs.readFileSync(jobFile, "utf8")); sid = j.sessionId; rev = j.rev || ""; } catch {}
-        if (rev) { if (dispatchJob(jobFile, sid, rev) === "spawned") spawned++; } // B-B（D-15）：真实 rev 才派发
+        if (rev) { if (dispatchJob(jobFile, sid, rev) === "spawned") spawned++; } // B-B（D-15）：真实 rev 才派发（终态文件已被前置收敛扫描清理）
         else audit("orphan_respawn_unknown_rev_skipped", { file: path.basename(jobFile), sessionId: sid });
       }
       if (spawned) audit("orphan_jobs_respawn", { count: spawned, by: label, owner: SERVER_OWNER });
