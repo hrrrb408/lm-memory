@@ -245,11 +245,17 @@ test('B1-06R [BCR-4 真实链路] 租约未过期时真实 dispatchJob → busy�
   }
   assert.ok(claimed, 'B1-06R：首次派发 claim 成功');
   const attemptsBefore = (new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true })).prepare("SELECT attempts FROM extract_jobs WHERE session_id='s-hbs'").get().attempts;
-  // 真实 dispatchJob 二次派发（租约内）→ ledgerClaim 原子拒绝 → busy（attempts 不变）——10s 节拍自动跑 respawn/ingestAll，此处等待覆盖一个节拍
+  // BCR-4：孤儿 mtime 拨回（跨 120s 窗）——第二次 dispatchJob 真实发生（租约内）→ ledgerClaim 原子拒绝 → busy 审计在场
+  const past = new Date(Date.now() - 10 * 60_000);
+  fs.utimesSync(path.join(jd, 's-hbs.json'), past, past);
   await sleep(12_000);
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const after = d.prepare("SELECT attempts, owner FROM extract_jobs WHERE session_id='s-hbs'").get();
   d.close();
   assert.equal(after.attempts, attemptsBefore, 'B1-06R：租约内二次派发不重复领取（真实 ledgerClaim 拒绝）');
+  // BCR-4 busy 证据：第二次 dispatchJob 确实发生且被租约拒绝（审计在场）
+  const logp = path.join(dir, 'log.jsonl');
+  const busySeen = fs.readFileSync(logp, 'utf8').split('\n').some((l) => l.includes('"dispatch_busy_lease_active"') && l.includes('s-hbs'));
+  assert.ok(busySeen, 'B1-06R：dispatch_busy_lease_active 审计在场（第二次 dispatchJob 确实发生）');
   }); // withServer
 }, { timeout: 90_000 });

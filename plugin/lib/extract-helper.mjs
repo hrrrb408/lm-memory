@@ -294,7 +294,6 @@ if (!JOB_REV) {
   try { fs.writeFileSync(jobPath, JSON.stringify({ ...job, rev: JOB_REV }), { mode: 0o600 }); } // M0-A (R2-5)：job 重写保持 0600
   catch (e) { failJob("extract_rev_writeback_failed", { error: String(e.message || e).slice(0, 80) }); }
 }
-startHeartbeat(job.sessionId, JOB_REV, process.env.LM_JOB_OWNER, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // BC-1：身份就绪即开始心跳（standalone 无身份不跳）
 // A timed-out/reclaimed worker may not publish into a newer claim's task.
 const assertOwner = () => assertLease(path.join(MEM_DIR,"memory.db"),job.sessionId,JOB_REV,process.env.LM_JOB_OWNER,Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // B-B：epoch 权威校验（无 epoch 的旧形态走迁移兼容，见 job-lease §3）
 const candEid = (kind, content) => "h-" + createHash("sha256").update(`${job.sessionId}|${JOB_REV}|${kind}|${content}`).digest("hex").slice(0, 24);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -161,13 +162,20 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   const dir = '/tmp/lm-bc4r-keep';
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true }); // 清旧心跳残留
   writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源：settings 事实源显式授权 extract
   await connect(dir, { LM_TEST_KEY: 'test' }).then(async (init) => { await init.call('memory_remember', { content: 'B4-03R 初始化' }); await init.c.close(); });
   // job 文件（含 mock LLM 不可用——真实环境 helper 会失败重试，此处验证接管链路本身）
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
   const rev = '2026-12-06T02:00:00.000Z';
-  fs.writeFileSync(path.join(jd, 's-f43r.json'), JSON.stringify({ sessionId: 's-f43r', rev, date: '2026-12-06', texts: ['B4-03R SIGKILL 真实接管验证 HBRLR'], llm: { model: 'mock', baseURL: 'http://127.0.0.1:9/v1', apiKeyEnv: 'LM_TEST_KEY' } })); // 黑洞端点：LLM 失败重试循环 → helper 活跃（心跳在线供 SIGKILL）
+  const mock = http.createServer((req, res) => {
+    let body = ''; req.on('data', (ch) => (body += ch));
+    req.on('end', () => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B4-03R 接管后新代次候选 HBRLR"}]' : 'B4-03R 摘要成功' } }] })));
+  });
+  await new Promise((r) => mock.listen(0, '127.0.0.1', r));
+  const mockPort = mock.address().port;
+  fs.writeFileSync(path.join(jd, 's-f43r.json'), JSON.stringify({ sessionId: 's-f43r', rev, date: '2026-12-06', texts: ['B4-03R SIGKILL 真实接管验证 HBRLR'], llm: { model: 'mock', baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: 'LM_TEST_KEY' } })); // mock LLM：接管后新 helper 成功执行 → 回执 → settle 最终 done（裁决④）
   fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-f43r', rev, jobFile: 's-f43r.json' }) + '\n');
   const main = await connect(dir, { LM_TEST_KEY: 'test' }); // 常驻 server：消费通知/派发/接管（全程存活，含 SIGKILL helper 后）
   // 1) 首次派发（10s 节拍）→ claim epoch 1 → helper spawn → 心跳文件带 pid
@@ -178,7 +186,12 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
     // pid 来源①：心跳文件（helper 第一跳 spawn 后 ~1s 即写——活跃窗口内可 SIGKILL）
     if (fs.existsSync(hbDirW)) {
       for (const f of fs.readdirSync(hbDirW)) {
-        try { const j = JSON.parse(fs.readFileSync(path.join(hbDirW, f), 'utf8')); if (j.pid) { hbPid = j.pid; break; } } catch {}
+        try {
+          const fp2 = path.join(hbDirW, f);
+          if (Date.now() - fs.statSync(fp2).mtimeMs > 5000) continue; // 只认新鲜心跳（拒旧文件残留 pid）
+          const j = JSON.parse(fs.readFileSync(fp2, 'utf8'));
+          if (j.pid) { hbPid = j.pid; break; }
+        } catch {}
       }
     }
     // pid 来源②：server 端 hb_renewed 审计（续租成功记录）
@@ -214,11 +227,19 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
       if (r && r.lease_epoch >= 2 && (r.status === 'done' || r.status === 'failed' || r.status === 'running')) { newEpoch = r.lease_epoch; if (r.status !== 'running') break; }
     } catch {}
   }
-  const df = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  const fin = df.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-f43r'").get();
-  df.close();
+  let fin = null;
+  for (let i = 0; i < 90; i++) {
+    await sleep(1000);
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      const r = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-f43r'").get();
+      d.close();
+      if (r && r.status === 'done') { fin = r; break; }
+    } catch {}
+  }
+  assert.ok(fin, 'B4-03R：接管后新 helper 成功执行 → settle 最终 done（裁决④）');
   assert.ok(fin.lease_epoch >= 2, `B4-03R：自动接管新代次（epoch=${fin.lease_epoch}，存活 server 全程未重启）`);
-  assert.ok(['done', 'failed', 'running'].includes(fin.status), 'B4-03R：新代次真实生命周期推进（执行/结算或耗尽）');
+  mock.close();
   await main.c.close();
 }, { timeout: 220_000 });
 
