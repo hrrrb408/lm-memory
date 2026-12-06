@@ -172,16 +172,26 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   const main = await connect(dir, { LM_TEST_KEY: 'test' }); // 常驻 server：消费通知/派发/接管（全程存活，含 SIGKILL helper 后）
   // 1) 首次派发（10s 节拍）→ claim epoch 1 → helper spawn → 心跳文件带 pid
   let hbPid = null;
+  const hbDirW = path.join(dir, 'extraction-jobs', 'heartbeat');
   for (let i = 0; i < 30 && !hbPid; i++) {
     await sleep(1000);
-    try {
-      const logp = path.join(dir, 'log.jsonl');
-      for (const l of fs.readFileSync(logp, 'utf8').split('\n')) {
-        if (l.includes('"hb_renewed"')) { try { const j = JSON.parse(l); if (j.pid) hbPid = j.pid; } catch {} }
+    // pid 来源①：心跳文件（helper 第一跳 spawn 后 ~1s 即写——活跃窗口内可 SIGKILL）
+    if (fs.existsSync(hbDirW)) {
+      for (const f of fs.readdirSync(hbDirW)) {
+        try { const j = JSON.parse(fs.readFileSync(path.join(hbDirW, f), 'utf8')); if (j.pid) { hbPid = j.pid; break; } } catch {}
       }
-    } catch {}
+    }
+    // pid 来源②：server 端 hb_renewed 审计（续租成功记录）
+    if (!hbPid) {
+      try {
+        const logp = path.join(dir, 'log.jsonl');
+        for (const l of fs.readFileSync(logp, 'utf8').split('\n')) {
+          if (l.includes('"hb_renewed"')) { try { const j = JSON.parse(l); if (j.pid) hbPid = j.pid; } catch {} }
+        }
+      } catch {}
+    }
   }
-  assert.ok(hbPid, 'B4-03R：helper 心跳续租审计携带 pid（真实进程在场）');
+  assert.ok(hbPid, 'B4-03R：helper 心跳携带 pid（真实进程在场）');
   // 2) 真实 SIGKILL helper（记录退出证据）
   let killOk = false;
   try { process.kill(hbPid, 'SIGKILL'); killOk = true; } catch (e) { killOk = false; }
@@ -245,6 +255,10 @@ test('B4-06b [BCR-4] 健康任务不阻挡过期任务的恢复扫描（两 job 
     fs.writeFileSync(path.join(jd, `${sid}.json`), JSON.stringify({ sessionId: sid, rev, date: '2026-12-06', texts: ['x'] }));
     fs.appendFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: sid, rev, jobFile: `${sid}.json` }) + '\n');
   }
+  const main = await connect(dir); // 常驻 server：消费通知/派发/接管（BCR-4 真实链路）
+  // BCR-4：孤儿 mtime 拨回（跨过 respawn 120s 孤儿窗——真实孤儿语义 = 文件长期滞留）
+  const past = new Date(Date.now() - 10 * 60_000);
+  for (const jf of ['s-healthy.json', 's-expired.json']) fs.utimesSync(path.join(jd, jf), past, past);
   await sleep(12_000); // 覆盖一个 10s 节拍（respawn 遍历独立于行状态）
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const healthy = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-healthy'").get();
@@ -252,4 +266,5 @@ test('B4-06b [BCR-4] 健康任务不阻挡过期任务的恢复扫描（两 job 
   d.close();
   assert.ok(healthy.lease_epoch === 1 && healthy.status === 'running', 'B4-06b：健康任务不被误接管');
   assert.ok(expired.lease_epoch >= 2, `B4-06b：过期任务被独立接管（epoch=${expired.lease_epoch}）`);
+  await main.c.close();
 }, { timeout: 40_000 });
