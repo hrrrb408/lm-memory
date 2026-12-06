@@ -52,9 +52,9 @@ test('B3-01/02/03/04 v1 全历史形态混合库：五步门序升级 → schema
     assert.equal(ra.status, 'failed', 'B3-02：owner NULL running → failed');
     assert.match(ra.last_note ?? '', /legacy-owner-null-migrated/, 'B3-02：迁移注记');
     const rb = rows.find((r) => r.session_id === 's-b');
-    // s-b 同时命中两条隔离规则（epoch=0 + owner NULL）：owner NULL 异常形态优先（外审边界：永不作为合法 claim）→ failed + 注记 + legacy_fenced
-    assert.equal(rb.status, 'failed', 'B3-03：owner NULL 异常形态统一隔离（epoch=0 不伪造为合法代次）');
-    assert.match(rb.last_note ?? '', /legacy-owner-null-migrated/, 'B3-03：迁移注记');
+    // BCR-2 修正后语义：pending + owner NULL = 合法未领取任务（不丢失不误伤）——保持 pending，仅 epoch=0 打标隔离
+    assert.equal(rb.status, 'pending', 'B3-03/BCR-2：合法未领取 pending 不被误置 failed');
+    assert.equal(rb.lease_epoch, 0, 'B3-03：epoch=0 保持（不伪造为合法代次）');
     assert.equal(rb.legacy_fenced, 1, 'B3-03：epoch=0 打标隔离');
     const rc = rows.find((r) => r.session_id === 's-c');
     assert.equal(rc.legacy_fenced, 1, 'B3-01：存量 running 打 legacy_fenced');

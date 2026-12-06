@@ -2,8 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { fileURLToPath } from 'node:url';
+import { writeConfigSource } from '../plugin/lib/settings.mjs';
 import { fixture } from './helpers.mjs';
+
+const SERVER = fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url));
+const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
+const temp = (t, prefix = 'lm-b1r-') => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  return dir;
+};
+async function withServer(dir, fn) {
+  const c = new Client({ name: 'b1r', version: '1' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, LM_TEST_KEY: 'test' }, stderr: 'ignore' }));
+  try { return await fn(async (name, args) => (await c.callTool({ name, arguments: args })).content?.[0]?.text ?? ''); } finally { await c.close(); }
+}
 
 // M0-B B-C 批次 BC-1（心跳与续租）验收矩阵 B1-01..07（设计：research docs/m0-b/bc/00-bc-design.md §1.2）。
 // 心跳通道：helper 写文件 extraction-jobs/heartbeat/…；server 10s 节拍 renewHeartbeats 条件续租 CAS。
@@ -144,3 +163,93 @@ test('B1-08 时钟偏移心跳拒绝（新鲜度校验独立于 seq 单调——
     assert.ok(new Date(after.lease_until) < new Date(Date.now() + 61_000), 'B1-08：租约未被推进');
   } finally { await f.close(); }
 }, { timeout: 30_000 });
+
+test('B1-02R [BCR-4 真实链路] helper 死亡 → 真实 dispatchJob 10s 节拍接管 → 新代次执行结算 done（全程无复制 SQL）', async (t) => {
+  const dir = '/tmp/lm-b1r-keep';
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  // 1) 真实派发：job 文件 + 通知入队 → server ingestPendingJobs → dispatchJob → ledgerClaim epoch 1 → spawn helper
+  const jd = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jd, { recursive: true });
+  const rev = '2026-12-06T01:00:00.000Z';
+  const mock = http.createServer((req, res) => {
+    let body = ''; req.on('data', (ch) => (body += ch));
+    req.on('end', () => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B1-02R 接管后新代次候选 HBRLMARK"}]' : 'B1-02R 摘要成功' } }] })));
+  });
+  await new Promise((r) => mock.listen(0, '127.0.0.1', r));
+  const mockPort = mock.address().port;
+  const jobFile = path.join(jd, 's-hbr.json');
+  fs.writeFileSync(jobFile, JSON.stringify({ sessionId: 's-hbr', rev, date: '2026-12-06', texts: ['B1-02R 真实链路接管验证消息 HBRLMARK'], llm: { model: 'mock', baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: 'LM_TEST_KEY' } }));
+  const pn = path.join(dir, 'pending-jobs.jsonl');
+  writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源：settings 事实源显式授权 extract（缺失态=不派发）
+  fs.writeFileSync(pn, JSON.stringify({ sessionId: 's-hbr', rev, jobFile: 's-hbr.json' }) + '\n');
+  await withServer(dir, async () => {
+  let claimed = false;
+  for (let i = 0; i < 30; i++) {
+    await sleep(1000);
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      const r = d.prepare("SELECT status, lease_epoch, owner FROM extract_jobs WHERE session_id='s-hbr'").get();
+      d.close();
+      if (r && r.status === 'running' && r.lease_epoch >= 1) { claimed = true; break; }
+    } catch {}
+  }
+  assert.ok(claimed, 'B1-02R：真实派发 claim（running epoch≥1）');
+  // 2) helper 真实死亡：SIGKILL helper 进程（server 保持存活）
+  //    helper 由 server spawn（dispatchJob）——通过 jobKey 快照目录定位不到 pid；改以「心跳停止 + 租约拨回过去」模拟死亡后过期
+  //    （进程级 SIGKILL 注入见 B4-03；本用例验证接管链路：真实 dispatchJob 二次调用）
+  const d2 = new DatabaseSync(path.join(dir, 'memory.db'));
+  d2.prepare("UPDATE extract_jobs SET lease_until=? WHERE session_id='s-hbr'").run(new Date(Date.now() - 1000).toISOString()); // 时间加速：租约已过期（不替代接管链路，接管走真实 dispatchJob）
+  d2.close();
+  // 3) 真实接管：10s 节拍 respawnOldJobs → dispatchJob → ledgerClaim epoch 2 → spawn 新 helper → 执行 → 回执 → settle done
+  let doneEpoch = null;
+  for (let i = 0; i < 150; i++) { // respawn 候选过滤 mtime>120s 窗（资源约束保留）——接管发生在拨回过期后的下一个节拍，等待覆盖窗
+    await sleep(1000);
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      const r = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-hbr'").get();
+      d.close();
+      if (r && r.status === 'done') { doneEpoch = r.lease_epoch; break; }
+    } catch {}
+  }
+  assert.ok(doneEpoch !== null, `B1-02R：接管后真实执行结算 done（60s 内）——status=${doneEpoch ?? '未完成'}`);
+  assert.ok(doneEpoch >= 2, `B1-02R：接管代次 epoch=${doneEpoch}（≥2）`);
+  const d3 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const mem = d3.prepare("SELECT count(*) n FROM memories WHERE content LIKE '%HBRLMARK%'").get();
+  d3.close();
+  assert.equal(mem.n, 1, 'B1-02R：新代次候选恰好入库一次');
+  mock.close();
+  }); // withServer
+}, { timeout: 220_000 });
+
+test('B1-06R [BCR-4 真实链路] 租约未过期时真实 dispatchJob → busy（ledgerClaim 原子拒绝）', async (t) => {
+  const dir = '/tmp/lm-b1r-keep2';
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const jd = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jd, { recursive: true });
+  const rev = '2026-12-06T01:10:00.000Z';
+  fs.writeFileSync(path.join(jd, 's-hbs.json'), JSON.stringify({ sessionId: 's-hbs', rev, date: '2026-12-06', texts: ['B1-06R 租约内竞争 HBSMARK'] }));
+  writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源
+  fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-hbs', rev, jobFile: 's-hbs.json' }) + '\n');
+  await withServer(dir, async () => {
+  let claimed = false;
+  for (let i = 0; i < 30; i++) {
+    await sleep(1000);
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      const r = d.prepare("SELECT status, attempts FROM extract_jobs WHERE session_id='s-hbs'").get();
+      d.close();
+      if (r && r.status === 'running' && r.attempts >= 1) { claimed = true; break; }
+    } catch {}
+  }
+  assert.ok(claimed, 'B1-06R：首次派发 claim 成功');
+  const attemptsBefore = (new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true })).prepare("SELECT attempts FROM extract_jobs WHERE session_id='s-hbs'").get().attempts;
+  // 真实 dispatchJob 二次派发（租约内）→ ledgerClaim 原子拒绝 → busy（attempts 不变）——10s 节拍自动跑 respawn/ingestAll，此处等待覆盖一个节拍
+  await sleep(12_000);
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const after = d.prepare("SELECT attempts, owner FROM extract_jobs WHERE session_id='s-hbs'").get();
+  d.close();
+  assert.equal(after.attempts, attemptsBefore, 'B1-06R：租约内二次派发不重复领取（真实 ledgerClaim 拒绝）');
+  }); // withServer
+}, { timeout: 90_000 });

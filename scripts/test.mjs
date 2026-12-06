@@ -18,7 +18,8 @@ for (const suite of ['contracts', ...suites, 'fixed-regression']) {
   const start = performance.now();
   const env = {...process.env, LM_EMBED:'0', LM_MEMORY_DIR:path.join(runDir,suite)};
   delete env.NODE_OPTIONS; // No inherited model doubles or external loaders.
-  const r = spawnSync(process.execPath, args, {cwd:root, env, encoding:'utf8',timeout:180000,maxBuffer:10*1024*1024});
+  const suiteTimeout = suite === 'contracts' ? 600000 : 180000; // B-C：心跳/恢复/迁移/故障矩阵含真实节拍等待（10s 级）与真实接管链路（mtime 窗），contracts 总时限放宽到 600s
+  const r = spawnSync(process.execPath, args, {cwd:root, env, encoding:'utf8',timeout:suiteTimeout,maxBuffer:10*1024*1024});
   const output = (r.stdout ?? '') + (r.stderr ?? '');
   const log = path.join(runDir, `${suite}.log`); fs.writeFileSync(log, output);
   const passed = r.status === 0 && !r.error && !/❌|\b[1-9]\d* failed\b|✗/.test(output);
