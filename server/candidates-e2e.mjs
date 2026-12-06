@@ -35,7 +35,7 @@ const registerJobLedgerRow = (sid, rev) => {
 const registerCand = (r) => { // B-B（R-2）：候选消费前账本行登记前置（rev = capturedAt，lease_epoch = 候选 epoch）
   // status='running'：模拟「已 claim」形态（e2e 直启 helper = claim 后运行的等价；assertLease 要求 running）
   const d = new DatabaseSync(DB);
-  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?, ?, 'running', 1, ?, ?, ?)").run(r.sessionId, r.capturedAt, r.owner ?? `srv-${r.epoch ?? 0}`, r.epoch ?? 0, new Date().toISOString()); // BBR-1：owner 与候选身份绑定
+  d.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES (?, ?, 'running', 1, ?, ?, ?, 0, 0, ?)").run(r.sessionId, r.capturedAt, r.owner ?? `srv-${r.epoch ?? 0}`, r.epoch ?? 0, new Date(Date.now() + 300000).toISOString(), new Date().toISOString()); // BCR-1：行带有效租约（生产 claim 形态——lease_until 权威）
   d.close();
 };
 fs.writeFileSync(path.join(MEM_DIR, "pending-episodes.jsonl"), JSON.stringify(card) + "\n");

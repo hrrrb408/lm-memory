@@ -34,8 +34,8 @@ async function withServer(dir, fn) {
 }
 const seedJob = (dir, sid, rev, epoch) => { // 模拟 claim 后的账本行（epoch 值 = 该代次；正常流由 ledgerClaim RETURNING 原子分配）
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
-  d.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?,?,'running',1,?,?,?)")
-    .run(sid, rev, `srv-${epoch}`, epoch, new Date().toISOString());
+  d.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES (?,?,'running',1,?,?,?,?)")
+    .run(sid, rev, `srv-${epoch}`, epoch, new Date(Date.now() + 300000).toISOString(), new Date().toISOString());
   d.close();
 };
 const seedReceipt = (dir, sid, rev, epoch, eids, owner = null) => {
@@ -222,8 +222,8 @@ const assertLeaseUnit = async (dir, owner, epoch) => { // assertLease 单元直�
 test('P1-2 assertLease 完整身份绑定：owner 失配 / epoch 失配 / 双失配全部拒发；standalone 哨兵路径隔离', async (t) => {
   const dir = temp(t, 'lm-bb-p12-');
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
-  d.exec("CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))");
-  d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES ('s-p12','rev-p12','running',1,'srv-current',3,?)").run(new Date().toISOString());
+  d.exec("CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))"); // BCR-1：全列 schema（lease_until 权威）
+  d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES ('s-p12','rev-p12','running',1,'srv-current',3,?,?)").run(new Date(Date.now() + 300000).toISOString(), new Date().toISOString());
   d.close();
   await assert.rejects(() => assertLeaseUnit(dir, 'srv-stale-owner', 3), /lease lost/, 'owner 失配必须拒（旧实现不比较 owner——缺失 epoch 时仍放行）');
   await assert.rejects(() => assertLeaseUnit(dir, 'srv-current', 2), /lease lost/, 'epoch 失配必须拒');

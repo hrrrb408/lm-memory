@@ -20,7 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const seedJobRow = (dir, sid, rev, epoch) => { // B-B：模拟 claim 后的账本行（与 bb-fencing seedJob 同构）
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
-  d.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?,?,'running',1,?,?,?)").run(sid, rev, `srv-${epoch}`, epoch, new Date().toISOString());
+  d.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES (?,?,'running',1,?,?,?,?)").run(sid, rev, `srv-${epoch}`, epoch, new Date(Date.now() + 300000).toISOString(), new Date().toISOString());
   d.close();
 };
 

@@ -24,7 +24,7 @@ test('capture retries failed dispatch and preserves message dates',async()=>{
 });
 
 const registerJobLedger=(db,sid,rev)=>{ // B-B（R-2）：候选消费前账本行必须在场（register-then-settle 已废除）；owner 与候选身份绑定
- db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, updated_at) VALUES (?,?, 'running', 1, 'srv-e2e', 1, ?)").run(sid,rev,new Date().toISOString());
+ db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES (?,?, 'running', 1, 'srv-e2e', 1, ?, ?)").run(sid,rev,new Date(Date.now() + 300000).toISOString(),new Date().toISOString());
 };
 test('automatic replay cannot resurrect forgotten or corrected exact claims',async()=>{
   const f=await fixture();
@@ -129,7 +129,7 @@ test('reclaimed helper cannot publish candidates with a stale owner',async()=>{
  try {
   const { writeConfigSource } = await import('../plugin/lib/settings.mjs');
   writeConfigSource(f.dir, { allowRemote: true }); // M0-A-R4：settings 缺失态经实时事实源承载 YAML 授权（env 快照通道已废除）
-  f.db.prepare("INSERT INTO extract_jobs(session_id,revision,status,owner,lease_epoch,updated_at) VALUES ('lease','rev','running','new-owner',1,?)").run(new Date().toISOString()); // B-B：账本行代表「接管后的当前代次 1」；owner 为诊断字段，fencing 由 epoch 承担
+  f.db.prepare("INSERT INTO extract_jobs(session_id,revision,status,owner,lease_epoch,lease_until,updated_at) VALUES ('lease','rev','running','new-owner',1,?,?)").run(new Date(Date.now() + 300000).toISOString(),new Date().toISOString()); // B-B：账本行代表「接管后的当前代次 1」；owner 为诊断字段，fencing 由 epoch 承担
   const job=path.join(f.dir,'job.json');
   fs.writeFileSync(job,JSON.stringify({sessionId:'lease',rev:'rev',date:'2026-11-17',texts:['合成输入甲','合成输入乙'],llm:{model:'fake',baseURL:'http://127.0.0.1:'+mock.address().port,apiKeyEnv:'LM_LEASE_TEST_KEY'}}));
   const child=spawn(process.execPath,['plugin/lib/extract-helper.mjs',job],{env:{...process.env,LM_MEMORY_DIR:f.dir,LM_LEASE_TEST_KEY:'synthetic',LM_JOB_OWNER:'old-owner',LM_JOB_EPOCH:'0'},stdio:'ignore'}); // 授权由事实源承载（聚焦租约语义） // B-B：epoch=0 与账本行匹配 → owner 失配仍拒发
