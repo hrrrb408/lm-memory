@@ -200,7 +200,7 @@ const failJob = (op, detail) => { stopHeartbeat();
 const filt = filterTextsForLLM(job.texts || [], (op, d) => audit(op, d));
 const texts = filt.texts;
 if (filt.dropped || filt.redacted) audit("extract_input_filtered", { sessionId: job.sessionId, dropped: filt.dropped, redacted: filt.redacted });
-if (!texts.length) { audit("extract_skipped_all_filtered", { sessionId: job.sessionId }); fs.rmSync(jobPath, { force: true }); process.exit(0); }
+if (!texts.length) { audit("extract_skipped_all_filtered", { sessionId: job.sessionId }); process.exit(0); } // BCR-3：不删输入快照（不可变；终态清理归 server sweepTerminalJobs 幂等）
 
 // —— v0.16 窗口策略：先选窗、后截断（第七轮外审实锤：旧版先对每条取前 500 字再选窗，
 // 尾部纠正若落在单条 500 字之后照样丢失）。预算按原文长度从最新往回收，保证末尾在场；

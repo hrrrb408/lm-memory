@@ -408,11 +408,16 @@ try {
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')),
       attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, updated_at TEXT NOT NULL,
       PRIMARY KEY (session_id, revision))`);
-    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN owner TEXT"); } catch {}
-    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0"); } catch {} // B-B：现有库回填 0（幂等增列惯例，重复启动无副作用）
-    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"); } catch {} // BC-1：租约到期时刻（NULL=历史行，视为已过期可接管）
-    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN hb_seq INTEGER"); } catch {} // BC-1：心跳单调序号（积压旧 seq 不可续活）
-    try { db.exec("ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0"); } catch {} // BC-3：旧版本 Worker 遗产行隔离标记
+    const safeAddColumn = (ddl, col) => { // BCR-2：迁移安全门——仅「列已存在」可继续，真失败停止派发（不吞必要 schema 失败）
+      try { db.exec(ddl); } catch (e) {
+        if (!/duplicate column|already exists/i.test(String(e.message))) { audit("bc3_migration_schema_failed", { col, error: String(e.message).slice(0, 120) }); throw e; }
+      }
+    };
+    safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN owner TEXT", "owner");
+    safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0", "lease_epoch"); // B-B：现有库回填 0（幂等增列惯例，重复启动无副作用）
+    safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT", "lease_until"); // BC-1：租约到期时刻
+    safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN hb_seq INTEGER", "hb_seq"); // BC-1：心跳单调序号（积压旧 seq 不可续活）
+    safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0", "legacy_fenced"); // BC-3：旧版本 Worker 遗产行隔离标记
     // ---------- BC-3 迁移门（五步顺序固定，schema_version 幂等；设计 docs/m0-b/bc/00-bc-design.md §3.1） ----------
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? "1"; } catch { return "1"; } })();
     if (schemaVersion !== "2") {
@@ -437,12 +442,20 @@ try {
       }
       audit("bc3_migration_step4_legacy_marks_migrated", { count: legacyMarks.length });
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run();
+      // BCR-2：迁移结果验证——列在场核对（任一缺失 = 迁移失败 → 抛出停止正常启动，不吞失败继续派发）
+      for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
+        const info = db.prepare("PRAGMA table_info(extract_jobs)").all();
+        if (!info.some((c) => c.name === col)) throw new Error(`bc3 migration verify failed: column ${col} missing`);
+      }
+      audit("bc3_migration_verified", {});
       // 步 5：恢复派发（迁移同步完成后由既有启动序列自然恢复）。
       audit("bc3_migration_step5_complete", { ownerNullSessions: nullOwner.length });
     }
   }
 } catch (e) { console.error("[memory] extract_jobs ledger init:", e.message); }
-const LEDGER_LEASE_MS = LEASE_WINDOW_MS; // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
+const LEDGER_LEASE_MS = LEASE_WINDOW_MS;
+// BCR-1：统一租约格式权威——协议级校验（NULL/非串/非法时间戳一律不合法；不做 Number/String 隐式转换）
+const isValidLeaseUntil = (v) => typeof v === "string" && v.length > 0 && Number.isFinite(Date.parse(v)); // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
 function ledgerRegister(sessionId, revision) { // 接收即登记；返回是否真正写入（复核实锤：INSERT OR IGNORE 静默吞失败）
   try {
     db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES (?,?, 'pending', 0, ?)")
@@ -503,6 +516,19 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         // P0-04：账本复检、处置集合读取、双向集合等式、结算 CAS、outbox 全部纳入同一事务——
         // 外审反例：两连接在 disposed 检查后、BEGIN 前插入 cand:late → 错误结算 zero-candidate。
         const prior = db.prepare("SELECT status, lease_epoch, owner, lease_until, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+        if (prior && prior.status === 'running' && (!isValidLeaseUntil(prior.lease_until) || Date.parse(prior.lease_until) <= Date.now())) { // BCR-1：NULL/非法/过期租约 → 非合法执行身份
+          db.exec("ROLLBACK");
+          if (!isValidLeaseUntil(prior.lease_until)) { // NULL/非法 = 异常历史 → 行隔离（同 owner NULL 语义）
+            db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-lease-invalid-migrated' WHERE session_id=? AND revision=?").run(sid, rev);
+            audit("settle_ledger_lease_invalid_fenced", { sessionId: sid, revision: rev, leaseUntil: String(prior.lease_until ?? "") });
+          } else { // 合法格式但过期 → 迟到回执 stale 归档（接管才能续）
+            fs.mkdirSync(staleDir, { recursive: true });
+            if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
+            else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
+            audit("settle_receipt_lease_expired_archived", { sessionId: sid, revision: rev, ledgerUntil: prior.lease_until });
+          }
+          continue;
+        }
         if (prior && prior.lease_until != null && Date.parse(prior.lease_until) <= Date.now() && prior.status === 'running') { // BCR-1：租约过期的 running 行回执 = 迟到回执 → stale 归档（不结算；接管才能续）
           db.exec("ROLLBACK");
           fs.mkdirSync(staleDir, { recursive: true });
@@ -877,7 +903,8 @@ function checkJobFence(jobFence) {
     return { ok: false, disposition: "bad_identity" };
   if (jb.status !== "running") return { ok: false, disposition: "bad_status", status: jb.status }; // pending（未 claim）等非执行态 → 不标
   if (jb.legacy_fenced) return { ok: false, disposition: "legacy_fenced" }; // BC-3：旧版本 Worker 遗产行——心跳/续租/结算/标记全拒（不自动升级为合法当前代次）
-  if (jb.lease_until != null && Date.parse(jb.lease_until) <= Date.now()) // BCR-1：租约过期（lease_until 权威时间源）→ 发布身份失效（接管才能续，NULL=历史形态不检查）
+  // BCR-1 统一租约权威：NULL/非法/过期一律不是合法执行身份（过期或异常历史租约只能经受控新 claim 恢复）
+  if (!isValidLeaseUntil(jb.lease_until) || Date.parse(jb.lease_until) <= Date.now())
     return { ok: false, disposition: "lease_lost", curEpoch: jb.lease_epoch };
   if (jb.lease_epoch !== jobFence.epoch) return { ok: false, disposition: "stale_epoch", curEpoch: jb.lease_epoch }; // Q5：不标（先于一切状态语义）
   if (jb.owner !== jobFence.owner) return { ok: false, disposition: "owner_mismatch" }; // BBR-1：owner 相等强制
@@ -1150,10 +1177,9 @@ function renewHeartbeats() {
       // BCR-1：心跳身份与时间戳严格验证——owner 非空串、epoch 正整数、seq 非负整数、at 合法时间戳
       //（NaN 绕过修复：Number.isNaN(Date.parse) 显式拒绝）；legacy_fenced 历史隔离代次一律拒绝续租。
       const hbAt = Date.parse(hb.at);
-      const hbSeq = Number(hb.seq);
-      const hbEpoch = Number(hb.epoch);
-      if (typeof hb.owner !== "string" || !hb.owner || !Number.isInteger(hbEpoch) || hbEpoch < 1
-        || !Number.isInteger(hbSeq) || hbSeq < 0 || Number.isNaN(hbAt)) {
+      const hbSeq = hb.seq, hbEpoch = hb.epoch; // BCR-1：协议级类型校验——拒绝字符串 "1"/"1" 经 Number 隐式转换
+      if (typeof hb.owner !== "string" || !hb.owner || typeof hbEpoch !== "number" || !Number.isInteger(hbEpoch) || hbEpoch < 1
+        || typeof hbSeq !== "number" || !Number.isInteger(hbSeq) || hbSeq < 0 || Number.isNaN(hbAt)) {
         audit("hb_identity_invalid_rejected", { file: f, owner: String(hb.owner ?? ""), epoch: hb.epoch, seq: hb.seq, at: String(hb.at ?? "") });
         if (nowMs - fs.statSync(fp).mtimeMs > HEARTBEAT_MAX_AGE_MS) fs.rmSync(fp, { force: true });
         continue;
@@ -1164,6 +1190,13 @@ function renewHeartbeats() {
         continue;
       }
       const until = new Date(nowMs + LEDGER_LEASE_MS).toISOString();
+      // BCR-1：事务内权威校验（字符串 CAS 比较可被非法租约值绕过——"zz-invalid" > "2026-…" 为 true）——
+      // 先读行做格式/过期/隔离判定，全部通过才执行最终 CAS（helper 心跳快速检查不替代权威校验）。
+      const rowNow = db.prepare("SELECT lease_until, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(String(hb.sessionId), String(hb.revision));
+      if (!rowNow || rowNow.legacy_fenced || !isValidLeaseUntil(rowNow.lease_until) || Date.parse(rowNow.lease_until) <= nowMs) {
+        audit("hb_lease_invalid_rejected", { file: f, ledgerUntil: String(rowNow?.lease_until ?? ""), fenced: !!rowNow?.legacy_fenced });
+        continue;
+      }
       const upd = db.prepare(`UPDATE extract_jobs SET lease_until=?, hb_seq=?, updated_at=?
         WHERE session_id=? AND revision=? AND owner=? AND lease_epoch=? AND status='running'
           AND lease_until > ? AND (hb_seq IS NULL OR hb_seq < ?) AND legacy_fenced=0`) // BCR-1②：历史隔离代次不可续租
@@ -1178,6 +1211,23 @@ function sweepTerminalJobs() {
   const jobsDir = path.join(MEM_DIR, "extraction-jobs");
   if (!fs.existsSync(jobsDir)) return;
   let cleaned = 0;
+  // BCR-3：终态行 work/<jobKey> 快照目录幂等清理（明确生命周期：done/failed → 快照可清）
+  const workDir = path.join(MEM_DIR, "extraction-jobs", "work");
+  if (fs.existsSync(workDir)) {
+    for (const keyDir of fs.readdirSync(workDir)) {
+      let sid = "", rev = "";
+      try { [sid, rev] = Buffer.from(keyDir, "base64url").toString("utf8").split("|"); } catch { continue; }
+      if (!sid || !rev) continue;
+      try {
+        const trow = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
+        if (trow && (trow.status === "done" || trow.status === "failed")) {
+          fs.rmSync(path.join(workDir, keyDir), { recursive: true, force: true });
+          cleaned++;
+        }
+      } catch {}
+    }
+    if (cleaned) audit("snapshot_terminal_sweep", { cleaned });
+  }
   for (const f of fs.readdirSync(jobsDir).filter((x) => x.endsWith(".json"))) {
     const fp = path.join(jobsDir, f);
     let sid = path.basename(f), rev = "";
