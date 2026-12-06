@@ -162,7 +162,8 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   const dir = '/tmp/lm-bc4r-keep';
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  fs.mkdirSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true }); // 清旧心跳残留
+  fs.rmSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true, force: true }); // 清旧心跳残留（拒旧 pid 文件）
+  fs.mkdirSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true });
   writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源：settings 事实源显式授权 extract
   await connect(dir, { LM_TEST_KEY: 'test' }).then(async (init) => { await init.call('memory_remember', { content: 'B4-03R 初始化' }); await init.c.close(); });
   // job 文件（含 mock LLM 不可用——真实环境 helper 会失败重试，此处验证接管链路本身）
@@ -171,7 +172,7 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   const rev = '2026-12-06T02:00:00.000Z';
   const mock = http.createServer((req, res) => {
     let body = ''; req.on('data', (ch) => (body += ch));
-    req.on('end', () => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B4-03R 接管后新代次候选 HBRLR"}]' : 'B4-03R 摘要成功' } }] })));
+    req.on('end', () => setTimeout(() => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B4-03R 接管后新代次候选 HBRLR"}]' : 'B4-03R 摘要成功' } }] })), 6000)); // 6s 延迟：helper 活跃窗口拉长（心跳第一跳 ~1s 即写 pid，SIGKILL 打在活进程上）
   });
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mockPort = mock.address().port;
