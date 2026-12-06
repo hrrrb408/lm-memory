@@ -1201,7 +1201,7 @@ function renewHeartbeats() {
         WHERE session_id=? AND revision=? AND owner=? AND lease_epoch=? AND status='running'
           AND lease_until > ? AND (hb_seq IS NULL OR hb_seq < ?) AND legacy_fenced=0`) // BCR-1②：历史隔离代次不可续租
         .run(until, hbSeq, t, String(hb.sessionId), String(hb.revision), hb.owner, hbEpoch, t, hbSeq);
-      if (upd.changes === 1) fs.rmSync(fp, { force: true }); // 消费掉（同 seq 重放天然拒绝：hb_seq >= seq）
+      if (upd.changes === 1) { audit("hb_renewed", { file: f, seq: hbSeq, pid: hb.pid ?? null }); fs.rmSync(fp, { force: true }); } // 消费掉（同 seq 重放天然拒绝：hb_seq >= seq）；审计带 pid 供真实死亡实验定位
       else audit("hb_rejected", { file: f, owner: String(hb.owner ?? ""), epoch: hb.epoch, seq: hb.seq }); // 五重约束任一失败（含旧代次迟到心跳/过期租约）
     } catch (e) { console.error("[memory] heartbeat renew:", e.message); }
   }

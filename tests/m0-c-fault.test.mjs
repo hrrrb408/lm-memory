@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 // B4-01/02（接管与坏心跳组合）由 BC-1 矩阵 B1-02..06 覆盖；B4-06 正向对照 = extract-jobs-e2e；B4-07 = B3-05。
 
 const SERVER = fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url));
+import { writeConfigSource } from '../plugin/lib/settings.mjs';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const temp = (t, prefix = 'lm-bc4-') => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -157,26 +158,30 @@ test('B4-03 SIGKILL server（候选消费中）→ 重启恢复：队列不丢�
 }, { timeout: 40_000 });
 
 test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出证据）→ 真实 10s 节拍接管 → 新代次结算 done', async (t) => {
-  const dir = temp(t, 'lm-bc4r-');
-  await connect(dir).then(async (init) => { await init.call('memory_remember', { content: 'B4-03R 初始化' }); await init.c.close(); });
+  const dir = '/tmp/lm-bc4r-keep';
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源：settings 事实源显式授权 extract
+  await connect(dir, { LM_TEST_KEY: 'test' }).then(async (init) => { await init.call('memory_remember', { content: 'B4-03R 初始化' }); await init.c.close(); });
   // job 文件（含 mock LLM 不可用——真实环境 helper 会失败重试，此处验证接管链路本身）
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
   const rev = '2026-12-06T02:00:00.000Z';
   fs.writeFileSync(path.join(jd, 's-f43r.json'), JSON.stringify({ sessionId: 's-f43r', rev, date: '2026-12-06', texts: ['B4-03R SIGKILL 真实接管验证 HBRLR'], llm: { model: 'mock', baseURL: 'http://127.0.0.1:9/v1', apiKeyEnv: 'LM_TEST_KEY' } })); // 黑洞端点：LLM 失败重试循环 → helper 活跃（心跳在线供 SIGKILL）
   fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-f43r', rev, jobFile: 's-f43r.json' }) + '\n');
+  const main = await connect(dir, { LM_TEST_KEY: 'test' }); // 常驻 server：消费通知/派发/接管（全程存活，含 SIGKILL helper 后）
   // 1) 首次派发（10s 节拍）→ claim epoch 1 → helper spawn → 心跳文件带 pid
   let hbPid = null;
   for (let i = 0; i < 30 && !hbPid; i++) {
     await sleep(1000);
-    const hbDir = path.join(dir, 'extraction-jobs', 'heartbeat');
-    if (fs.existsSync(hbDir)) {
-      for (const f of fs.readdirSync(hbDir)) {
-        try { const j = JSON.parse(fs.readFileSync(path.join(hbDir, f), 'utf8')); if (j.pid) hbPid = j.pid; } catch {}
+    try {
+      const logp = path.join(dir, 'log.jsonl');
+      for (const l of fs.readFileSync(logp, 'utf8').split('\n')) {
+        if (l.includes('"hb_renewed"')) { try { const j = JSON.parse(l); if (j.pid) hbPid = j.pid; } catch {} }
       }
-    }
+    } catch {}
   }
-  assert.ok(hbPid, 'B4-03R：helper 心跳携带 pid（真实进程在场）');
+  assert.ok(hbPid, 'B4-03R：helper 心跳续租审计携带 pid（真实进程在场）');
   // 2) 真实 SIGKILL helper（记录退出证据）
   let killOk = false;
   try { process.kill(hbPid, 'SIGKILL'); killOk = true; } catch (e) { killOk = false; }
@@ -204,6 +209,7 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   df.close();
   assert.ok(fin.lease_epoch >= 2, `B4-03R：自动接管新代次（epoch=${fin.lease_epoch}，存活 server 全程未重启）`);
   assert.ok(['done', 'failed', 'running'].includes(fin.status), 'B4-03R：新代次真实生命周期推进（执行/结算或耗尽）');
+  await main.c.close();
 }, { timeout: 220_000 });
 
 test('B3-05b [BCR-2 真实中断中间态] 列已加但迁移步 4 未跑（schema_version=1）→ 启动续跑完成步 4/5', async (t) => {
@@ -227,6 +233,7 @@ test('B3-05b [BCR-2 真实中断中间态] 列已加但迁移步 4 未跑（sche
 
 test('B4-06b [BCR-4] 健康任务不阻挡过期任务的恢复扫描（两 job 并存：健康 running + 过期可接管）', async (t) => {
   const dir = temp(t, 'lm-bc4n-');
+  writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源
   await connect(dir).then(async (init) => { await init.call('memory_remember', { content: 'B4-06b 初始化' }); await init.c.close(); });
   const d0 = new DatabaseSync(path.join(dir, 'memory.db'));
   d0.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES ('s-healthy','r-1','running',1,'srv-A',1,?,0,0,?)").run(new Date(Date.now() + 300_000).toISOString(), new Date().toISOString()); // 健康（租约有效）

@@ -43,6 +43,8 @@ if (job.llm?.model) {
 // M0-B B-B（I-D）：spawn 快照绑定代次——LM_JOB_EPOCH 由 server claim 后注入；NaN → undefined → 候选无 epoch 字段 → 消费端隔离（R-1），不直通
 const JOB_EPOCH = Number.parseInt(process.env.LM_JOB_EPOCH, 10);
 // —— BC-1 心跳通道（helper 不写生产库；心跳写文件，由 server 10s 节拍消费续租）——
+
+// —— BC-1 心跳通道（helper 不写生产库；心跳写文件，由 server 10s 节拍消费续租）——
 const HB_DIR = path.join(MEM_DIR, "extraction-jobs", "heartbeat");
 let HB_SEQ = 0;
 let HB_TIMER = null;
@@ -189,7 +191,7 @@ async function postWithBoundRedirects(url, bodyObj, maxHops = 2) {
 }
 // 任务失败：保留 job 文件（server 孤儿回收会重跑；幂等由候选 eid 保证）+ 非零退出。
 // 覆盖：LLM 调用失败 / rev 写回失败 / 候选入队失败——绝不把「没提炼成」伪装成「成功跑完」（第七轮外审 §4）。
-const failJob = (op, detail) => { stopHeartbeat();
+const failJob = (op, detail) => { stopHeartbeat(); stopHeartbeat();
   audit(op, { sessionId: job.sessionId, ...detail });
   console.error(`[extract] ${job.sessionId}: ${op} ${JSON.stringify(detail)} —— job 保留待重跑`);
   process.exit(1);
@@ -201,6 +203,7 @@ const filt = filterTextsForLLM(job.texts || [], (op, d) => audit(op, d));
 const texts = filt.texts;
 if (filt.dropped || filt.redacted) audit("extract_input_filtered", { sessionId: job.sessionId, dropped: filt.dropped, redacted: filt.redacted });
 if (!texts.length) { audit("extract_skipped_all_filtered", { sessionId: job.sessionId }); process.exit(0); } // BCR-3：不删输入快照（不可变；终态清理归 server sweepTerminalJobs 幂等）
+startHeartbeat(job.sessionId, job.rev || "", process.env.LM_JOB_OWNER, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // BC-1：LLM 前启动心跳（helper 活跃期在线；身份哨兵路径跳过）
 
 // —— v0.16 窗口策略：先选窗、后截断（第七轮外审实锤：旧版先对每条取前 500 字再选窗，
 // 尾部纠正若落在单条 500 字之后照样丢失）。预算按原文长度从最新往回收，保证末尾在场；
