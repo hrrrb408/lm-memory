@@ -55,7 +55,7 @@ function startHeartbeat(sid, rev, owner, epoch) {
     const beat = () => {
       HB_SEQ += 1;
       const tmp = `${fp}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ sessionId: sid, revision: rev, owner, epoch, seq: HB_SEQ, at: new Date().toISOString() }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ sessionId: sid, revision: rev, owner, epoch, seq: HB_SEQ, pid: process.pid, at: new Date().toISOString() }), { mode: 0o600 }); // BCR-4：pid 供真实死亡实验定位
       fs.renameSync(tmp, fp); // 原子写（server 读到半写文件的唯一形态是 rename 前的旧版/无文件）
     };
     beat();
