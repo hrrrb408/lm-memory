@@ -242,7 +242,7 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   assert.ok(fin.lease_epoch >= 2, `B4-03R：自动接管新代次（epoch=${fin.lease_epoch}，存活 server 全程未重启）`);
   mock.close();
   await main.c.close();
-}, { timeout: 220_000 });
+}, { timeout: 400_000 }); // BCR-4：mock 6s 延迟后总时长适配（SIGKILL+接管+mock 响应+结算）
 
 test('B3-05b [BCR-2 真实中断中间态] 列已加但迁移步 4 未跑（schema_version=1）→ 启动续跑完成步 4/5', async (t) => {
   const dir = temp(t, 'lm-bc4m-');
