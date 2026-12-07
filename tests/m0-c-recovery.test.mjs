@@ -141,7 +141,9 @@ test('B2-01 旧代次写当前代次回执路径被拒（helper 端 assertOwner 
 }, { timeout: 30_000 });
 
 test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键不碰撞，两任务分别正确结算', async (t) => {
-  const dir = temp(t, 'lm-fix3-a-');
+  const dir = '/tmp/lm-fix3a-keep';
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
   await withServer(dir, {}, async (call) => {
     // 两任务的 jobKey 结构化编码不同（JSON 双段）——文件键与数据库处置值均无歧义
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
@@ -157,7 +159,7 @@ test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键�
       d2.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`cand:${eid}`, encodeJobKey(sid2, rev2));
       d2.close();
       const kb = Buffer.from(JSON.stringify([sid2, rev2])).toString('base64url');
-      fs.writeFileSync(path.join(rd, `${kb}-e1.json`), JSON.stringify({ sessionId: sid2, revision: rev2, epoch: 1, owner: `srv-${sid2}`, eids: [eid], at: new Date().toISOString() }));
+      fs.writeFileSync(path.join(rd, `${kb}-e1.json`), JSON.stringify({ sessionId: sid2, revision: rev2, epoch: 1, owner: sid2 === 'a|b' ? 'srv-A' : 'srv-B', eids: [eid], at: new Date().toISOString() })); // owner 与账本行一致（BCR-1 owner 相等强制）
     };
     mk('a|b', 'c', 'h-a'); mk('a', 'b|c', 'h-b');
     await call('memory_recall', { query: 'FIX3 触发双任务结算' });
