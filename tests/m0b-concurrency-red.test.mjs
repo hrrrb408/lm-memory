@@ -95,9 +95,12 @@ async function spawnServer(t, dir, extraEnv = {}) {
   return { child, rpc, stderr: () => stderr };
 }
 
-// 不等握手的裸 spawn（kill -9 受害者：必须死在启动消费中途，握手完成反而意味着已消费完）
+// 不等握手的裸 spawn（kill -9 受害者：必须死在启动消费中途，握手完成反而意味着已消费完）。
+// stdin 用 'pipe' 且保持开放不写——StdioServerTransport 读到 EOF 会让进程启动即自然退出
+//（历史 'ignore' 形态在当前启动序列下 300ms 内即退，wasAlive=false 杀不在任何执行相位）。
 function spawnBareServer(t, dir) {
-  const child = spawn(process.execPath, [SERVER], { env: childEnv(dir), stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(process.execPath, [SERVER], { env: childEnv(dir), stdio: ['pipe', 'ignore', 'pipe'] });
+  child.stdin.on('error', () => {}); // kill 后 EPIPE 静默
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (d) => { stderr += d; });
@@ -404,12 +407,25 @@ test('M0B-RED-06 [D-06/P1] 同 (sid,rev) 双代次 helper：旧代次回执被�
 test('M0B-BASE-M03 [正面基线] kill -9 消费中途崩溃 → .processing 快照恢复不产生重复记录', async (t) => {
   const N = 800;
   const results = [];
+  // 夹具协议对齐（2026-12-08 外审令）：当前消费协议三重校验（epoch 整数 / 账本行在场 / 代次匹配，
+  // 消费事务 jobFence 携带 owner 事务内复检）——候选行必须带 capturedAt/epoch/owner/evidence，
+  // 账本行必须先于 victim 消费预插（bootstrap 建 schema + running 代次行）。数量断言与三轮 kill -9
+  // 采样设计不变，原始失败记录保留于 reg-concurrency-red-evidence.log / reg-full-suite.log。
+  const REV = '2026-12-06T00:00:00.000Z', OWNER = 'srv-m03';
   for (const delay of [300, 800, 1500]) {
     const dir = mkDir(t, `lm-m0b-m03-${delay}-`);
     const tag = `m03-${delay}`;
+    // bootstrap：建 schema（含迁移）→ 预插 running 代次行（victim 消费需查账本比对代次）→ 杀
+    const boot = await spawnServer(t, dir);
+    const bootDb = new DatabaseSync(path.join(dir, 'memory.db'));
+    bootDb.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES (?, ?, 'running', 1, ?, 1, ?, 0, 0, ?)")
+      .run('s-crash', REV, OWNER, new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
+    bootDb.close();
+    boot.child.kill('SIGKILL');
+    await sleep(120);
     const queue = path.join(dir, 'pending-memories.jsonl');
     const lines = Array.from({ length: N }, (_, k) =>
-      JSON.stringify({ eid: `${tag}-${k}`, kind: 'fact', content: `M0BM03 恢复唯一性 条目${delay} 号${k} 正文`, sessionId: 's-crash', tags: 'auto,session:s-crash' }));
+      JSON.stringify({ eid: `${tag}-${k}`, kind: 'fact', content: `M0BM03 恢复唯一性 条目${delay} 号${k} 正文`, sessionId: 's-crash', date: '2026-12-06', tags: 'auto,session:s-crash', capturedAt: REV, epoch: 1, owner: OWNER, evidence: [{ message_index: 1, text: `M0BM03 恢复唯一性 条目${delay} 号${k} 正文` }] }));
     fs.writeFileSync(queue, lines.join('\n') + '\n');
     const victim = spawnBareServer(t, dir);
     await sleep(delay);
