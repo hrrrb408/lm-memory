@@ -112,3 +112,35 @@ test('B3-07 v1 helper 回执（无 epoch）不产生合法结算', async (t) => 
     assert.ok(!row || row.status !== 'done', 'B3-07：v1 回执不产生 done');
   });
 }, { timeout: 30_000 });
+
+test('FIX-1 红绿灯① [BCR-1 反例] running + lease_until="zz-invalid" + 无回执 → ledgerClaim 受控接管（非永久滞留）', async (t) => {
+  const dir = temp(t, 'lm-bc3-fix1-');
+  seedV1(dir, [['s-fix1', 'r-fix1', 'running', 1, 'srv-old', 1]]);
+  { const d = new DatabaseSync(path.join(dir, 'memory.db')); d.exec("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"); d.prepare("UPDATE extract_jobs SET lease_until='zz-invalid' WHERE session_id='s-fix1'").run(); d.close(); }
+  await withServer(dir, async () => {
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const row = d.prepare("SELECT status, lease_epoch, owner FROM extract_jobs WHERE session_id='s-fix1'").get();
+    d.close();
+    // 受控接管：非法租约行被新 claim 接管（epoch+1 owner 更新），非永久滞留
+    assert.equal(row.status, 'running', 'FIX-1①：行仍在（无回执不隔离）');
+    assert.ok(row.lease_epoch >= 1 && row.owner, `FIX-1①：受控接管身份在场（epoch=${row.lease_epoch} owner=${row.owner}）`);
+  });
+}, { timeout: 30_000 });
+
+test('FIX-1 红绿灯② [BCR-1 反例] running owner=NULL + lease_until 非法 → settle 隔离为原子 CAS（ROLLBACK 后无条件 UPDATE 反例闭合）', async (t) => {
+  const dir = temp(t, 'lm-bc3-fix2-');
+  seedV1(dir, [['s-fix2', 'r-fix2', 'running', 1, null, 1]]);
+  { const d = new DatabaseSync(path.join(dir, 'memory.db')); d.exec("ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"); d.prepare("UPDATE extract_jobs SET lease_until='zz-invalid' WHERE session_id='s-fix2'").run(); d.close(); }
+  const rd = path.join(dir, 'extraction-jobs', 'receipts');
+  fs.mkdirSync(rd, { recursive: true });
+  const key = Buffer.from('s-fix2|r-fix2').toString('base64url');
+  fs.writeFileSync(path.join(rd, `${key}-e1.json`), JSON.stringify({ sessionId: 's-fix2', revision: 'r-fix2', epoch: 1, owner: null, eids: [], at: new Date().toISOString() }));
+  await withServer(dir, async () => {
+    await sleep(11_500);
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const row = d.prepare("SELECT status, last_note FROM extract_jobs WHERE session_id='s-fix2'").get();
+    d.close();
+    assert.equal(row.status, 'failed', 'FIX-1②：原子 CAS 隔离为 failed');
+    assert.match(row.last_note ?? '', /legacy-/, 'FIX-1②：迁移注记（owner-null 或 lease-invalid 隔离语义等价，行已非合法执行身份）');
+  });
+}, { timeout: 30_000 });

@@ -30,6 +30,7 @@ import { rebuildEdges, neighbors } from "./graph.mjs";
 import { runSleepPass } from "./sleep.mjs";
 import { findConflictPairs, isConflictPair, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { LEASE_WINDOW_MS } from "./job-lease.mjs"; // B-B：租约窗单一事实源（消灭与 job-lease 双份常量的漂移隐患）
+import { encodeJobKey, decodeJobKey } from "./recall-utils.mjs"; // BCR-3/FIX-3：结构化任务键单一事实源
 import { embeddingCacheKey, rrfScore, boundedRecall, boundedIndex } from "./recall-utils.mjs";
 import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
@@ -420,6 +421,12 @@ try {
     safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0", "legacy_fenced"); // BC-3：旧版本 Worker 遗产行隔离标记
     // ---------- BC-3 迁移门（五步顺序固定，schema_version 幂等；设计 docs/m0-b/bc/00-bc-design.md §3.1） ----------
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? "1"; } catch { return "1"; } })();
+    if (schemaVersion === "2") { // FIX-2：已存在 version=2 也验证必要 schema（防外部改动/损坏静默）
+      for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
+        const info = db.prepare("PRAGMA table_info(extract_jobs)").all();
+        if (!info.some((c) => c.name === col)) { process.env.LM_LEDGER_INIT_FAILED = "1"; audit("bc3_schema_verify_failed_v2", { col }); break; }
+      }
+    }
     if (schemaVersion !== "2") {
       audit("bc3_migration_start", { from: schemaVersion });
       // 步 1：停派发——迁移在启动同步序列内完成，respawn/派发在迁移之后启动（顺序天然满足）；显式落审计。
@@ -441,13 +448,13 @@ try {
         db.prepare("DELETE FROM meta WHERE key=?").run(r.key);
       }
       audit("bc3_migration_step4_legacy_marks_migrated", { count: legacyMarks.length });
-      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run();
-      // BCR-2：迁移结果验证——列在场核对（任一缺失 = 迁移失败 → 抛出停止正常启动，不吞失败继续派发）
+      // BCR-2/FIX-2：**先完整验证，后落完成标记**（顺序不可倒置——标记在验证前 = 失败也带 v2 冠冕继续派发）
       for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
         const info = db.prepare("PRAGMA table_info(extract_jobs)").all();
         if (!info.some((c) => c.name === col)) throw new Error(`bc3 migration verify failed: column ${col} missing`);
       }
       audit("bc3_migration_verified", {});
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run();
       // 步 5：恢复派发（迁移同步完成后由既有启动序列自然恢复）。
       audit("bc3_migration_step5_complete", { ownerNullSessions: nullOwner.length });
     }
@@ -661,7 +668,12 @@ function dispatchJob(jobFile, sid, rev) {
   }
   // B-B（D-15 根修）：job 解析与 rev 固定**前置到登记之前**——登记/领取/候选/回执全链以 job.rev 为准
   const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-  if (!job.rev) { job.rev = now(); } // 无 rev 的 job 由 server 在重写体中生成并写入（helper 首跑写回的 server 侧前置）
+  if (!job.rev) {
+    job.rev = now();
+    // FIX-3：稳定 revision **前置持久化**（claim 前落盘——领取前后崩溃均可从 job 文件恢复真实身份；旧版重写体在 claim 后，崩溃窗口身份悬空）
+    try { const preStaged = `${jobFile}.${process.pid}.tmp`; fs.writeFileSync(preStaged, JSON.stringify(job), { mode: 0o600 }); fs.renameSync(preStaged, jobFile); audit("job_rev_persisted_pre_claim", { sessionId: String(sid), revision: job.rev }); }
+    catch (e) { audit("job_rev_persist_failed", { sessionId: String(sid), error: String(e.message || e).slice(0, 80) }); }
+  }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
   ledgerRegister(sid, job.rev); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）
   const prior = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
@@ -694,7 +706,7 @@ function dispatchJob(jobFile, sid, rev) {
   // 快照失败 → 归还领取（job 保留重试幂等）；claim→snapshot 崩溃窗口：行 running+租约有效但无进程 → 心跳停 → 租约过期 → 正常接管（B1-02）。
   let snapPath;
   try {
-    const jobKeyB64 = Buffer.from(`${sid}|${job.rev}`).toString("base64url");
+    const jobKeyB64 = encodeJobKey(sid, job.rev); // FIX-3：结构化编码（无歧义）
     const snapDir = path.join(MEM_DIR, "extraction-jobs", "work", jobKeyB64, `e${epoch}`);
     fs.mkdirSync(snapDir, { recursive: true });
     snapPath = path.join(snapDir, "input.json");
@@ -1217,7 +1229,7 @@ function sweepTerminalJobs() {
   if (fs.existsSync(workDir)) {
     for (const keyDir of fs.readdirSync(workDir)) {
       let sid = "", rev = "";
-      try { [sid, rev] = Buffer.from(keyDir, "base64url").toString("utf8").split("|"); } catch { continue; }
+      try { const dk = decodeJobKey(keyDir); if (!dk) continue; sid = dk.sessionId; rev = dk.revision; } catch { continue; } // FIX-3：结构化解码（旧拼接格式兼容）
       if (!sid || !rev) continue;
       try {
         const trow = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);

@@ -37,3 +37,19 @@ export function boundedIndex(text, maxBytes = 25 * 1024, maxLines = 200) {
   }
   return kept.join('\n') + `\n\n> 注入预算已满，省略 ${omitted} 行；memory_list 可列出条目，memory_recall id 可取全文。\n`;
 }
+
+// BCR-3/FIX-3：结构化无歧义任务键——JSON 数组双段编码（sid/rev 含 "|" 也不歧义）；
+// decode 兼容旧拼接格式（含单个 "|" 的旧键原样拆分，多段属 rev 合法内容时取首段为 sid 其余归 rev）。
+export function encodeJobKey(sessionId, revision) {
+  return Buffer.from(JSON.stringify([String(sessionId), String(revision)])).toString("base64url");
+}
+export function decodeJobKey(key) {
+  const raw = Buffer.from(key, "base64url").toString("utf8");
+  try {
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr) && arr.length === 2) return { sessionId: String(arr[0]), revision: String(arr[1]), legacy: false };
+  } catch {}
+  const i = raw.indexOf("|");
+  if (i > 0) return { sessionId: raw.slice(0, i), revision: raw.slice(i + 1), legacy: true };
+  return null;
+}

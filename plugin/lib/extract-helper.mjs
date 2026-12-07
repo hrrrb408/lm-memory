@@ -8,6 +8,7 @@
 // job.json: { sessionId, date, cwd, texts: [用户原始发言...], llm?, sessionModel? }
 import fs from "node:fs";
 import { assertLease } from "../../server/job-lease.mjs";
+import { encodeJobKey } from "../../server/recall-utils.mjs"; // FIX-3：结构化任务键
 import { appendQueue } from "../../server/file-lock.mjs";
 import path from "node:path";
 import os from "node:os";
@@ -52,7 +53,7 @@ function startHeartbeat(sid, rev, owner, epoch) {
   if (!owner || !Number.isInteger(epoch)) return; // standalone 哨兵路径（无身份）不写心跳
   try {
     fs.mkdirSync(HB_DIR, { recursive: true });
-    const key = Buffer.from(`${sid}|${rev}`).toString("base64url");
+    const key = encodeJobKey(sid, rev); // FIX-3：结构化编码
     const fp = path.join(HB_DIR, `${key}-e${epoch}.json`);
     const beat = () => {
       HB_SEQ += 1;
@@ -333,7 +334,7 @@ try {
   fs.mkdirSync(receiptsDir, { recursive: true });
   // B-B 定向整改（P1-1）：真正无歧义的 jobKey 文件名——safeName 字符替换可碰撞（a-b/a_b 同名），
   // 改用 base64url(`${sid}|${rev}`)（双射编码，不同任务必然不同名）；-e<epoch> 保留代次隔离。
-  const jobKeyB64 = Buffer.from(`${job.sessionId}|${JOB_REV}`).toString("base64url");
+  const jobKeyB64 = encodeJobKey(job.sessionId, JOB_REV); // FIX-3：结构化编码
   const receiptPath = path.join(receiptsDir, `${jobKeyB64}-e${JOB_EPOCH}.json`);
   const tmp = `${receiptPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ sessionId: job.sessionId, revision: JOB_REV, epoch: JOB_EPOCH, owner: process.env.LM_JOB_OWNER ?? null, eids: producedEids, at: new Date().toISOString() }), { mode: 0o600 }); // BBR-1：回执携带 owner（结算与账本 owner 相等强制）
