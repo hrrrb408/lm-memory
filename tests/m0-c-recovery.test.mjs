@@ -173,17 +173,18 @@ test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键�
 }, { timeout: 40_000 });
 
 test('FIX-3 rev 前置持久化失败（EIO）→ 不进入 ledgerRegister/ledgerClaim/spawn，任务与通知保留可重试', async (t) => {
-  const dir = temp(t, 'lm-fix3-b-');
+  const dir = '/tmp/lm-fix3b-keep';
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
   writeConfigSource(dir, { allowRemote: true });
   await withServer(dir, {}, async () => { /* server 起一次完成迁移 */ });
   // 构造：job 文件无 rev（触发前置持久化）+ 注入 EIO（job 文件以只读方式存在不可覆盖——用目录替换文件模拟 rename 失败）
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
   const jobFile = path.join(jd, 's-eio.json');
-  fs.writeFileSync(jobFile, JSON.stringify({ sessionId: 's-eio', date: '2026-12-06', texts: ['x'] })); // 无 rev
-  fs.mkdirSync(jobFile); // 同名目录使 renameSync(→jobFile) 抛 EISDIR（≈EIO 注入）
+  fs.mkdirSync(jobFile); // 同名目录先建（使后续 rename/写入抛 EISDIR ≈ EIO 注入）
   fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-eio', rev: '', jobFile: 's-eio.json' }) + '\n');
-  await f.call('memory_recall', { query: 'FIX3 EIO 触发' });
+  await withServer(dir, {}, async (call) => { await call('memory_recall', { query: 'FIX3 EIO 触发' }); }); // 二启消费（前置持久化 EIO → 不登记不领取不派发）
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const row = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-eio'").get();
   const spawned = fs.existsSync(jobFile) && !fs.existsSync(path.join(jd, 'work'));

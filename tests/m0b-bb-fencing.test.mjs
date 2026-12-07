@@ -152,7 +152,8 @@ test('BB-1 [确定性屏障] 预检通过后接管 → 事务内 stale_epoch fen
     await call('memory_recall', { query: 'BB1 新代次候选消费' });
     const s2 = snapshot(dir);
     assert.equal(s2.activeByContent('接管后合法产出'), 1, '新代次合法候选正常入库（Q5 后半判据）');
-    assert.equal(s2.meta('cand:h-bb1-new'), 's-bb1|rev-bb1', '新代次消费标记 = jobKey（R-5 集合等式基础）');
+    const structVal = Buffer.from(JSON.stringify(['s-bb1', 'rev-bb1'])).toString('base64url');
+    assert.equal(s2.meta('cand:h-bb1-new'), structVal, '新代次消费标记 = 结构化 jobKey（FIX-3 后 markDedupe value=encodeJobKey）');
   });
 });
 
