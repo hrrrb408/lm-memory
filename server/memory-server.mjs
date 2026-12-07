@@ -459,7 +459,13 @@ try {
       audit("bc3_migration_step5_complete", { ownerNullSessions: nullOwner.length });
     }
   }
-} catch (e) { console.error("[memory] extract_jobs ledger init:", e.message); }
+} catch (e) {
+    // FIX-2：必要账本初始化/迁移失败 = **直接终止正常启动**（裁决首选方案——终止即覆盖启动/通知/恢复/派发全部入口，
+    // 无需逐消费者拦截）；进程退出码 1，运维可感知。safeAddColumn 的「列已存在」幂等路径不抛，不受影响。
+    console.error("[memory] extract_jobs ledger init FAILED, refusing normal startup:", e.message);
+    audit("ledger_init_failed_startup_aborted", { error: String(e.message).slice(0, 160) });
+    process.exit(1);
+  }
 const LEDGER_LEASE_MS = LEASE_WINDOW_MS;
 // BCR-1：统一租约格式权威——协议级校验（NULL/非串/非法时间戳一律不合法；不做 Number/String 隐式转换）
 const isValidLeaseUntil = (v) => typeof v === "string" && v.length > 0 && Number.isFinite(Date.parse(v)); // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
