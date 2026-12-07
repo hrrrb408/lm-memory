@@ -238,6 +238,17 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
       if (r && r.status === 'done') { fin = r; break; }
     } catch {}
   }
+  if (!fin) { // 诊断：done 未达成时 dump 账本/回执/审计尾
+    const dd = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const rows = dd.prepare("SELECT session_id, status, lease_epoch, owner FROM extract_jobs").all();
+    dd.close();
+    const rd = path.join(dir, 'extraction-jobs', 'receipts');
+    const rf = fs.existsSync(rd) ? fs.readdirSync(rd).join(',') : '(none)';
+    const logl = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8').split('\n').filter((x) => x.includes('settle') || x.includes('dispatch') || x.includes('hb_')).slice(-6);
+    console.error(`[DIAG-B403R] rows=${JSON.stringify(rows)} receipts=${rf}`);
+    for (const l of logl) { try { const j = JSON.parse(l); console.error(`[DIAG-B403R] ${j.ts.slice(11, 23)} ${j.op} ${JSON.stringify({ file: (j.file ?? '').slice(-20), sessionId: j.sessionId, receiptOwner: (j.receiptOwner ?? '').slice(0, 16), ledgerOwner: (j.ledgerOwner ?? '').slice(0, 16), ledgerUntil: j.ledgerUntil })}`); } catch {}
+    }
+  }
   assert.ok(fin, 'B4-03R：接管后新 helper 成功执行 → settle 最终 done（裁决④）');
   assert.ok(fin.lease_epoch >= 2, `B4-03R：自动接管新代次（epoch=${fin.lease_epoch}，存活 server 全程未重启）`);
   mock.close();
