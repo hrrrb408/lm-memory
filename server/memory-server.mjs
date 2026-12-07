@@ -587,9 +587,15 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
           continue;
         }
         if (typeof prior.owner !== "string" || !prior.owner) { // BC-3：账本侧 owner 非空强制（外审非阻断边界——NULL/空 owner 账本行=异常历史，行转 failed 隔离，永不作为合法 claim）
-          db.exec("ROLLBACK");
-          db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-owner-null-migrated' WHERE session_id=? AND revision=?").run(sid, rev);
-          audit("settle_ledger_owner_null_fenced", { sessionId: sid, revision: rev });
+          // FIX-A（2026-12-08 外审反例闭合）：隔离保留在**原事务内**——旧实现 ROLLBACK 后无条件 UPDATE
+          // 存在竞态窗口：屏障间隙新代次接管（owner/epoch 更新）会被仅按 sid/rev 键定的 UPDATE 覆盖为 failed
+          //（两连接确定性屏障反例：final=failed/new/epoch2）。现同事务内**完整身份 CAS**（status/owner IS/
+          // epoch/lease_until IS 四重绑定事务内实际读取的行状态，与 FIX-1 BCR-1 同构）——写锁全程持有，
+          // 竞争写确定性地无法进入（SQLITE_BUSY）；CAS 万一未命中（理论不可达）则放弃隔离，绝不覆盖他人。
+          const iso = db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-owner-null-migrated' WHERE session_id=? AND revision=? AND status=? AND owner IS ? AND lease_epoch=? AND lease_until IS ?")
+            .run(sid, rev, prior.status, prior.owner, prior.lease_epoch, prior.lease_until);
+          db.exec("COMMIT"); // 隔离事实原子提交（无 ROLLBACK→UPDATE 窗口）
+          audit("settle_ledger_owner_null_fenced", { sessionId: sid, revision: rev, casChanges: iso.changes });
           continue;
         }
         if (prior.owner !== rcOwner) { // BBR-1：回执 owner 与账本 owner 必须相等（错误 owner 绝不置 done）——回执保留顶层

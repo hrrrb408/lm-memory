@@ -16,9 +16,9 @@ const temp = (t, prefix = 'lm-rl-') => {
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
   return dir;
 };
-async function withServer(dir, env, fn) {
+async function withServer(dir, env, fn, spawnScript) {
   const c = new Client({ name: 'rl', version: '1' });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, ...env }, stderr: 'ignore' }));
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [spawnScript ?? SERVER], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, ...env }, stderr: 'ignore' }));
   try { return await fn(async (name, args) => (await c.callTool({ name, arguments: args })).content?.[0]?.text ?? ''); } finally { await c.close(); }
 }
 const FULL = `CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`;
@@ -49,28 +49,46 @@ test('RED-A ledgerClaim 非法租约受控接管', async (t) => {
   });
 }, { timeout: 40_000 });
 
-// 红灯 B：合法未过期 lease + owner=NULL + 回执 owner=NULL（避开非法 lease 优先分支）→ ROLLBACK 后并发注入新代次不得被误杀
-test('RED-B settle 异常 owner 隔离不得误杀并发新代次', async (t) => {
+// 红灯 B（FIX-A 确定性屏障版，2026-12-08 外审令重做）：账本 owner=NULL（异常历史）行结算时，
+// 隔离必须保留在原事务内——旧实现 ROLLBACK 后无条件 UPDATE 存在竞态窗口：屏障间隙新代次接管
+// 会被覆盖为 failed（外审两连接反例：最终 status=failed、owner=new、epoch=2）。
+// 旧 RED-B 用 sleep(11000) 后注入新代次——不是真正的竞态屏障（外审令废弃）；本版在**精确语句边界**
+// 用第二连接注入（fixtures/sqlite-race-driver.mjs），零 sleep、零窗口猜测。
+test('RED-B settle 异常 owner 隔离：确定性语句边界屏障（两连接），新代次不得被覆盖', async (t) => {
   const dir = temp(t, 'lm-rl-b-');
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
   d.exec(FULL);
-  d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES ('s-b','r-b','running',1,NULL,1,?,?)").run(new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
+  d.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+  d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')").run(); // v2 库：启动迁移短路（屏障 SQL 只在 settleLedger 出现，杜绝启动期误触发）
+  d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES ('s-b','r-b','running',1,NULL,1,?,0,0,?)")
+    .run(new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
   d.close();
   const rd = path.join(dir, 'extraction-jobs', 'receipts');
   fs.mkdirSync(rd, { recursive: true });
-  const key = Buffer.from('s-b|r-b').toString('base64url');
+  const key = Buffer.from(JSON.stringify(['s-b', 'r-b'])).toString('base64url');
   fs.writeFileSync(path.join(rd, `${key}-e1.json`), JSON.stringify({ sessionId: 's-b', revision: 'r-b', epoch: 1, owner: null, eids: [], at: new Date().toISOString() }));
-  await withServer(dir, {}, async () => {
-    await sleep(11_000); // settle 轮：owner NULL → 旧实现 ROLLBACK 后无条件 UPDATE
-    // 并发注入：ROLLBACK 后窗口注入新代次（外审两连接场景复刻）
-    const w = new DatabaseSync(path.join(dir, 'memory.db'));
-    w.prepare("UPDATE extract_jobs SET status='running', owner='new', lease_epoch=2, updated_at=? WHERE session_id='s-b' AND revision='r-b'").run(new Date().toISOString());
-    w.close();
-    await sleep(2_000);
-    const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-    const row = d2.prepare("SELECT status, owner, lease_epoch FROM extract_jobs WHERE session_id='s-b'").get();
-    d2.close();
-    // 新代次（owner=new epoch=2）不得被旧结算流程误杀（status 不得因旧 owner-NULL 隔离变 failed）
-    assert.ok(!(row.status === 'failed' && row.owner === 'new' && row.lease_epoch === 2), `RED-B：并发新代次被误杀（${JSON.stringify(row)}）`);
-  });
+  const evidence = path.join(dir, 'barrier-evidence.jsonl');
+  const DRIVER = fileURLToPath(new URL('./fixtures/sqlite-race-driver.mjs', import.meta.url));
+  await withServer(dir, {
+    LM_RACE_BARRIER: '1', LM_RACE_DB: path.join(dir, 'memory.db'),
+    LM_RACE_SID: 's-b', LM_RACE_REV: 'r-b', LM_RACE_EVIDENCE: evidence,
+  }, async (call) => {
+    await call('memory_recall', { query: 'RED-B 屏障触发' }); // 同步 ingestAll → settleLedger（屏障在隔离 UPDATE 语句边界注入）
+  }, DRIVER);
+  const evLines = fs.existsSync(evidence) ? fs.readFileSync(evidence, 'utf8').trim().split('\n').filter(Boolean) : [];
+  assert.equal(evLines.length, 1, `RED-B：屏障必须在目标语句边界恰好触发一次（实际 ${evLines.length} 次）`);
+  const ev = JSON.parse(evLines[0]);
+  const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const row = d2.prepare("SELECT status, owner, lease_epoch, last_note FROM extract_jobs WHERE session_id='s-b' AND revision='r-b'").get();
+  d2.close();
+  // 反例断言（修复前必失败）：ROLLBACK 后无条件 UPDATE 把屏障注入的新代次覆盖为 failed/new/2
+  assert.ok(!(row.status === 'failed' && row.owner === 'new' && row.lease_epoch === 2),
+    `RED-B：屏障注入的新代次被覆盖（${JSON.stringify(row)}，屏障=${ev.barrier}）——隔离必须保留在原事务内或绑定完整身份 CAS`);
+  // 修复后语义（绿灯）：屏障写被事务写锁拒（SQLITE_BUSY，busy_timeout=0 立即失败）→ 新代次从未存在；
+  // 行以原身份（owner=NULL、epoch=1）受控隔离为 failed。
+  assert.equal(ev.barrier, 'blocked', `RED-B：隔离语句必须在原事务内执行（屏障写须被写锁拒绝，实际=${ev.barrier}）`);
+  assert.equal(row.status, 'failed', `RED-B：异常历史行受控隔离为 failed（实际 ${row.status}）`);
+  assert.equal(row.owner, null, `RED-B：隔离不伪造身份（owner 保持 NULL，实际 ${JSON.stringify(row.owner)}）`);
+  assert.equal(row.lease_epoch, 1, `RED-B：隔离不改代次（epoch 保持 1，实际 ${row.lease_epoch}）`);
+  assert.equal(row.last_note, 'legacy-owner-null-migrated', `RED-B：隔离注记在场（实际 ${row.last_note}）`);
 }, { timeout: 40_000 });
