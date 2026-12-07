@@ -424,7 +424,9 @@ try {
     if (schemaVersion === "2") { // FIX-2：已存在 version=2 也验证必要 schema（防外部改动/损坏静默）
       for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
         const info = db.prepare("PRAGMA table_info(extract_jobs)").all();
-        if (!info.some((c) => c.name === col)) { process.env.LM_LEDGER_INIT_FAILED = "1"; audit("bc3_schema_verify_failed_v2", { col }); break; }
+        // FIX-D（2026-12-08 外审令收口）：验证失败统一**抛异常**进已通过的启动退出路径（catch → exit 1）——
+        // 旧实现写无消费者的 env 失败标记后继续正常启动（fail-open），形态废除。
+        if (!info.some((c) => c.name === col)) throw new Error(`bc3 schema verify failed (v2): column ${col} missing`);
       }
     }
     if (schemaVersion !== "2") {
@@ -434,6 +436,7 @@ try {
       // 步 2：隔离旧 Worker——升级时刻的全部存量 running 行打 legacy_fenced（旧版本遗产，新版本不信任：心跳/续租/结算全拒）。
       const step2 = db.prepare("UPDATE extract_jobs SET legacy_fenced=1 WHERE status='running' AND legacy_fenced=0").run();
       audit("bc3_migration_step2_legacy_fenced", { count: step2.changes });
+      faultPoint("bc3MigrationMidStep"); // BC-4 故障注入（仅 LM_FAULT 显式启用，生产零开销）：真实迁移中断点——步 2 已落（列+打标）、步 4/完成标记未落（process.exit(9) 真实进程中断，供 FIX-D② 证据）
       // 步 3：幂等加列（上方 ALTER 已完成——本步为显式里程碑审计）。
       audit("bc3_migration_step3_columns_ready", {});
       // 步 4：历史数据只打标不伪造——epoch=0/旧标记/异常 owner。
