@@ -475,12 +475,22 @@ function ledgerClaim(sessionId, revision, owner) { // M0-B B-B 原子领取：�
   try {
     const t = now();
     const until = new Date(Date.now() + LEDGER_LEASE_MS).toISOString(); // BC-1：领取即赋租约（5min 窗，心跳续期）
+    // BCR-1/FIX-1：事务内读取当前行权威状态（owner/epoch/lease_until 全量）——lease_until 字符串比较
+    // 对非法值（如 "zz-invalid"）永不命中 → 永久滞留；改用 isValidLeaseUntil 格式判定 + JS 时间比较。
+    const probe = db.prepare("SELECT status, owner, lease_epoch, lease_until FROM extract_jobs WHERE session_id=? AND revision=?").get(String(sessionId), String(revision));
+    if (!probe) { db.exec("COMMIT"); return null; } // 无行：不凭空领取
+    let takeable = false;
+    if (probe.status === 'pending') takeable = true; // 合法未领取
+    else if (probe.status === 'running') {
+      // running：lease_until 格式合法且未过期 = 他人持有效租约（不可接管）；NULL/非法/过期 = 可受控接管
+      takeable = !isValidLeaseUntil(probe.lease_until) || Date.parse(probe.lease_until) <= Date.now();
+    }
+    if (!takeable) { db.exec("COMMIT"); return null; } // 他人持有效租约 / 终态（空事务仅释放写锁）
     const claimed = db.prepare(`UPDATE extract_jobs SET status='running', attempts=attempts+1, owner=?, lease_epoch=lease_epoch+1, updated_at=?, lease_until=?, hb_seq=0, legacy_fenced=0
-      WHERE session_id=? AND revision=? AND (status='pending' OR (status='running' AND (lease_until IS NULL OR lease_until < ?)))
-      RETURNING lease_epoch`) // BCR-2：接管成功即原子清 legacy_fenced（历史隔离绑定旧执行身份，不污染合法新代次） // R-2：代次返回值与递增同一原子语句（RETURNING）；Q4：attempts 与 epoch 同语句双计数。
-      // BC-1：接管条件 = 租约过期（lease_until IS NULL 视为历史行已过期；NULL 永不复活——过期租约只能被更高代次接管）
-      .get(String(owner), t, until, String(sessionId), String(revision), t);
-    if (!claimed) { db.exec("COMMIT"); return null; } // 抢不到：他人持有效租约 / 已终态（空事务仅释放写锁）
+      WHERE session_id=? AND revision=? AND status=? AND owner IS ? AND lease_epoch=? AND lease_until IS ?
+      RETURNING lease_epoch`) // FIX-1：CAS 绑定**事务内实际读取**的行状态与执行身份（owner/lease_until 用 IS 正确处理 NULL；epoch 单调守卫）——并发注入新代次必失配
+      .get(String(owner), t, until, String(sessionId), String(revision), probe.status, probe.owner, probe.lease_epoch, probe.lease_until);
+    if (!claimed) { db.exec("COMMIT"); return null; } // CAS 未命中：行已被并发改动（空事务释放写锁）
     outboxInsert("extract_claimed", { sessionId: String(sessionId), revision: String(revision), epoch: claimed.lease_epoch, owner: String(owner) }); // R-6：领取事实入事务
     db.exec("COMMIT");
     return { owner: String(owner), epoch: claimed.lease_epoch };
