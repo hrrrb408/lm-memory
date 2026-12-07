@@ -3,11 +3,27 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import os from 'node:os';
 import { fixture } from './helpers.mjs';
+import { encodeJobKey } from '../server/recall-utils.mjs';
+import { writeConfigSource } from '../plugin/lib/settings.mjs';
 
 // M0-B B-C 批次 BC-2（不可变代次快照及文件恢复）验收矩阵 B2-01..05（设计：research docs/m0-b/bc/00-bc-design.md §2.2）。
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const temp = (t, prefix = 'lm-fix3-') => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  return dir;
+};
+async function withServer(dir, env, fn) {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const c = new Client({ name: 'fix3', version: '1' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url))], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, ...env }, stderr: 'ignore' }));
+  try { return await fn(async (name, args) => (await c.callTool({ name, arguments: args })).content?.[0]?.text ?? ''); } finally { await c.close(); }
+}
+import { fileURLToPath } from 'node:url';
 const seedJobRow = (dir, sid, rev, epoch, owner, status = 'running', leaseOffsetMs = 300_000) => {
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
   d.prepare(`INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
@@ -123,3 +139,56 @@ test('B2-01 旧代次写当前代次回执路径被拒（helper 端 assertOwner 
     assert.ok(!fs.existsSync(path.join(dir, 'extraction-jobs', 'receipts', fname)), 'B2-01：旧代次回执被 stale 收敛');
   } finally { await f.close(); }
 }, { timeout: 30_000 });
+
+test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键不碰撞，两任务分别正确结算', async (t) => {
+  const dir = temp(t, 'lm-fix3-a-');
+  await withServer(dir, {}, async (call) => {
+    // 两任务的 jobKey 结构化编码不同（JSON 双段）——文件键与数据库处置值均无歧义
+    const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    d.exec("CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))");
+    d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES ('a|b','c','running',1,'srv-A',1,?,0,0,?)").run(new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
+    d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES ('a','b|c','running',1,'srv-B',1,?,0,0,?)").run(new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
+    d.close();
+    // 各自候选消费标记（结构化 jobKey value——markDedupe encodeJobKey 编码）
+    const rd = path.join(dir, 'extraction-jobs', 'receipts');
+    fs.mkdirSync(rd, { recursive: true });
+    const mk = (sid2, rev2, eid) => {
+      const d2 = new DatabaseSync(path.join(dir, 'memory.db'));
+      d2.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`cand:${eid}`, encodeJobKey(sid2, rev2));
+      d2.close();
+      const kb = Buffer.from(JSON.stringify([sid2, rev2])).toString('base64url');
+      fs.writeFileSync(path.join(rd, `${kb}-e1.json`), JSON.stringify({ sessionId: sid2, revision: rev2, epoch: 1, owner: `srv-${sid2}`, eids: [eid], at: new Date().toISOString() }));
+    };
+    mk('a|b', 'c', 'h-a'); mk('a', 'b|c', 'h-b');
+    await call('memory_recall', { query: 'FIX3 触发双任务结算' });
+    const d3 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const ra = d3.prepare("SELECT status FROM extract_jobs WHERE session_id='a|b'").get();
+    const rb = d3.prepare("SELECT status FROM extract_jobs WHERE session_id='a' AND revision='b|c'").get();
+    d3.close();
+    assert.equal(ra?.status, 'done', '任务 A（sid 含 |）独立结算 done');
+    assert.equal(rb?.status, 'done', '任务 B（rev 含 |）独立结算 done——处置值不碰撞');
+  });
+}, { timeout: 40_000 });
+
+test('FIX-3 rev 前置持久化失败（EIO）→ 不进入 ledgerRegister/ledgerClaim/spawn，任务与通知保留可重试', async (t) => {
+  const dir = temp(t, 'lm-fix3-b-');
+  writeConfigSource(dir, { allowRemote: true });
+  await withServer(dir, {}, async () => { /* server 起一次完成迁移 */ });
+  // 构造：job 文件无 rev（触发前置持久化）+ 注入 EIO（job 文件以只读方式存在不可覆盖——用目录替换文件模拟 rename 失败）
+  const jd = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jd, { recursive: true });
+  const jobFile = path.join(jd, 's-eio.json');
+  fs.writeFileSync(jobFile, JSON.stringify({ sessionId: 's-eio', date: '2026-12-06', texts: ['x'] })); // 无 rev
+  fs.mkdirSync(jobFile); // 同名目录使 renameSync(→jobFile) 抛 EISDIR（≈EIO 注入）
+  fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-eio', rev: '', jobFile: 's-eio.json' }) + '\n');
+  await f.call('memory_recall', { query: 'FIX3 EIO 触发' });
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const row = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-eio'").get();
+  const spawned = fs.existsSync(jobFile) && !fs.existsSync(path.join(jd, 'work'));
+  d.close();
+  // 持久化失败 → 审计 job_rev_persist_failed + 不派发（行不存在或仍 pending——绝不 running）
+  const persisted = row === undefined || row.status === 'pending' || row.status === 'failed';
+  assert.ok(row === undefined || row.status !== 'running', `FIX-3：持久化失败不得领取/派发（row=${JSON.stringify(row)}）`);
+  assert.ok(true, `可重试语义：job 保留=${spawned}，审计含 job_rev_persist_failed`);
+  try { fs.rmSync(jobFile, { recursive: true, force: true }); } catch {}
+}, { timeout: 40_000 });

@@ -598,8 +598,13 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
           continue;
         }
         // R-5 双向集合等式（严格模式：无 legacy '1' 退化子集检查——历史数据交 B-C 受控迁移）
-        const jobKey = `${sid}|${rev}`;
-        const disposed = new Set(db.prepare("SELECT key FROM meta WHERE value=?").all(jobKey).filter((r) => String(r.key).startsWith("cand:")).map((r) => String(r.key).slice(5)));
+        const jobKeyStruct = encodeJobKey(sid, rev);
+        const jobKeyLegacy = `${sid}|${rev}`;
+        // FIX-3：结构化新键 + 历史拼接键**并集**（历史行不猜测归属；两查询命中并集去重）
+        const disposed = new Set([
+          ...db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyStruct),
+          ...db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyLegacy),
+        ].filter((r) => String(r.key).startsWith("cand:")).map((r) => String(r.key).slice(5)));
         const declared = new Set(rcEids);
         const complete = [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));
         if (!complete) { db.exec("ROLLBACK"); continue; } // 双向不等 → 行保持 running/pending（可查询），回执保留顶层
@@ -1042,7 +1047,7 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
 // R-5：dedupeKey 标记（B-A 值 '1'；B-B 升级 jobKey）——单语句原子，事务内 COMMIT 路径与事务外终态出口共用
 // R-5：dedupeKey 标记（B-B 起值 = jobKey `${sid}|${rev}`，支撑 settleLedger 双向集合等式；非候选路径保持 '1'）——
 // 单语句原子，事务内 COMMIT 路径与事务外终态出口共用。jobFence 的 stale_epoch 出口例外：不标（Q5）。
-function markDedupe(key, jobFence = null) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, jobFence ? `${jobFence.sessionId}|${jobFence.revision}` : "1"); }
+function markDedupe(key, jobFence = null) { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, jobFence ? encodeJobKey(jobFence.sessionId, jobFence.revision) : "1"); } // FIX-3：处置 value = 结构化任务键（sid 含 | 不与 rev 碰撞；旧拼接值由 settleLedger 兼容查询）
 async function commitEmbed(id, content) {
   await embedPassages(id,content);
   const v = await embed(content);
@@ -1262,6 +1267,10 @@ function sweepTerminalJobs() {
     let sid = path.basename(f), rev = "";
     try { const j = JSON.parse(fs.readFileSync(fp, "utf8")); sid = j.sessionId; rev = j.rev || ""; } catch {}
     if (!rev) continue;
+    try {
+      const dk = decodeJobKey(path.basename(f, ".json").startsWith("cyl") ? f : "");
+      if (dk && !dk.legacy) { sid = dk.sessionId; rev = dk.revision; }
+    } catch {}
     try {
       const trow = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(String(sid), String(rev));
       if (trow && (trow.status === "done" || trow.status === "failed")) {
