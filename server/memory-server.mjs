@@ -507,6 +507,24 @@ function ledgerClaim(sessionId, revision, owner) { // M0-B B-B 原子领取：�
 }
 // 确认：receipt 里列出的全部 eid 都已进 meta（消费完成/终态拒绝）→ done；零候选 receipt 直接 done。
 // v0.16.2：登记失败不删回执（下次重试）；done 更新失败（failed 保护）不删回执——回执是审计证据。
+// MC-1A：来源撤销权威——任务级 revocation（meta 承载，键=结构化 encodeJobKey——FIX-B 裁决禁止 "|" 拼接）。
+// 语义：行级 forget 同时登记内容级（suppression）与来源级（revocation）撤销——同来源任务的迟到产物
+// （含不同文本转述）保守拒绝（IB-M0C-8：入口快速检查 + commitMemoryTx 事务内最终复检，双检查同权威）。
+const sourceRevocationKey = (sid, rev) => `revocation:${encodeJobKey(String(sid), String(rev))}`;
+function isSourceRevoked(sid, rev) { // 入口快速路径（事务外，非安全判据——权威判据=commitMemoryTx 事务内复检）
+  return !!db.prepare("SELECT value FROM meta WHERE key=?").get(sourceRevocationKey(sid, rev));
+}
+function revokeSourceTaskInTx(fresh, reason, op) { // MC-1A：撤销登记+同任务账本终态+同源摘要失效——调用方必须在 BEGIN IMMEDIATE 事务内
+  const m = /(?:^|,)session:([^,]+)/.exec(String(fresh.tags ?? ""));
+  if (!m) return { registered: false, invalidatedSummaries: 0, taskFailed: false }; // agent 手写行无来源任务（边界：不登记）
+  const rsid = m[1], rrev = String(fresh.created_at ?? "");
+  if (!rsid || !rrev) return { registered: false, invalidatedSummaries: 0, taskFailed: false }; // 历史推导边界（v0.15.3 前行不保证 created_at==revision——保守不登记）
+  db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(sourceRevocationKey(rsid, rrev), JSON.stringify({ at: now(), reason: String(reason ?? "").slice(0, 80), sourceOp: op })); // 结构化键（FIX-B 禁拼接）；值内用 sourceOp——防 detail.op 覆盖审计事件名
+  const taskFailed = db.prepare("UPDATE extract_jobs SET status='failed', last_note='source-revoked', updated_at=? WHERE session_id=? AND revision=? AND status IN ('pending','running')").run(now(), rsid, rrev).changes; // 永久撤销任务明确终态（非无限重试）；running 行置 failed 后活跃 Worker 发布被 assertLease 拒（IB-8 非侵入拦截）
+  const staleSum = db.prepare("SELECT id FROM memories WHERE instr(','||tags||',', ',session:'||?||',')>0 AND created_at=? AND source='auto-extract' AND kind='episode' AND tags LIKE 'summary,%' AND status='active'").all(rsid, rrev); // 同源派生摘要保守失效（instr 精确形态 :717 权威写法）
+  for (const s of staleSum) db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND status='active' AND kind='episode'").run(now(), s.id);
+  return { registered: true, sessionId: rsid, revision: rrev, sourceOp: op, invalidatedSummaries: staleSum.length, taskFailed };
+}
 function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回执校验 + 检查与结算同一事务
   let settled = 0;
   try {
@@ -697,6 +715,10 @@ function dispatchJob(jobFile, sid, rev) {
   const extractPolicy = resolveRuntimePolicy(MEM_DIR, "extract");
   if (!extractPolicy.allowed) {
     audit("dispatch_blocked_unauthorized", { sessionId: String(sid), revision: String(rev), reason: extractPolicy.reason });
+    return "blocked";
+  }
+  if (isSourceRevoked(String(sid), String(rev))) { // MC-1A（IB-M0C-8 入口检查）：被撤销来源任务不派发（终态语义——通知消费，不保留重试）
+    audit("dispatch_source_revoked_skipped", { sessionId: String(sid), revision: String(rev) });
     return "blocked";
   }
   // B-B（D-15 根修）：job 解析与 rev 固定**前置到登记之前**——登记/领取/候选/回执全链以 job.rev 为准
@@ -992,6 +1014,17 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
   let id;
   db.exec("BEGIN IMMEDIATE");
   try {
+    // MC-1A（IB-M0C-8 事务内最终提交边界）：来源撤销权威复检——先于一切内容检查与副作用。
+    // 覆盖「遗忘前启动、遗忘后返回」全窗口：checkJobFence 只见账本行态，撤销权威独立于行态
+    //（同撤销来源不得经新 epoch / 行态恢复获得学习资格）。fencedReject 零持久化 + 终态标记防重放。
+    if (jobFence && db.prepare("SELECT 1 FROM meta WHERE key=?").get(sourceRevocationKey(String(jobFence.sessionId), String(jobFence.revision)))) {
+      // MC-1A（IB-M0C-8 事务内最终提交边界）：终态出口惯例（P0-02 同型）——标 cand:eid 防重放 + COMMIT + 审计 + {ok:false}；
+      // 被撤销来源候选永久拒绝（该任务任何 epoch/文本形态均不再有学习资格——重学走新任务/新 revision）
+      if (dedupeKey) markDedupe(dedupeKey, jobFence);
+      db.exec("COMMIT");
+      audit("candidate_source_revoked", { source, sessionId: jobFence.sessionId, revision: jobFence.revision });
+      return { ok: false, reason: "source_revoked" };
+    }
     // P0-01/P0-02：fence 先于一切内容检查与副作用（too_short/secret 也在事务内）——
     // 旧代次候选不得借任何出口写入 cand:eid（外审 P0-02 反例）。
     const fence = checkJobFence(jobFence);
@@ -1160,6 +1193,10 @@ function ingestCandidates() {
       quarantine("candidate_legacy_quarantined");
       return true;
     }
+    if (isSourceRevoked(String(rec.sessionId ?? "unknown"), String(rec.capturedAt ?? ""))) { // MC-1A（IB-M0C-8 入口检查）：被撤销来源的迟到候选保守隔离（零有效写入）
+      quarantine("candidate_source_revoked_quarantined");
+      return true;
+    }
     const jb = db.prepare("SELECT lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, String(rec.capturedAt ?? ""));
     if (!jb) { // R-2：候选必须有合法账本行（无行 = 无任务身份，不自动登记）
       quarantine("candidate_no_ledger_quarantined");
@@ -1180,7 +1217,7 @@ function ingestCandidates() {
       }
       const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
       // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
-      return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict"].includes(c.reason);
+      return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict", "source_revoked"].includes(c.reason); // MC-1A：source_revoked = 终态（被撤销来源候选不回写重试）
     }
     let supersedesId;
     if (Number.isInteger(rec.supersedesId)) {
@@ -1196,7 +1233,7 @@ function ingestCandidates() {
     // M0-B B-A（R-7）：supersedes_conflict = 终态拒绝（目标行已被用户动作移出 active 链，迟到候选重试永不可能成功）——
     // 标记与审计由 commitMemoryTx 终态出口负责；此处审计消费端视角（终态丢弃）
     if (c.reason === "supersedes_conflict") audit("candidate_supersedes_conflict", { eid: rec.eid, supersedesId });
-    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update', 'supersedes_conflict'].includes(c.reason);
+    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update', 'supersedes_conflict', 'source_revoked'].includes(c.reason); // MC-1A：source_revoked = 终态
     return terminal;
   });
   if (r.read) audit("ingest_candidates", r);
@@ -1690,7 +1727,7 @@ server.registerTool("memory_forget", {
     // 不清理版本链其它行、队列文件、历史热流摘要。
     db.exec("BEGIN IMMEDIATE");
     try {
-      const fresh = db.prepare("SELECT id, version, kind, content, status FROM memories WHERE id=?").get(id);
+      const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at FROM memories WHERE id=?").get(id);
       if (!fresh) { db.exec("ROLLBACK"); return ok(`ERROR: id=${id} 不存在。`); }
       if (wantVersion && fresh.version !== expected_version) {
         db.exec("ROLLBACK");
@@ -1698,6 +1735,8 @@ server.registerTool("memory_forget", {
       }
       wasStatus = fresh.status;
       db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(fresh.content), now());
+      // MC-1A：来源撤销权威登记 + 同任务账本终态处置 + 同源派生摘要保守失效（同一撤销事务——IB-8 无检查-提交间隙）
+      var mc1a = revokeSourceTaskInTx(fresh, reason, "purge");
       db.prepare("DELETE FROM provenance WHERE memory_id=?").run(id);
       db.prepare('DELETE FROM corroboration WHERE memory_id=?').run(id);
       db.prepare('DELETE FROM validity WHERE memory_id=?').run(id);
@@ -1707,12 +1746,13 @@ server.registerTool("memory_forget", {
     } catch (e) { db.exec("ROLLBACK"); throw e; }
     flushOutbox();
     safeAudit(() => audit("forget", { id, reason: reason.slice(0, 80), hard: true, was: wasStatus })); // 0.19.6 复审：审计需能还原删除前状态；R-6：先行 + best-effort
+    if (mc1a.registered) safeAudit(() => audit("forget_source_revoked", { sessionId: mc1a.sessionId, revision: mc1a.revision, sourceOp: mc1a.sourceOp, invalidatedSummaries: mc1a.invalidatedSummaries, taskFailed: mc1a.taskFailed })); // MC-1A：来源撤销审计（不带原文；sourceOp 命名防 audit op 键覆盖事件名）
     safeRefreshViews();
     return ok(`OK: id=${id} 已物理擦除。范围：仅此行（版本链其它行/队列/历史热流摘要不在本次范围）。`);
   }
   db.exec("BEGIN IMMEDIATE");
   try {
-    const fresh = db.prepare("SELECT id, version, kind, content, status FROM memories WHERE id=?").get(id);
+    const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at FROM memories WHERE id=?").get(id);
     if (!fresh) { db.exec("ROLLBACK"); return ok(`ERROR: id=${id} 不存在。`); }
     if (wantVersion && fresh.version !== expected_version) {
       db.exec("ROLLBACK");
@@ -1723,12 +1763,15 @@ server.registerTool("memory_forget", {
       return ok(`ERROR: id=${id} 状态为 ${fresh.status}（保留供审计）。如需物理擦除请携带 hard=true 重试。`);
     }
     db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(fresh.content), now());
+    // MC-1A：来源撤销权威登记 + 同任务账本终态处置 + 同源派生摘要保守失效（同一撤销事务——IB-8 无检查-提交间隙）
+    var mc1a = revokeSourceTaskInTx(fresh, reason, "forget");
     db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=?").run(now(), id);
     outboxInsert("forget", { id, kind: fresh.kind, reason: reason.slice(0, 80), status: "deleted" }); // 删除事件一律不带原文
     db.exec("COMMIT");
   } catch (e) { db.exec("ROLLBACK"); throw e; }
   flushOutbox();
   safeAudit(() => audit("forget", { id, reason: reason.slice(0, 80) }));
+  if (mc1a.registered) safeAudit(() => audit("forget_source_revoked", { sessionId: mc1a.sessionId, revision: mc1a.revision, sourceOp: mc1a.sourceOp, invalidatedSummaries: mc1a.invalidatedSummaries, taskFailed: mc1a.taskFailed })); // MC-1A：来源撤销审计（不带原文；sourceOp 命名防 audit op 键覆盖事件名）
   safeRefreshViews();
   return ok(`OK: id=${id} 已删除（逻辑），不再出现在召回与 current.md；需彻底擦除可再次 forget 并 hard=true。`);
 });
