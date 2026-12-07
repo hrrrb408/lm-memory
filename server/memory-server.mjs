@@ -517,16 +517,17 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         // 外审反例：两连接在 disposed 检查后、BEGIN 前插入 cand:late → 错误结算 zero-candidate。
         const prior = db.prepare("SELECT status, lease_epoch, owner, lease_until, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, rev);
         if (prior && prior.status === 'running' && (!isValidLeaseUntil(prior.lease_until) || Date.parse(prior.lease_until) <= Date.now())) { // BCR-1：NULL/非法/过期租约 → 非合法执行身份
-          db.exec("ROLLBACK");
-          if (!isValidLeaseUntil(prior.lease_until)) { // NULL/非法 = 异常历史 → 行隔离（同 owner NULL 语义）
-            db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-lease-invalid-migrated' WHERE session_id=? AND revision=?").run(sid, rev);
-            audit("settle_ledger_lease_invalid_fenced", { sessionId: sid, revision: rev, leaseUntil: String(prior.lease_until ?? "") });
-          } else { // 合法格式但过期 → 迟到回执 stale 归档（接管才能续）
-            fs.mkdirSync(staleDir, { recursive: true });
-            if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
-            else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
-            audit("settle_receipt_lease_expired_archived", { sessionId: sid, revision: rev, ledgerUntil: prior.lease_until });
+          if (!isValidLeaseUntil(prior.lease_until)) { // NULL/非法 = 异常历史 → **同事务内**条件 CAS 隔离（不 ROLLBACK——ROLLBACK 后无条件 UPDATE 有竞态窗口）
+            const iso = db.prepare("UPDATE extract_jobs SET status='failed', last_note='legacy-lease-invalid-migrated' WHERE session_id=? AND revision=? AND status='running'").run(sid, rev);
+            db.exec("COMMIT"); // 隔离事实原子提交
+            audit("settle_ledger_lease_invalid_fenced", { sessionId: sid, revision: rev, leaseUntil: String(prior.lease_until ?? ""), casChanges: iso.changes });
+            continue;
           }
+          db.exec("ROLLBACK"); // 合法格式但过期 → 迟到回执 stale 归档（接管才能续）
+          fs.mkdirSync(staleDir, { recursive: true });
+          if (fs.existsSync(path.join(staleDir, f))) fs.rmSync(path.join(receiptsDir, f), { force: true });
+          else fs.renameSync(path.join(receiptsDir, f), path.join(staleDir, f));
+          audit("settle_receipt_lease_expired_archived", { sessionId: sid, revision: rev, ledgerUntil: prior.lease_until });
           continue;
         }
         if (prior && prior.lease_until != null && Date.parse(prior.lease_until) <= Date.now() && prior.status === 'running') { // BCR-1：租约过期的 running 行回执 = 迟到回执 → stale 归档（不结算；接管才能续）
@@ -1866,14 +1867,21 @@ void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取
       }
       const allFiles = fs.readdirSync(jobsDir).filter((f) => f.endsWith(".json")).map((f) => path.join(jobsDir, f));
       const cand = allFiles
-        .filter((f) => fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs > 120000).slice(0, 3);
+        .filter((f) => fs.existsSync(f) && Date.now() - fs.statSync(f).mtimeMs > 120000);
+      // BCR-4 扫描公平性：原 slice(0,3) 提前截断会让前三个 busy 文件阻塞第四个过期任务——
+      // 改为「派发预算按成功 spawn 计数」，busy/无效文件跳过不占预算（最多 3 个成功派发，并发约束保留）。
       if (!cand.length) return;
       let spawned = 0;
+      let spawnedBudget = 0;
       for (const jobFile of cand) {
+        if (spawnedBudget >= 3) { audit("orphan_spawn_budget_exhausted", { by: label, scanned: cand.length }); break; } // 预算按成功 spawn 计
         let sid = path.basename(jobFile), rev = "";
         try { const j = JSON.parse(fs.readFileSync(jobFile, "utf8")); sid = j.sessionId; rev = j.rev || ""; } catch {}
-        if (rev) { if (dispatchJob(jobFile, sid, rev) === "spawned") spawned++; } // B-B（D-15）：真实 rev 才派发（终态文件已被前置收敛扫描清理）
-        else audit("orphan_respawn_unknown_rev_skipped", { file: path.basename(jobFile), sessionId: sid });
+        if (rev) {
+          const outcome = dispatchJob(jobFile, sid, rev);
+          if (outcome === "spawned") { spawned++; spawnedBudget++; } // 成功才占预算
+          else if (outcome === "busy") audit("orphan_respawn_busy_skipped", { file: path.basename(jobFile), sessionId: sid }); // busy 不占预算
+        } else audit("orphan_respawn_unknown_rev_skipped", { file: path.basename(jobFile), sessionId: sid });
       }
       if (spawned) audit("orphan_jobs_respawn", { count: spawned, by: label, owner: SERVER_OWNER });
     } catch (e) { console.error("[memory] orphan respawn:", e.message); }

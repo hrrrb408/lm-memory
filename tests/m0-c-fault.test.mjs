@@ -301,3 +301,36 @@ test('B4-06b [BCR-4] 健康任务不阻挡过期任务的恢复扫描（两 job 
   assert.ok(expired.lease_epoch >= 2, `B4-06b：过期任务被独立接管（epoch=${expired.lease_epoch}）`);
   await main.c.close();
 }, { timeout: 40_000 });
+
+test('B4-06c [BCR-4 截断边界] 四任务并存（前三 busy + 第四过期）→ 第四个不被前三阻塞，真实接管', async (t) => {
+  const dir = temp(t, 'lm-bc4o-');
+  writeConfigSource(dir, { allowRemote: true });
+  await connect(dir, { LM_TEST_KEY: 'test' }).then(async (init) => { await init.call('memory_remember', { content: 'B4-06c 初始化' }); await init.c.close(); });
+  const d0 = new DatabaseSync(path.join(dir, 'memory.db'));
+  const jd = path.join(dir, 'extraction-jobs');
+  fs.mkdirSync(jd, { recursive: true });
+  const past = new Date(Date.now() - 10 * 60_000);
+  // 前三个 busy（租约有效，ledgerClaim 抢不到）+ 第四个过期（可接管）
+  for (let i = 1; i <= 3; i++) {
+    d0.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES (?,?,?,?,?,?,?,0,0,?)")
+      .run(`s-busy-${i}`, 'r-1', 'running', 1, `srv-busy-${i}`, 1, new Date(Date.now() + 300_000).toISOString(), new Date().toISOString());
+    fs.writeFileSync(path.join(jd, `s-busy-${i}.json`), JSON.stringify({ sessionId: `s-busy-${i}`, rev: 'r-1', date: '2026-12-06', texts: ['x'] }));
+    fs.appendFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: `s-busy-${i}`, rev: 'r-1', jobFile: `s-busy-${i}.json` }) + '\n');
+  }
+  d0.prepare("INSERT OR REPLACE INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, hb_seq, legacy_fenced, updated_at) VALUES ('s-exp4','r-1','running',1,'srv-old',1,?,0,0,?)")
+    .run(new Date(Date.now() - 1000).toISOString(), past.toISOString());
+  fs.writeFileSync(path.join(jd, 's-exp4.json'), JSON.stringify({ sessionId: 's-exp4', rev: 'r-1', date: '2026-12-06', texts: ['B4-06c 过期任务 HBRLR2'] }));
+  fs.appendFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-exp4', rev: 'r-1', jobFile: 's-exp4.json' }) + '\n');
+  // mtime 拨回（跨 120s 孤儿窗）
+  for (let i = 1; i <= 3; i++) { const p2 = path.join(jd, `s-busy-${i}.json`); fs.utimesSync(p2, past, past); }
+  fs.utimesSync(path.join(jd, 's-exp4.json'), past, past);
+  const main = await connect(dir, { LM_TEST_KEY: 'test' });
+  await sleep(12_000); // 覆盖一个 10s 节拍（公平扫描）
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const exp = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-exp4'").get();
+  const busyRows = d.prepare("SELECT session_id, lease_epoch FROM extract_jobs WHERE session_id LIKE 's-busy-%'").all();
+  d.close();
+  assert.ok(exp.lease_epoch >= 2, `B4-06c：第四个过期任务不被前三 busy 阻塞（epoch=${exp.lease_epoch}）`);
+  assert.ok(busyRows.every((r) => r.lease_epoch === 1), 'B4-06c：busy 任务不误接管');
+  await main.c.close();
+}, { timeout: 40_000 });
