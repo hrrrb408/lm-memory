@@ -668,7 +668,7 @@ function dispatchJob(jobFile, sid, rev) {
   if (prior?.status === "done" || prior?.status === "failed") return "terminal";
   const claimOwner = `${SERVER_OWNER}-${randomUUID()}`;
   const claim = ledgerClaim(sid, job.rev, claimOwner);
-  if (!claim) return "busy"; // 租约内他人在跑 / 已终态
+  if (!claim) { audit("dispatch_busy_lease_active", { sessionId: String(sid), revision: String(rev) }); return "busy"; } // BCR-4：busy 审计（第二次 dispatchJob 确实发生的证据）
   const epoch = claim.epoch; // B-B：本代次（RETURNING 原子取回，spawn 快照与代次绑定——接管方重写 job 后 spawn，旧快照随旧代次作废）
   const after = db.prepare("SELECT attempts, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
   if ((after?.attempts ?? 0) > MAX_ATTEMPTS) { // 领取后超限（第 6 次）才判耗尽——第 5 次有效执行不被归档
