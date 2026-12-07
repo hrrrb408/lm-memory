@@ -606,10 +606,13 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         // R-5 双向集合等式（严格模式：无 legacy '1' 退化子集检查——历史数据交 B-C 受控迁移）
         const jobKeyStruct = encodeJobKey(sid, rev);
         const jobKeyLegacy = `${sid}|${rev}`;
-        // FIX-3：结构化新键 + 历史拼接键**并集**（历史行不猜测归属；两查询命中并集去重）
+        // FIX-B（2026-12-08 外审反例闭合）：拼接键对含 "|" 的 sid/rev **有损**——a|b/c 与 a/b|c 拼出同串
+        // a|b|c，双查并集让两个不同任务同时「合法处置」同一歧义历史值（外审反例：两任务均 done、返回 2）。
+        // 唯一可信归属证据 = 拼接可逆 ⇔ sid/rev 均不含 "|"（恰一种拆法）；否则歧义历史键不入合法处置集合（受控隔离：不结算、不删回执、历史记录原样）。
+        const legacyTrustworthy = !sid.includes("|") && !rev.includes("|");
         const disposed = new Set([
           ...db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyStruct),
-          ...db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyLegacy),
+          ...(legacyTrustworthy ? db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyLegacy) : []),
         ].filter((r) => String(r.key).startsWith("cand:")).map((r) => String(r.key).slice(5)));
         const declared = new Set(rcEids);
         const complete = [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));

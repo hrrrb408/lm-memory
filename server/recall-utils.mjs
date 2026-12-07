@@ -39,7 +39,8 @@ export function boundedIndex(text, maxBytes = 25 * 1024, maxLines = 200) {
 }
 
 // BCR-3/FIX-3：结构化无歧义任务键——JSON 数组双段编码（sid/rev 含 "|" 也不歧义）；
-// decode 兼容旧拼接格式（含单个 "|" 的旧键原样拆分，多段属 rev 合法内容时取首段为 sid 其余归 rev）。
+// decode 兼容旧拼接格式——FIX-B（2026-12-08 外审令）：仅**单分隔符**旧键唯一可信（恰一种拆法）；
+// 多分隔符历史键归属歧义（a|b|c 可拆 ('a','b|c') 也可拆 ('a|b','c')）→ 拒绝按首分隔符猜测，返回 null（受控隔离）。
 export function encodeJobKey(sessionId, revision) {
   return Buffer.from(JSON.stringify([String(sessionId), String(revision)])).toString("base64url");
 }
@@ -49,7 +50,7 @@ export function decodeJobKey(key) {
     const arr = JSON.parse(raw);
     if (Array.isArray(arr) && arr.length === 2) return { sessionId: String(arr[0]), revision: String(arr[1]), legacy: false };
   } catch {}
-  const i = raw.indexOf("|");
-  if (i > 0) return { sessionId: raw.slice(0, i), revision: raw.slice(i + 1), legacy: true };
-  return null;
+  const first = raw.indexOf("|");
+  if (first > 0 && raw.indexOf("|", first + 1) === -1) return { sessionId: raw.slice(0, first), revision: raw.slice(first + 1), legacy: true }; // 唯一可信归属证据：恰一个分隔符
+  return null; // 无分隔符（非任务键）或多分隔符（歧义历史键）→ 不猜测
 }
