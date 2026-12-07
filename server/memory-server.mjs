@@ -702,7 +702,14 @@ function dispatchJob(jobFile, sid, rev) {
     job.rev = now();
     // FIX-3：稳定 revision **前置持久化**（claim 前落盘——领取前后崩溃均可从 job 文件恢复真实身份；旧版重写体在 claim 后，崩溃窗口身份悬空）
     try { const preStaged = `${jobFile}.${process.pid}.tmp`; fs.writeFileSync(preStaged, JSON.stringify(job), { mode: 0o600 }); fs.renameSync(preStaged, jobFile); audit("job_rev_persisted_pre_claim", { sessionId: String(sid), revision: job.rev }); }
-    catch (e) { audit("job_rev_persist_failed", { sessionId: String(sid), error: String(e.message || e).slice(0, 80) }); }
+    catch (e) {
+      // FIX-C（2026-12-08 外审反例闭合）：持久化失败**立即返回明确可重试状态**——旧实现只审计后继续
+      // ledgerRegister（外审注入真实 rename EIO 观察到登记/领取仍发生、磁盘 job.rev 缺失——身份悬空行）。
+      // persist-failed：不登记、不领取、不 spawn；通知消费器识别该状态保留重试（故障解除后原路恢复）。
+      try { fs.rmSync(`${jobFile}.${process.pid}.tmp`, { force: true }); } catch {} // 预写残留清理（job 文件本体不动）
+      audit("job_rev_persist_failed", { sessionId: String(sid), error: String(e.message || e).slice(0, 80) });
+      return "persist-failed";
+    }
   }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
   ledgerRegister(sid, job.rev); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）
@@ -762,7 +769,7 @@ function ingestPendingJobs() {
     const jobFile = path.join(MEM_DIR, "extraction-jobs", path.basename(String(rec.jobFile)));
     if (!fs.existsSync(jobFile)) return true; // job 已被处理/清理（通知重放）→ 终态
     const outcome = dispatchJob(jobFile, rec.sessionId, rec.rev);
-    return outcome !== "no-helper"; // helper 缺失 → 重试（其余终态消费通知）
+    return outcome !== "no-helper" && outcome !== "persist-failed"; // FIX-C：持久化失败 → 通知保留重试（与 no-helper 同类；其余终态消费通知）
   });
   if (r.read) audit("ingest_pending_jobs", r);
   return 0;
@@ -1303,10 +1310,12 @@ function ingestAll() { // 先消化自动采集与提炼候选，保证刚结束
     if (fs.existsSync(jobsDir)) for (const f of fs.readdirSync(jobsDir).filter((x) => x.endsWith(".json")).slice(0, 20)) {
       try {
         const j = JSON.parse(fs.readFileSync(path.join(jobsDir, f), "utf8"));
-        // B-B（D-15 主面）：登记用 job 文件的真实 rev（helper 首跑写回保证在场）；读不出（损坏文件）才落
-        // "unknown" 并审计——该行按设计冻结不迁移，仅不再新增（R-2「候选必有合法账本行」正常流恒可满足）。
+        // B-B（D-15 主面）：登记用 job 文件的真实 rev（helper 首跑写回保证在场）。
+        // FIX-C：rev 缺失 = 前置持久化未完成（进行中/失败可重试）——**不得登记**（"unknown" 冻结行会与
+        // 故障解除后按真实 rev 的合法登记并存成垃圾行；旧 unknown 冻结语义随 FIX-3 前置持久化作废）。
+        // 文件保留原地，通知消费器保留重试；无通知的孤儿文件由恢复扫描跳过（rev-less 不重派发）。
         if (j.rev) ledgerRegister(j.sessionId, j.rev);
-        else { ledgerRegister(j.sessionId, "unknown"); audit("ledger_register_unknown_rev", { file: f, sessionId: j.sessionId }); }
+        else audit("ledger_skip_revless_persist_pending", { file: f, sessionId: j.sessionId });
       } catch {}
     }
   } catch {}

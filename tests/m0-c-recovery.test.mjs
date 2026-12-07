@@ -16,11 +16,11 @@ const temp = (t, prefix = 'lm-fix3-') => {
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
   return dir;
 };
-async function withServer(dir, env, fn) {
+async function withServer(dir, env, fn, spawnScript) {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
   const c = new Client({ name: 'fix3', version: '1' });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url))], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, ...env }, stderr: 'ignore' }));
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [spawnScript ?? fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url))], env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, ...env }, stderr: 'ignore' }));
   try { return await fn(async (name, args) => (await c.callTool({ name, arguments: args })).content?.[0]?.text ?? ''); } finally { await c.close(); }
 }
 import { fileURLToPath } from 'node:url';
@@ -172,26 +172,58 @@ test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键�
   });
 }, { timeout: 40_000 });
 
-test('FIX-3 rev 前置持久化失败（EIO）→ 不进入 ledgerRegister/ledgerClaim/spawn，任务与通知保留可重试', async (t) => {
-  const dir = '/tmp/lm-fix3b-keep';
+test('FIX-C rev 前置持久化失败（定向 rename EIO）→ persist-failed 可重试：不登记/不领取/不 spawn，job 与通知保留，故障解除后完整恢复', async (t) => {
+  // 外审令重做（旧形态废弃）：旧测试把 jobFile 建成目录（JSON.parse 在派发前就抛异常，从未执行到前置
+  // rename）且通知 rev 为空 + assert.ok(true) 无效断言。本版：真实普通 job 文件（可读取、无 rev、
+  // 通知 rev 非空）+ 驱动器仅在目标 rename 调用点注入真实 EIO（fired-once）+ 全链无效断言清单。
+  const dir = '/tmp/lm-fixc-keep';
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  writeConfigSource(dir, { allowRemote: true });
-  await withServer(dir, {}, async () => { /* server 起一次完成迁移 */ });
-  // 构造：job 文件无 rev（触发前置持久化）+ 注入 EIO（job 文件以只读方式存在不可覆盖——用目录替换文件模拟 rename 失败）
+  writeConfigSource(dir, { allowRemote: true }); // 穿过派发前置授权检查（否则到不了前置持久化）
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
-  const jobFile = path.join(jd, 's-eio.json');
-  fs.mkdirSync(jobFile); // 同名目录先建（使后续 rename/写入抛 EISDIR ≈ EIO 注入）
-  fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-eio', rev: '', jobFile: 's-eio.json' }) + '\n');
-  await withServer(dir, {}, async (call) => { await call('memory_recall', { query: 'FIX3 EIO 触发' }); }); // 二启消费（前置持久化 EIO → 不登记不领取不派发）
+  const jobFile = path.join(jd, 's-fc.json');
+  fs.writeFileSync(jobFile, JSON.stringify({ sessionId: 's-fc', date: '2026-12-06', texts: ['FIX-C 定向 EIO 反例'], llm: { model: 'mock', baseURL: 'http://127.0.0.1:1/v1', apiKeyEnv: 'LM_TEST_KEY' } })); // 无 rev → 触发前置持久化；mock 不可达 → helper 快速失败无外呼
+  // 会话 1（EIO 驱动器）：boot 不带通知；boot 后落通知 + memory_recall 同步触发 ingestAll。故障解除
+  // 由 LM_EIO_CLEAR_FILE 标记闸门控制（解除前同一调用内的多轮 ingest 全部稳定 EIO——窗口状态收敛可断言），
+  // 窗口断言完成后测试进程创建标记（解除），恢复由会话 2（普通 server）的保留通知重试完成。
+  const DRIVER = fileURLToPath(new URL('./fixtures/dispatch-eio-driver.mjs', import.meta.url));
+  const clearMarker = path.join(dir, 'eio-clear.marker');
+  await withServer(dir, { LM_EIO_RENAME_TARGET: jobFile, LM_EIO_CLEAR_FILE: clearMarker, LM_TEST_KEY: 'test' }, async (call) => {
+    fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-fc', rev: 'notif-rev-1', jobFile: 's-fc.json' }) + '\n');
+    await call('memory_recall', { query: 'FIX-C 故障窗口触发' }); // 同步 ingestAll → ingestPendingJobs → dispatchJob → 目标 rename EIO
+    fs.writeFileSync(clearMarker, 'cleared'); // 窗口断言在下方、本回调 return 后执行——断言全部观察故障态，再解除
+  }, DRIVER);
+  // ---- 故障窗口断言（外审清单：账本无新增、无 claim、无 spawn、job 保留、通知保留）----
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  const row = d.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-eio'").get();
-  const spawned = fs.existsSync(jobFile) && !fs.existsSync(path.join(jd, 'work'));
+  const rows = d.prepare("SELECT session_id, revision, status FROM extract_jobs WHERE session_id='s-fc'").all();
+  const claimed = d.prepare("SELECT COUNT(*) AS c FROM outbox WHERE op='extract_claimed'").get().c;
   d.close();
-  // 持久化失败 → 审计 job_rev_persist_failed + 不派发（行不存在或仍 pending——绝不 running）
-  const persisted = row === undefined || row.status === 'pending' || row.status === 'failed';
-  assert.ok(row === undefined || row.status !== 'running', `FIX-3：持久化失败不得领取/派发（row=${JSON.stringify(row)}）`);
-  assert.ok(true, `可重试语义：job 保留=${spawned}，审计含 job_rev_persist_failed`);
-  try { fs.rmSync(jobFile, { recursive: true, force: true }); } catch {}
-}, { timeout: 40_000 });
+  assert.equal(rows.length, 0, `FIX-C：持久化失败不得登记账本（实际 ${rows.length} 行：${JSON.stringify(rows)}）`);
+  assert.equal(claimed, 0, `FIX-C：不得领取（extract_claimed 事件 ${claimed} 条）`);
+  assert.ok(!fs.existsSync(path.join(jd, 'work')), 'FIX-C：不得 spawn（无代次快照目录）');
+  const jobOnDisk = JSON.parse(fs.readFileSync(jobFile, 'utf8')); // 真实可读取 job 文件
+  assert.equal(jobOnDisk.rev, undefined, `FIX-C：job 文件保留且 rev 未落盘（持久化未成功前身份不落盘；实际 ${JSON.stringify(jobOnDisk.rev)}）`);
+  const tmpLeft = fs.readdirSync(jd).filter((x) => x.endsWith('.tmp'));
+  assert.equal(tmpLeft.length, 0, `FIX-C：预写 tmp 残留清理（实际 ${JSON.stringify(tmpLeft)}）`);
+  const notifPath = path.join(dir, 'pending-jobs.jsonl');
+  const notif1 = fs.existsSync(notifPath) ? fs.readFileSync(notifPath, 'utf8') : '';
+  assert.ok(notif1.includes('s-fc'), `FIX-C：通知保留可重试（实际 ${JSON.stringify(notif1.slice(0, 80))}）`);
+  const audit1 = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.ok(audit1.includes('job_rev_persist_failed'), 'FIX-C：持久化失败审计在场');
+  assert.ok(audit1.includes('"op":"extract_claimed"') === false, 'FIX-C：审计无领取事件');
+  // ---- 会话 2（普通 server，故障已解除）：保留的通知重试 → 完整恢复 ----
+  await withServer(dir, { LM_TEST_KEY: 'test' }, async () => {});
+  const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const rec = d2.prepare("SELECT status, attempts, lease_epoch FROM extract_jobs WHERE session_id='s-fc'").get();
+  d2.close();
+  assert.ok(rec && rec.status === 'running' && rec.attempts >= 1 && rec.lease_epoch >= 1, `FIX-C：故障解除后恢复——登记+领取成功（实际 ${JSON.stringify(rec)}）`);
+  const audit2 = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
+  assert.ok(audit2.includes('job_rev_persisted_pre_claim'), 'FIX-C：恢复——rev 前置持久化成功落盘');
+  assert.ok(audit2.includes('job_dispatched'), 'FIX-C：恢复——spawn 发生');
+  assert.ok(fs.existsSync(path.join(jd, 'work')), 'FIX-C：恢复——代次快照目录在场');
+  const notif2 = fs.existsSync(notifPath) ? fs.readFileSync(notifPath, 'utf8') : '';
+  assert.ok(!notif2.includes('s-fc'), `FIX-C：恢复——通知已消费（实际 ${JSON.stringify(notif2.slice(0, 80))}）`);
+  const jobRecovered = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
+  assert.ok(typeof jobRecovered.rev === 'string' && jobRecovered.rev.length > 0, 'FIX-C：恢复——job.rev 已落盘');
+}, { timeout: 60_000 });
