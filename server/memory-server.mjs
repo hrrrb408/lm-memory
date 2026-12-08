@@ -540,7 +540,7 @@ try {
       requireNotNull("evidence", ["workspace", "session_id", "seq", "content_hash", "revoked", "registered_at"]);
       requireNotNull("evidence_alias", ["alias_identity", "origin_identity", "kind", "registered_via", "registered_at"]);
       requireNotNull("evidence_snapshots", ["scope", "entries", "snapshot_hash", "created_at"]);
-      requireNotNull("trusted_manifests", ["snapshot_id", "scope", "entries", "manifest_hash", "created_at"]);
+      requireNotNull("trusted_manifests", ["job_id", "epoch", "snapshot_id", "scope", "entries", "manifest_hash", "created_at"]); // TD-P1-01：job_id/epoch 显式 NOT NULL 纳入校验清单（II-P2 首个提交关闭）
       requireNotNull("pending_invalidations", ["revoked_identity", "derived_identity", "kind", "ref", "created_at"]);
       // 列名检查（原有语义保持）
       for (const t of REQUIRED_TABLES) {

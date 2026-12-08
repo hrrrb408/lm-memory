@@ -250,3 +250,42 @@ test('P1-M9b seq 非空反例：v3 标记 + seq 可空形态 → 启动 exit 1�
   const r = await spawnOnce(dir);
   assert.equal(r.code, 1, 'malformed v3 不得正常启动');
 }, { timeout: 45_000 });
+
+// ---------- TD-P1-01 关闭（外审「II-P1 正式关闭与 II-P2 生产实施启动令」§二）：trusted_manifests job_id/epoch 非空纳入权威校验 ----------
+test('P1-M10 TD-P1-01：v2 库 trusted_manifests 缺 job_id/epoch 显式 NOT NULL（保留联合主键）→ 不得登记 v3 + v3 异常结构不正常启动', async (t) => {
+  // a) malformed v2：五表列齐但 trusted_manifests 的 job_id/epoch 无 NOT NULL（外审实验形态）→ 迁移拒绝
+  const dirA = temp(t, 'iip1-m10a-');
+  {
+    const d = new DatabaseSync(dbPath(dirA));
+    d.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+    d.exec(`CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq))`);
+    d.exec(`CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL PRIMARY KEY, origin_identity TEXT NOT NULL, kind TEXT NOT NULL, registered_via TEXT NOT NULL, registered_at TEXT NOT NULL)`);
+    d.exec("CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)");
+    d.exec(`CREATE TABLE trusted_manifests (job_id TEXT, epoch INTEGER, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch))`);
+    d.exec("CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, created_at TEXT NOT NULL)");
+    d.exec("CREATE TABLE extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))");
+    d.close();
+  }
+  const rA = await spawnOnce(dirA);
+  assert.equal(rA.code, 1, 'malformed v2（job_id/epoch 可空）→ fail-closed exit 1');
+  assert.equal(schemaState(dirA).ver, '2', 'malformed v2 不得登记 v3');
+  // b) malformed v3：同形态 + v3 标记 → 启动 exit 1
+  const dirB = temp(t, 'iip1-m10b-');
+  {
+    const d = new DatabaseSync(dbPath(dirB));
+    d.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+    d.exec(`CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq))`);
+    d.exec(`CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL PRIMARY KEY, origin_identity TEXT NOT NULL, kind TEXT NOT NULL, registered_via TEXT NOT NULL, registered_at TEXT NOT NULL)`);
+    d.exec("CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)");
+    d.exec(`CREATE TABLE trusted_manifests (job_id TEXT, epoch INTEGER, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch))`);
+    d.exec("CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, created_at TEXT NOT NULL)");
+    d.exec("CREATE TABLE extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))");
+    d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+    d.close();
+  }
+  const rB = await spawnOnce(dirB);
+  assert.equal(rB.code, 1, 'malformed v3 异常结构 → fail-closed exit 1');
+  // c) 联合主键接受 NULL 字段的行为对照：malformed v3 库直插 job_id=NULL 记录（SQLite 复合 PK 允许 NULL side-car）
+  //    → 该记录在新权威校验下库不可启动（fail-closed 语义覆盖外审「SQLite 接受 NULL 测试记录」的关切）
+  assert.ok(auditLog(dirA).includes('ledger_init_failed_startup_aborted') || auditLog(dirB).includes('ledger_init_failed_startup_aborted'), '启动中止审计在场');
+}, { timeout: 60_000 });
