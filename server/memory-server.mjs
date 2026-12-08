@@ -31,6 +31,7 @@ import { runSleepPass } from "./sleep.mjs";
 import { findConflictPairs, isConflictPair, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { LEASE_WINDOW_MS } from "./job-lease.mjs"; // B-B：租约窗单一事实源（消灭与 job-lease 双份常量的漂移隐患）
 import { encodeJobKey, decodeJobKey } from "./recall-utils.mjs"; // BCR-3/FIX-3：结构化任务键单一事实源
+import { createEvidenceFoundation } from "./evidence-foundation.mjs"; // II-P1：证据权威持久化纯模块（db 注入，无 MCP 面）
 import { embeddingCacheKey, rrfScore, boundedRecall, boundedIndex } from "./recall-utils.mjs";
 import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
@@ -421,7 +422,7 @@ try {
     safeAddColumn("ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0", "legacy_fenced"); // BC-3：旧版本 Worker 遗产行隔离标记
     // ---------- BC-3 迁移门（五步顺序固定，schema_version 幂等；设计 docs/m0-b/bc/00-bc-design.md §3.1） ----------
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? "1"; } catch { return "1"; } })();
-    if (schemaVersion === "2") { // FIX-2：已存在 version=2 也验证必要 schema（防外部改动/损坏静默）
+    if (Number.isSafeInteger(Number(schemaVersion)) && Number(schemaVersion) >= 2) { // FIX-2：已达 v2+（含 II-P1 v3）均验证必要 schema（防外部改动/损坏静默）——II-P1 版本链适配：>=2 跳过迁移只验证，杜绝 v3 库每启动重跑 bc3 五步（重打标 running 行+版本回写 2）
       for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
         const info = db.prepare("PRAGMA table_info(extract_jobs)").all();
         // FIX-D（2026-12-08 外审令收口）：验证失败统一**抛异常**进已通过的启动退出路径（catch → exit 1）——
@@ -429,7 +430,7 @@ try {
         if (!info.some((c) => c.name === col)) throw new Error(`bc3 schema verify failed (v2): column ${col} missing`);
       }
     }
-    if (schemaVersion !== "2") {
+    if (!(Number.isSafeInteger(Number(schemaVersion)) && Number(schemaVersion) >= 2)) { // 仅 <2（v1/缺失）执行 bc3 迁移——版本链 v2/v3 不重跑（II-P1 适配）
       audit("bc3_migration_start", { from: schemaVersion });
       // 步 1：停派发——迁移在启动同步序列内完成，respawn/派发在迁移之后启动（顺序天然满足）；显式落审计。
       audit("bc3_migration_step1_dispatch_paused", {});
@@ -469,6 +470,109 @@ try {
     audit("ledger_init_failed_startup_aborted", { error: String(e.message).slice(0, 160) });
     process.exit(1);
   }
+// ---------- II-P1 证据权威持久化（schema_version 2→3；门序原则沿用 BC-3：先验证后落标记/fail-closed/幂等/故障注入——设计研究仓 mc0-16 §四） ----------
+let evidenceFoundation = null; // 模块级：II-P2/P3 接入点；本批不挂任何 MCP 工具（裁决 §四 红线）
+// 纯新增五表、零历史回填（历史 provenance 不生成 Evidence ID——冻结 14.14）；基础函数为纯模块 evidence-foundation.mjs，不挂任何 MCP 工具（裁决 §四 红线）。
+try {
+  const evidenceFoundationReady = (() => {
+    const tableSql = (name) => db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(name)?.sql ?? "";
+    const REQUIRED_TABLES = ["evidence", "evidence_alias", "evidence_snapshots", "trusted_manifests", "pending_invalidations"];
+    const REQUIRED_COLUMNS = {
+      evidence: ["identity", "workspace", "session_id", "seq", "content_hash", "revoked", "revoked_at", "registered_at"],
+      evidence_alias: ["alias_identity", "origin_identity", "kind", "registered_via", "registered_at"],
+      evidence_snapshots: ["snapshot_id", "scope", "entries", "snapshot_hash", "created_at"],
+      trusted_manifests: ["job_id", "epoch", "snapshot_id", "scope", "entries", "manifest_hash", "created_at"],
+      pending_invalidations: ["id", "revoked_identity", "derived_identity", "kind", "ref", "created_at"],
+    };
+    const tableSqlEj = (() => { try { return db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='extract_jobs'").get()?.sql ?? ""; } catch { return ""; } })();
+    const verifyTables = () => {
+      if (tableSqlEj) {
+        const infoEj = db.prepare("PRAGMA table_info(extract_jobs)").all();
+        for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
+          if (!infoEj.some((c) => c.name === col)) throw new Error(`iip1 schema verify failed: extract_jobs.${col} missing (bc3 compat)`);
+        }
+      }
+      for (const t of REQUIRED_TABLES) {
+        for (const col of REQUIRED_COLUMNS[t]) {
+          const info = db.prepare(`PRAGMA table_info(${t})`).all();
+          if (!info.some((c) => c.name === col)) throw new Error(`iip1 schema verify failed: ${t}.${col} missing`);
+        }
+      }
+    };
+    const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
+    if (schemaVersion === "3") { // 幂等快路径：已 v3 仍验证必要 schema（FIX-2 同款——防外部改动/损坏静默）
+      verifyTables();
+      return true;
+    }
+    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2") {
+      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径）
+      throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
+    }
+    { // v3 以下任意形态（'2' 正常链式 / '1' 或缺失 = v1 库 bc3 已链式完成或 v0.16.2 重建分支刚完成——兼容收敛，一次启动到 3）
+      audit("iip1_migration_start", { from: schemaVersion ?? "(none)" });
+      // 步 1：停派发——迁移在启动同步序列内完成（顺序天然满足）；显式落审计。
+      audit("iip1_migration_step1_dispatch_paused", {});
+      // 步 2：旧 Worker 隔离——不适用（纯新增表，extract_jobs 不动）；显式记录适配（不静默跳过）。
+      audit("iip1_migration_step2_legacy_not_applicable", {});
+      // 步 2b：历史路径兼容——v0.16.2 重建分支（无 bc3 门）产生的库缺 bc3 三列且无版本标记：
+      // 幂等补列（safeAddColumn 同款「列已存在」容忍），保证一次启动收敛到 v3，不依赖两次启动。
+      if (tableSqlEj) {
+        const infoEj = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
+        for (const col of ["lease_until", "hb_seq", "legacy_fenced"]) {
+          if (!infoEj.includes(col)) {
+            const ddl = col === "lease_until" ? "ALTER TABLE extract_jobs ADD COLUMN lease_until TEXT"
+              : col === "hb_seq" ? "ALTER TABLE extract_jobs ADD COLUMN hb_seq INTEGER"
+              : "ALTER TABLE extract_jobs ADD COLUMN legacy_fenced INTEGER NOT NULL DEFAULT 0";
+            try { db.exec(ddl); } catch (e) {
+              if (!/duplicate column|already exists/i.test(String(e.message))) throw e;
+            }
+            audit("iip1_migration_step2b_compat_column_added", { col });
+          }
+        }
+      }
+      // 步 3：幂等建表（五表契约 mc0-16 §二）。
+      db.exec(`CREATE TABLE IF NOT EXISTS evidence (
+        identity TEXT PRIMARY KEY,
+        workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL,
+        UNIQUE(workspace, session_id, seq))`);
+      db.exec(`CREATE TABLE IF NOT EXISTS evidence_alias (
+        alias_identity TEXT NOT NULL, origin_identity TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('fork-seed')),
+        registered_via TEXT NOT NULL CHECK (registered_via IN ('parentSession-header')),
+        registered_at TEXT NOT NULL,
+        PRIMARY KEY(alias_identity, origin_identity))`);
+      db.exec(`CREATE TABLE IF NOT EXISTS evidence_snapshots (
+        snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS trusted_manifests (
+        job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL,
+        entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(job_id, epoch))`);
+      db.exec(`CREATE TABLE IF NOT EXISTS pending_invalidations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('alias-copy','manifest-entry','self')),
+        ref TEXT NOT NULL, created_at TEXT NOT NULL)`);
+      faultPoint("iip1MigrationMidStep"); // BC-4 同款故障注入（仅 LM_FAULT 显式启用）：表已落、验证/标记未落（process.exit(9)）
+      // 步 4：历史数据零回填——历史 provenance 不生成 Evidence ID（不批量伪造，冻结 14.14）；显式审计。
+      audit("iip1_migration_step4_no_backfill", {});
+      // BCR-2/FIX-2：先完整验证，后落完成标记（顺序不可倒置）。
+      verifyTables();
+      audit("iip1_migration_verified", {});
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+      // 步 5：恢复派发（迁移同步完成后由既有启动序列自然恢复）。
+      audit("iip1_migration_step5_complete", {});
+      return true;
+    }
+  })();
+  evidenceFoundation = createEvidenceFoundation(db); // 仅内部使用：不挂任何 MCP 工具（裁决 §四）
+} catch (e) {
+  console.error("[memory] evidence foundation init FAILED, refusing normal startup:", e.message);
+  audit("ledger_init_failed_startup_aborted", { error: String(e.message).slice(0, 160), phase: "iip1" });
+  process.exit(1);
+}
 const LEDGER_LEASE_MS = LEASE_WINDOW_MS;
 // BCR-1：统一租约格式权威——协议级校验（NULL/非串/非法时间戳一律不合法；不做 Number/String 隐式转换）
 const isValidLeaseUntil = (v) => typeof v === "string" && v.length > 0 && Number.isFinite(Date.parse(v)); // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）

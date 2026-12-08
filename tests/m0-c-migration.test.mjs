@@ -47,7 +47,7 @@ test('B3-01/02/03/04 v1 全历史形态混合库：五步门序升级 → schema
     const legacyMark = d.prepare("SELECT key, value FROM meta WHERE key='legacy-1:cand:h-legacy'").get();
     const oldMark = d.prepare("SELECT value FROM meta WHERE key='cand:h-legacy'").get();
     d.close();
-    assert.equal(ver?.value, '2', 'B3-01：schema_version=2');
+    assert.equal(ver?.value, '3', 'B3-01：版本链终态=3（BC-3 v2 门序后链式 II-P1 v3——门序内断言不变）');
     const ra = rows.find((r) => r.session_id === 's-a');
     assert.equal(ra.status, 'failed', 'B3-02：owner NULL running → failed');
     assert.match(ra.last_note ?? '', /legacy-owner-null-migrated/, 'B3-02：迁移注记');
@@ -75,7 +75,7 @@ test('B3-05 迁移幂等：schema_version=2 的库重启零改动', async (t) =>
     const after = d.prepare("SELECT legacy_fenced FROM extract_jobs WHERE session_id='s-new'").get();
     const cnt = d.prepare("SELECT count(*) n FROM extract_jobs WHERE legacy_fenced=1").get().n;
     d.close();
-    assert.equal(ver?.value, '2', 'B3-05：版本保持 2');
+    assert.equal(ver?.value, '3', 'B3-05：版本链终态保持 3（v3 幂等快路径零改动）');
     assert.equal(after.legacy_fenced, 0, 'B3-05：新正常行不被打标');
     assert.equal(cnt, before, 'B3-05：迁移幂等（零新增打标）');
   });
