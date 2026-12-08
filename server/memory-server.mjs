@@ -515,29 +515,34 @@ function isSourceRevoked(sid, rev) { // 入口快速路径（事务外，非安�
   return !!db.prepare("SELECT value FROM meta WHERE key=?").get(sourceRevocationKey(sid, rev));
 }
 function revokeSourceTaskInTx(fresh, reason, op) { // MC-1A：撤销登记+同任务账本终态+同源摘要失效——调用方必须在 BEGIN IMMEDIATE 事务内
-  // FIX-MC1A-2（外审反例闭合）：来源身份以 **provenance 为权威**（server 写入 :1055，Agent 不可直接填）——
-  // tags 的 session: 标签 Agent 可自填，v0 取首个标签会错撤（外审反例 tags=auto,session:wrong,session:actual
-  // + provenance=actual → wrong 被错置 failed、actual 逃逸）。四级分级：
-  //   trusted（provenance 在场——可信来源缺标签也以 provenance 为准）
-  //   derived（provenance 缺失 + 唯一 session 标签 + 账本行 (sid,rev) 验证在场——历史推导）
-  //   ambiguous / unknown（provenance 缺失 + 多标签或无标签或账本不在场）→ **不登记任务级撤销**
-  //     （内容哈希 suppression 已生效；边界审计 forget_source_task_ambiguous——能力边界不虚构）。
+  // FIX-MC1A-2 + 最终收口（统一来源权威）：
+  //   ① provenance 权威（server 写入 :1055，Agent 不可直接填）——在场即 trusted，**不限行 source**（可信来源缺标签也登记）。
+  //   ② 历史兼容分支**限定 source==='auto-extract'**（server 自动提炼的行）+ 唯一 session 标签 + 账本行 (sid,rev) 验证在场
+  //     ——agent/auto-capture 等非可信任务来源**不得**凭标签+created_at+账本在场登记任务级撤销（外审 A 夹具：
+  //     source=agent + tags session:victim + created_at 匹配 → victim 被错撤）。
+  //   ③ 其余（agent/auto-capture/多标签/无标签/账本缺失）→ ambiguous/unknown → **不登记任务级撤销**（内容哈希
+  //     suppression 已生效；边界审计 forget_source_revoked registered:false+confidence——能力边界不虚构）。
+  //   跨任务 lineage / correct 后继链 / 多来源贡献治理属 MC-1B，不在本函数。
   const prov = db.prepare("SELECT session_id, revision FROM provenance WHERE memory_id=?").get(fresh.id);
   let rsid = null, rrev = null, confidence = null;
   if (prov && typeof prov.session_id === "string" && prov.session_id && typeof prov.revision === "string" && prov.revision) {
     rsid = String(prov.session_id); rrev = String(prov.revision); confidence = "trusted";
-  } else {
+  } else if (String(fresh.source ?? "") === "auto-extract") { // 历史兼容分支：仅 server 自动提炼来源可凭辅助字段登记（外审收口令 §二.A）
     const sids = [...String(fresh.tags ?? "").matchAll(/(?:^|,)session:([^,]+)/g)].map((m) => m[1]);
     if (sids.length === 1) {
       const candSid = sids[0], candRev = String(fresh.created_at ?? "");
       if (candSid && candRev && db.prepare("SELECT 1 FROM extract_jobs WHERE session_id=? AND revision=?").get(candSid, candRev)) { rsid = candSid; rrev = candRev; confidence = "derived"; }
       else confidence = sids.length > 1 ? "ambiguous" : "unknown";
     } else confidence = sids.length > 1 ? "ambiguous" : "unknown";
-  }
-  if (!rsid || !rrev) return { registered: false, confidence: confidence ?? "unknown", invalidatedSummaries: 0, taskFailed: false }; // 歧义/未知：任务级撤销不登记（保守——suppression 仍拦内容重放）
-  db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(sourceRevocationKey(rsid, rrev), JSON.stringify({ at: now(), sourceOp: op, confidence })); // 结构化键（FIX-B 禁拼接）；最小必要元数据——**不保存 reason 自由文本**（可能含敏感原文，FIX-MC1A-3 审计纪律）
+  } else confidence = "unknown"; // agent/auto-capture 等非可信任务来源（外审收口令 §二.A 修正）
+  if (!rsid || !rrev) return { registered: false, confidence: confidence ?? "unknown", invalidatedSummaries: 0, taskFailed: false }; // 歧义/未知：不登记任务级撤销（保守——suppression 仍拦内容重放）
+  db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(sourceRevocationKey(rsid, rrev), JSON.stringify({ at: now(), sourceOp: op, confidence })); // 结构化键（FIX-B 禁拼接）；最小必要元数据——**不保存 reason 自由文本**（可能含敏感原文）
   const taskFailed = db.prepare("UPDATE extract_jobs SET status='failed', last_note='source-revoked', updated_at=? WHERE session_id=? AND revision=? AND status IN ('pending','running')").run(now(), rsid, rrev).changes; // 永久撤销任务明确终态（非无限重试）；running 行置 failed 后活跃 Worker 发布被 assertLease 拒（IB-8 非侵入拦截）
-  const staleSum = db.prepare("SELECT id FROM memories WHERE instr(','||tags||',', ',session:'||?||',')>0 AND created_at=? AND source='auto-extract' AND kind='episode' AND tags LIKE 'summary,%' AND status IN ('active','dormant')").all(rsid, rrev); // 同源派生摘要保守失效（instr 精确形态 :717 权威写法）——FIX-MC1A-3：覆盖 active∪dormant（可召回集一致）
+  // FIX-MC1A-3 + 统一来源权威（外审收口令 §二.B）：同源摘要以 **provenance JOIN** 为权威——tags/created_at
+  // 组合会把 provenance=其它来源、tags 指向撤销源的独立摘要误失效（外审 B 夹具：摘要B provenance=other/r4
+  // + tags 指向 src 被错杀）。无 provenance 的摘要不被失效（保守能力边界——条件写入缺失形态）。
+  // 覆盖 status IN ('active','dormant')（可召回集一致——FIX-MC1A-3）。
+  const staleSum = db.prepare("SELECT m.id FROM memories m JOIN provenance p ON p.memory_id=m.id WHERE p.session_id=? AND p.revision=? AND m.kind='episode' AND m.tags LIKE 'summary,%' AND m.status IN ('active','dormant')").all(rsid, rrev);
   for (const s of staleSum) db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND status IN ('active','dormant') AND kind='episode'").run(now(), s.id);
   return { registered: true, sessionId: rsid, revision: rrev, sourceOp: op, confidence, invalidatedSummaries: staleSum.length, taskFailed };
 }
@@ -1745,7 +1750,7 @@ server.registerTool("memory_forget", {
     // 不清理版本链其它行、队列文件、历史热流摘要。
     db.exec("BEGIN IMMEDIATE");
     try {
-      const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at FROM memories WHERE id=?").get(id);
+      const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at, source FROM memories WHERE id=?").get(id);
       if (!fresh) { db.exec("ROLLBACK"); return ok(`ERROR: id=${id} 不存在。`); }
       if (wantVersion && fresh.version !== expected_version) {
         db.exec("ROLLBACK");
@@ -1770,7 +1775,7 @@ server.registerTool("memory_forget", {
   }
   db.exec("BEGIN IMMEDIATE");
   try {
-    const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at FROM memories WHERE id=?").get(id);
+    const fresh = db.prepare("SELECT id, version, kind, content, status, tags, created_at, source FROM memories WHERE id=?").get(id);
     if (!fresh) { db.exec("ROLLBACK"); return ok(`ERROR: id=${id} 不存在。`); }
     if (wantVersion && fresh.version !== expected_version) {
       db.exec("ROLLBACK");

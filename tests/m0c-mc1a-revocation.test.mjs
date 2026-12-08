@@ -69,8 +69,10 @@ const seedMemory = (dir, sid, rev, content, kind = 'fact', extraTags = '') => {
 const seedSummary = (dir, sid, rev, content) => {
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
   const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', ?, ?, 'auto-extract', 'active', ?, ?)").run(content, `summary,session:${sid}`, rev, new Date().toISOString());
+  const sid2 = Number(info.lastInsertRowid);
+  d.prepare("INSERT INTO provenance (memory_id, session_id, revision, evidence) VALUES (?, ?, ?, ?)").run(sid2, sid, rev, JSON.stringify([{ message_index: 1, text: content }])); // 统一来源权威：摘要 provenance 指向来源任务（生产 helper 摘要走 :1181 带同款 provenance）
   d.close();
-  return Number(info.lastInsertRowid);
+  return sid2;
 };
 const writeQueue = (dir, rows) => {
   fs.writeFileSync(path.join(dir, 'pending-memories.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');

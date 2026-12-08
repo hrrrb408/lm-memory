@@ -125,7 +125,8 @@ test('FIX-MC1A-3 同源休眠摘要失效：dormant 摘要同步失效 + Wake �
   seedTask(dir, 's-other', '2026-12-07T01:00:00.000Z');
   const id = seedMemory(dir, 's-f3', REV, 'F3 被遗忘源事实');
   { const d = new DatabaseSync(path.join(dir, 'memory.db'));
-    d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'F3 同任务休眠摘要', 'summary,session:s-f3', 'auto-extract', 'dormant', ?, ?)").run(REV, new Date().toISOString());
+    const s3 = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'F3 同任务休眠摘要', 'summary,session:s-f3', 'auto-extract', 'dormant', ?, ?)").run(REV, new Date().toISOString());
+    d.prepare("INSERT INTO provenance (memory_id, session_id, revision, evidence) VALUES (?, 's-f3', ?, ?)").run(Number(s3.lastInsertRowid), REV, JSON.stringify([{ message_index: 1, text: 'x' }])); // 统一来源权威：摘要 provenance 指向来源任务
     d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'F3 其它任务摘要对照', 'summary,session:s-other', 'auto-extract', 'active', '2026-12-07T01:00:00.000Z', ?)").run(new Date().toISOString());
     d.close(); }
   await a.rpc.call('memory_forget', { id, reason: 'F3 遗忘' });
