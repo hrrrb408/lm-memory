@@ -1446,7 +1446,7 @@ server.registerTool("memory_remember", {
       try { commitFlush(); } catch (e) { console.error("[memory] heal flush on EXISTS:", e.message); }
       return ok(`EXISTS: 已有相同记忆 id=${r.id}，未重复写入。`);
     }
-    if (r.reason === "suppressed") return ok(`RELEARN_REQUIRED: 该内容此前已被遗忘（撤销约束有效）。重新学习需要可信授权通道（当前未开放）；本次请求已记录（relearn_requested），不解除遗忘约束。`);
+    if (r.reason === "suppressed") return ok(`RELEARN_REQUIRED: 该内容受到现有记忆抑制约束，本次写入已拒绝。当前未开放可信授权解除机制。`); // MC-1B.1-i 收口（外审 §三）：修正「已被遗忘」强解释（不得将全部抑制记录解释为用户主动遗忘）+ 删除与实际审计不符的「已记录 relearn_requested」（实际仅 commit_rejected）；保留 RELEARN_REQUIRED 机器识别标识
     return ok("ERROR: 内容过短（≥3 字符）。");
   }
   await commitEmbed(r.id, content.trim());

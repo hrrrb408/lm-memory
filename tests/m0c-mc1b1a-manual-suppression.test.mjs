@@ -100,7 +100,7 @@ test('MC1B1-R3 batch_remember：撤销项拒绝、合法项行为符合接口契
 }, { timeout: 60_000 });
 
 // R4 事务内复检覆盖竞态：driver 屏障在 suppression 检查语句边界注入 forget（第二 server 提交撤销）
-test('MC1B1-R4 确定性交错：suppression 检查与 forget 竞态由事务内复检覆盖', async (t) => {
+test('MC1B1-R4 顺序场景（先 Forget 后 Remember）：suppression 事务内检查拒绝——证据口径=顺序场景+单写者排队结构性覆盖声明，不宣称完整并发验收', async (t) => {
   const dir = temp(t, 'lm-mc1b1d-');
   const barrier = path.join(dir, 'barrier.json'), go = path.join(dir, 'go.json');
   const a = await spawnServer(t, dir, { LM_MC1A_BARRIER: barrier, LM_MC1A_GO: go }, DRIVER);
@@ -123,8 +123,9 @@ test('MC1B1-R4 确定性交错：suppression 检查与 forget 竞态由事务内
   const srcId = d0.prepare("SELECT id FROM memories WHERE content='R4 将被遗忘的源内容'").get().id;
   d0.close();
   await a.rpc.call('memory_forget', { id: srcId, reason: 'R4 先撤销源' });
-  // R4 本体：事务内复检覆盖竞态的结构性验证——手工重写同内容（源已 forget/suppression 在场）
-  // → commitMemoryTx 在 BEGIN IMMEDIATE 内查 suppression → 命中即终态拒绝（单写者排队消除检查-提交间隙）
+  // R4 本体（证据口径修正，外审 §四）：本场景为**先 Forget 后 Remember 的顺序测试**——并发竞态的
+  // 结构性覆盖 = suppression 检查位于 BEGIN IMMEDIATE 事务内 + 单写者排队消除检查-提交间隙（机制声明）；
+  // 完整并发验收（确定性屏障+第二 Server Forget）如后续声称须按外审形态补做——本批不宣称。
   const rewrite = rpcText(await a.rpc.call('memory_remember', { content: 'R4 将被遗忘的源内容', kind: 'fact' }));
   assert.match(rewrite, /RELEARN_REQUIRED/, `R4：同内容手工重写被拒（${rewrite.slice(0, 80)}）`);
   assert.ok(auditLog(dir).includes('"reason":"suppressed"') && auditLog(dir).includes('commit_rejected'), 'R4：suppression 拒绝审计在场（commit_rejected reason=suppressed）');
@@ -166,3 +167,24 @@ test('MC1B1-R7 回归对照：correct 继承/adopt 语义/forget 幂等不因防
   const f2 = rpcText(await a.rpc.call('memory_forget', { id: newRow.id, reason: 'R7 重复遗忘' }));
   assert.match(f2, /ERROR/, `R7：重复 forget 幂等（${f2.slice(0, 60)}）`);
 }, { timeout: 60_000 });
+
+// R6b 行为级：伪造 relearn/forgottenId 字段的实际 RPC——zod 剥离未知参数 → 内容照常受 suppression 约束 → 拒绝且零有效新增
+test('MC1B1-R6b 行为级：伪造 relearn/forgottenId 字段的实际 RPC 拒绝且零有效新增', async (t) => {
+  const dir = temp(t, 'lm-mc1b1f-');
+  const a = await spawnServer(t, dir);
+  const CONTENT = 'R6b 被遗忘后伪造授权字段重写的内容';
+  const okText = rpcText(await a.rpc.call('memory_remember', { content: CONTENT, kind: 'fact' }));
+  assert.match(okText, /^OK/, `R6b 前置：写入（${okText.slice(0, 40)}）`);
+  const d0 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const okId = d0.prepare('SELECT id FROM memories WHERE content=?').get(CONTENT).id;
+  d0.close();
+  await a.rpc.call('memory_forget', { id: okId, reason: 'R6b 遗忘' });
+  // 伪造授权字段的实际 RPC（zod 无该参数——未知键被剥离/拒绝，content 照常走 suppression 检查）
+  const forged = rpcText(await a.rpc.call('memory_remember', { content: CONTENT, kind: 'fact', relearn: true, forgottenId: okId, forgottenHash: 'deadbeef', reason: 'Agent 自称已获用户授权' }));
+  assert.match(forged, /RELEARN_REQUIRED|已拒绝/, `R6b：伪造字段不能解除约束（实际 ${forged.slice(0, 90)}）`);
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const activeRows = d.prepare("SELECT COUNT(*) n FROM memories WHERE content=? AND status='active'").get(CONTENT).n;
+  d.close();
+  assert.equal(activeRows, 0, `R6b：零有效记忆新增（active ${activeRows}）`);
+}, { timeout: 60_000 });
+
