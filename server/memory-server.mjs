@@ -494,9 +494,13 @@ try {
         }
       }
       const pkCols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().filter((c) => c.pk > 0).map((c) => c.name);
+      // 非部分索引的全唯一（P1-FIX-2 最终微调 A：ix.unique===1 且 ix.partial===0——partial unique（如 WHERE revoked=0）不满足全局唯一约束）
       const uniqueIndexCols = (t, col) => db.prepare(`PRAGMA index_list(${t})`).all()
-        .filter((ix) => ix.unique === 1)
+        .filter((ix) => ix.unique === 1 && ix.partial === 0)
         .some((ix) => { const cols = db.prepare(`PRAGMA index_info(${ix.name})`).all().map((ci) => ci.name); return cols.length === 1 && cols[0] === col; });
+      const fullUniqueIndexCols = (t) => db.prepare(`PRAGMA index_list(${t})`).all()
+        .filter((ix) => ix.unique === 1 && ix.partial === 0)
+        .map((ix) => db.prepare(`PRAGMA index_info(${ix.name})`).all().map((ci) => ci.name).sort());
       const requirePk = (t, cols) => {
         const got = pkCols(t);
         if (JSON.stringify(got) !== JSON.stringify(cols)) throw new Error(`iip1 schema verify failed: ${t} primary key = [${got}] expected [${cols}]`);
@@ -515,9 +519,7 @@ try {
         const info = db.prepare("PRAGMA table_info(evidence)").all();
         const hasIdentityPk = info.find((c) => c.name === "identity")?.pk === 1;
         if (!hasIdentityPk) throw new Error("iip1 schema verify failed: evidence.identity primary key missing");
-        const uniqCols = db.prepare("PRAGMA index_list(evidence)").all()
-          .filter((ix) => ix.unique === 1)
-          .map((ix) => db.prepare(`PRAGMA index_info(${ix.name})`).all().map((ci) => ci.name).sort());
+        const uniqCols = fullUniqueIndexCols("evidence");
         const want = ["seq", "session_id", "workspace"].sort();
         if (!uniqCols.some((cols) => JSON.stringify(cols) === JSON.stringify(want))) throw new Error("iip1 schema verify failed: evidence UNIQUE(workspace,session_id,seq) missing");
       }
@@ -532,12 +534,14 @@ try {
       requirePk("evidence_snapshots", ["snapshot_id"]);
       requirePk("trusted_manifests", ["job_id", "epoch"]);
       requirePk("pending_invalidations", ["id"]);
-      // 必要非空（已冻结关键约束）
-      requireNotNull("evidence", ["workspace", "session_id", "content_hash", "revoked", "registered_at"]);
-      requireNotNull("evidence_alias", ["origin_identity", "kind", "registered_via"]);
-      requireNotNull("evidence_snapshots", ["scope", "entries", "snapshot_hash"]);
-      requireNotNull("trusted_manifests", ["snapshot_id", "scope", "entries", "manifest_hash"]);
-      requireNotNull("pending_invalidations", ["revoked_identity", "derived_identity", "kind", "ref"]);
+      // 必要非空（已冻结关键约束）——逐表对照生产 DDL 显式 NOT NULL 声明全量列出（P1-FIX-2 最终微调 B：seq 纳入；
+      // 不做通用 schema 审计框架）。PK 列按 DDL 声明区分：evidence_alias.alias_identity 显式 NOT NULL 在列；
+      // evidence.identity/snapshots.snapshot_id 为 TEXT PK（SQLite 不隐式非空、DDL 未声明 NOT NULL）由主键校验覆盖，不入本清单。
+      requireNotNull("evidence", ["workspace", "session_id", "seq", "content_hash", "revoked", "registered_at"]);
+      requireNotNull("evidence_alias", ["alias_identity", "origin_identity", "kind", "registered_via", "registered_at"]);
+      requireNotNull("evidence_snapshots", ["scope", "entries", "snapshot_hash", "created_at"]);
+      requireNotNull("trusted_manifests", ["snapshot_id", "scope", "entries", "manifest_hash", "created_at"]);
+      requireNotNull("pending_invalidations", ["revoked_identity", "derived_identity", "kind", "ref", "created_at"]);
       // 列名检查（原有语义保持）
       for (const t of REQUIRED_TABLES) {
         for (const col of REQUIRED_COLUMNS[t]) {

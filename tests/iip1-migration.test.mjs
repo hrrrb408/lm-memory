@@ -197,3 +197,56 @@ test('P1-M7 alias 多 origin 异常记录库 fail-closed：v3 标记 + 旧形态
   assert.ok(auditLog(dir).includes('ledger_init_failed_startup_aborted'), '启动中止审计在场（异常结构保守拒绝统一外显）');
   assert.ok(auditLog(dir).match(/evidence_alias/), '校验失败定位到 evidence_alias（错误消息在场）');
 }, { timeout: 60_000 });
+
+// ---------- P1-FIX-2 最终微调反例（外审「II-P1 最终迁移校验收尾令」§二 A/B；真实迁移入口） ----------
+// 构造工具：v2 基线 + 指定形态的 evidence 表（其余四表按生产 DDL）
+function seedMalformedEvidence(dir, evidenceDDL) {
+  const d = new DatabaseSync(dbPath(dir));
+  d.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+  d.exec(evidenceDDL);
+  d.exec(`CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL PRIMARY KEY, origin_identity TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('fork-seed')), registered_via TEXT NOT NULL CHECK (registered_via IN ('parentSession-header')), registered_at TEXT NOT NULL)`);
+  d.exec("CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)");
+  d.exec("CREATE TABLE trusted_manifests (job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch))");
+  d.exec("CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('alias-copy','manifest-entry','self')), ref TEXT NOT NULL, created_at TEXT NOT NULL)");
+  d.exec(`CREATE TABLE extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`);
+  d.close();
+}
+const setVer = (dir, v) => { const d = new DatabaseSync(dbPath(dir)); d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)").run(v); d.close(); };
+
+test('P1-M8a partial unique index 反例：v2 库唯一约束为部分索引（WHERE revoked=0）→ 迁移不得登记 v3', async (t) => {
+  const dir = temp(t, 'iip1-m8a-');
+  // evidence：无全局 UNIQUE，只有 partial unique index（外审 A 反例形态）
+  seedMalformedEvidence(dir, `CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL);
+    CREATE UNIQUE INDEX partial_evidence ON evidence(workspace, session_id, seq) WHERE revoked = 0;`);
+  setVer(dir, '2');
+  const r = await spawnOnce(dir);
+  assert.equal(r.code, 1, '部分唯一索引不视为满足全局唯一约束 → fail-closed exit 1');
+  assert.equal(schemaState(dir).ver, '2', 'malformed v2 不得登记 v3');
+}, { timeout: 45_000 });
+
+test('P1-M8b partial unique index 反例：v3 标记 + partial index 形态 → 启动 exit 1（异常 v3 结构 fail-closed）', async (t) => {
+  const dir = temp(t, 'iip1-m8b-');
+  seedMalformedEvidence(dir, `CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL);
+    CREATE UNIQUE INDEX partial_evidence ON evidence(workspace, session_id, seq) WHERE revoked = 0;`);
+  setVer(dir, '3');
+  const r = await spawnOnce(dir);
+  assert.equal(r.code, 1, 'malformed v3 不得正常启动');
+}, { timeout: 45_000 });
+
+test('P1-M9a seq 非空反例：v2 库 evidence.seq 无 NOT NULL（可空）→ 迁移不得登记 v3', async (t) => {
+  const dir = temp(t, 'iip1-m9a-');
+  // evidence：seq 缺 NOT NULL（外审 B 反例形态），其余约束完整（PK + 全局 UNIQUE 在场）
+  seedMalformedEvidence(dir, `CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq));`);
+  setVer(dir, '2');
+  const r = await spawnOnce(dir);
+  assert.equal(r.code, 1, 'seq 可空 = 必要非空约束缺失 → fail-closed exit 1');
+  assert.equal(schemaState(dir).ver, '2', 'malformed v2 不得登记 v3');
+}, { timeout: 45_000 });
+
+test('P1-M9b seq 非空反例：v3 标记 + seq 可空形态 → 启动 exit 1（异常 v3 结构 fail-closed）', async (t) => {
+  const dir = temp(t, 'iip1-m9b-');
+  seedMalformedEvidence(dir, `CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq));`);
+  setVer(dir, '3');
+  const r = await spawnOnce(dir);
+  assert.equal(r.code, 1, 'malformed v3 不得正常启动');
+}, { timeout: 45_000 });
