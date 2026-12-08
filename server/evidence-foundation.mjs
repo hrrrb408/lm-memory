@@ -67,37 +67,66 @@ export function createEvidenceFoundation(db) {
     return { ok: true, identity, created: true };
   }
 
-  /** 可信 alias 登记（白名单 kind/via；悬空与环 fail-closed 拒——mc0-16 §五）。 */
+  /** 可信 alias 登记（白名单 kind/via；悬空与环 fail-closed 拒——mc0-16 §五）。
+   *  P1-FIX-1 单一直接 origin 契约：同 (alias,origin) 幂等；同 alias 不同 origin 冲突拒绝
+   *  （数据库 UNIQUE(alias_identity) 约束双保险）；不引入多来源图谱——多证据贡献由 manifest 依赖集合表达。 */
   function registerForkAlias(aliasIdentity, originIdentity, { via = "parentSession-header" } = {}) {
     if (via !== "parentSession-header") return { ok: false, reason: "via_not_enabled" }; // host-lineage-api 未证实（U-6）不启用
     if (aliasIdentity === originIdentity) return { ok: false, reason: "alias_cycle" };
     if (!getEvidence(aliasIdentity) || !getEvidence(originIdentity)) return { ok: false, reason: "alias_dangling" };
-    // 环检测：origin 链不得回到 alias
+    const existing = db.prepare("SELECT origin_identity FROM evidence_alias WHERE alias_identity=?").get(aliasIdentity);
+    if (existing) {
+      if (existing.origin_identity === originIdentity) return { ok: true, aliasIdentity, originIdentity, idempotent: true }; // 同 (alias,origin) 幂等
+      return { ok: false, reason: "alias_origin_conflict", aliasIdentity, existingOrigin: existing.origin_identity }; // P1-FIX-1②：不同 origin 冲突拒
+    }
+    // 环检测：origin 链不得回到 alias（all() 全量遍历——约束保证单条，防御纵深 P1-FIX-1④）
     const seen = new Set([aliasIdentity]);
     let cur = originIdentity;
     while (cur) {
       if (seen.has(cur)) return { ok: false, reason: "alias_cycle" };
       seen.add(cur);
-      const edge = db.prepare("SELECT origin_identity FROM evidence_alias WHERE alias_identity=?").get(cur);
-      cur = edge?.origin_identity ?? null;
+      const edges = db.prepare("SELECT origin_identity FROM evidence_alias WHERE alias_identity=?").all(cur);
+      if (edges.length > 1) return { ok: false, reason: "alias_multi_origin" }; // 异常多 origin 记录保守拒绝（P1-FIX-1④）
+      cur = edges[0]?.origin_identity ?? null;
     }
-    db.prepare("INSERT OR IGNORE INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)")
-      .run(aliasIdentity, originIdentity, "fork-seed", via, now());
+    try {
+      db.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)")
+        .run(aliasIdentity, originIdentity, "fork-seed", via, now());
+    } catch (e) {
+      if (/unique|constraint/i.test(String(e.message))) return { ok: false, reason: "alias_origin_conflict", aliasIdentity }; // 数据库约束兜底（P1-FIX-1③）
+      throw e;
+    }
     return { ok: true, aliasIdentity, originIdentity };
   }
 
-  /** 快照冻结（entries 规范编码 → 内容寻址 id）。同 id 必须完整一致（幂等）。 */
+  /** 新建路径的逐 entry 权威一致性校验（P1-FIX-3）：Evidence 存在 + content binding 与权威行一致 + 未被感染（effectiveRevoked=false）。 */
+  function verifyEntriesAgainstEvidence(entries) {
+    for (const e of normalizeEntries(entries)) {
+      const row = getEvidence(e.identity);
+      if (!row) return { ok: false, reason: "evidence_unregistered", identity: e.identity }; // 未登记的 Evidence ID 拒
+      if (row.content_hash !== e.content_hash) return { ok: false, reason: "content_binding_mismatch", identity: e.identity }; // 内容绑定与权威行不一致拒
+      const eff = effectiveRevoked(e.identity);
+      if (eff.revoked) return { ok: false, reason: "evidence_revoked", identity: e.identity, via: eff.via, failClosed: eff.failClosed }; // 已撤销或经 alias 继承撤销拒
+    }
+    return { ok: true };
+  }
+
+  /** 快照冻结（entries 规范编码 → 内容寻址 id）。同 id 必须完整一致（幂等，历史已冻结记录保留——
+   *  幂等路径附带 currentEffectiveRevoked 标记供提交侧消费，不重新赋予提炼资格）；新建路径逐 entry 权威校验（P1-FIX-3）。 */
   function createSnapshot(scope, entries) {
     const enc = canonicalEntriesEncoding(entries);
     const snapshotId = sha256Hex(`lm-snapshot-v1\u0000${String(scope)}\u0000${enc}`);
     const existing = db.prepare("SELECT snapshot_id, scope, entries, snapshot_hash FROM evidence_snapshots WHERE snapshot_id=?").get(snapshotId);
     if (existing) {
       if (existing.entries !== enc || existing.scope !== String(scope)) return { ok: false, reason: "snapshot_conflict", snapshotId };
-      return { ok: true, snapshotId, created: false };
+      const stale = normalizeEntries(entries).some((e) => effectiveRevoked(e.identity).revoked);
+      return { ok: true, snapshotId, created: false, currentEffectiveRevoked: stale }; // 历史冻结记录保留；stale=true=不得作为新提炼资格
     }
+    const chk = verifyEntriesAgainstEvidence(entries);
+    if (!chk.ok) return { ok: false, ...chk };
     db.prepare("INSERT INTO evidence_snapshots (snapshot_id, scope, entries, snapshot_hash, created_at) VALUES (?,?,?,?,?)")
       .run(snapshotId, String(scope), enc, snapshotId, now());
-    return { ok: true, snapshotId, created: true };
+    return { ok: true, snapshotId, created: true, currentEffectiveRevoked: false };
   }
 
   /** 权威 manifest（conservative：任务×代次 → 快照全量绑定）。空清单拒；重复登记完整一致才幂等（同键已存在时先判冲突——FIX-II-1③）。 */
@@ -114,12 +143,16 @@ export function createEvidenceFoundation(db) {
       // 同键已存在：先判完整一致（幂等返回实际存储），任何字段不一致 = manifest_conflict（FIX-II-1③ 优先于快照校验）
       const consistent = existing.snapshot_id === String(snapshotId) && existing.scope === String(scope) && existing.entries === enc && existing.manifest_hash === hash;
       if (!consistent) return { ok: false, reason: "manifest_conflict", jobId: String(jobId), epoch: e };
-      return { ok: true, manifestHash: existing.manifest_hash, created: false };
+      // 历史冻结记录保留；但遗忘后不得重新赋予合法提炼资格——幂等路径附带当前有效性标记（P1-FIX-3）
+      const stale = JSON.parse(enc).some((en) => effectiveRevoked(en.identity).revoked);
+      return { ok: true, manifestHash: existing.manifest_hash, created: false, currentEffectiveRevoked: stale };
     }
     if (snap.entries !== enc || snap.scope !== String(scope)) return { ok: false, reason: "evidence_not_in_snapshot", snapshotId };
+    const chk = verifyEntriesAgainstEvidence(entries ?? []); // P1-FIX-3：新建授权逐 entry 权威校验（存在/绑定一致/未被感染）
+    if (!chk.ok) return { ok: false, ...chk };
     db.prepare("INSERT INTO trusted_manifests (job_id, epoch, snapshot_id, scope, entries, manifest_hash, created_at) VALUES (?,?,?,?,?,?,?)")
       .run(String(jobId), e, String(snapshotId), String(scope), enc, hash, now());
-    return { ok: true, manifestHash: hash, created: true };
+    return { ok: true, manifestHash: hash, created: true, currentEffectiveRevoked: false };
   }
   const normalizeLen = (enc) => { try { return JSON.parse(enc).length; } catch { return -1; } };
 
@@ -136,8 +169,9 @@ export function createEvidenceFoundation(db) {
         return { revoked: true, via: cur, failClosed: "alias_dangling" }; // 上溯链悬空 fail-closed
       }
       if (row.revoked === 1) return { revoked: true, via: cur, failClosed: null };
-      const edge = db.prepare("SELECT origin_identity FROM evidence_alias WHERE alias_identity=?").get(cur);
-      cur = edge?.origin_identity ?? null;
+      const edges = db.prepare("SELECT origin_identity FROM evidence_alias WHERE alias_identity=?").all(cur);
+      if (edges.length > 1) return { revoked: true, via: cur, failClosed: "alias_multi_origin" }; // 异常多 origin fail-closed（P1-FIX-1④）
+      cur = edges[0]?.origin_identity ?? null;
     }
     return { revoked: false, via: null, failClosed: null };
   }

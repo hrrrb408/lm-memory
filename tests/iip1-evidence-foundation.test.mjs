@@ -17,10 +17,10 @@ const DDL = `
 CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
   content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL,
   UNIQUE(workspace, session_id, seq));
-CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL, origin_identity TEXT NOT NULL,
+CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL PRIMARY KEY, origin_identity TEXT NOT NULL, -- P1-FIX-1③ 单一直接 origin 数据库约束
   kind TEXT NOT NULL CHECK (kind IN ('fork-seed')),
   registered_via TEXT NOT NULL CHECK (registered_via IN ('parentSession-header')),
-  registered_at TEXT NOT NULL, PRIMARY KEY(alias_identity, origin_identity));
+  registered_at TEXT NOT NULL);
 CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL,
   snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE trusted_manifests (job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL,
@@ -210,4 +210,103 @@ test('P1-5c manifest 关联登记：撤闭包成员 → pending_invalidations �
   assert.ok(pend.some((r) => r.kind === 'self' && r.derived_identity === e1.identity), 'self 登记在场');
   // 只登记不清理：重复查询仍在（能力边界，MC-1B.1-iii 接管）
   assert.equal(f.listPendingInvalidations().length, pend.length);
+});
+
+// ---------- P1-FIX-1/2/3 收口反例（外审令「II-P1 独立外审及最小整改令」§二~§四） ----------
+test('P1-F1a 单一直接 origin：同 (alias,origin) 幂等；同 alias 不同 origin 冲突拒；effectiveRevoked 语义确定', () => {
+  const { f } = freshDb();
+  const a = f.registerEvidence('/ws', 'A', 1, evidenceContentHash('A'));
+  const b = f.registerEvidence('/ws', 'B', 1, evidenceContentHash('B'));
+  const c = f.registerEvidence('/ws', 'C', 1, evidenceContentHash('C'));
+  assert.equal(f.registerForkAlias(c.identity, a.identity).ok, true);
+  const dup = f.registerForkAlias(c.identity, a.identity);
+  assert.deepEqual({ ok: dup.ok, idempotent: dup.idempotent === true }, { ok: true, idempotent: true }, '同 (alias,origin) 幂等');
+  const conflict = f.registerForkAlias(c.identity, b.identity); // 外审反例：C 第二 origin
+  assert.equal(conflict.ok, false, '同 alias 不同 origin 冲突拒绝（首版单一直接 origin 冻结）');
+  assert.equal(conflict.reason, 'alias_origin_conflict');
+  // 撤销未被选中的 origin（B）→ C 不受感染（单源语义确定）
+  f.revokeEvidence(b.identity);
+  assert.equal(f.effectiveRevoked(c.identity).revoked, false, '单源契约下 C 只继承已登记 origin A');
+  assert.equal(f.effectiveRevoked(c.identity).failClosed, null);
+  // 撤销已登记 origin A → C 感染（多级 fork 链支持保持）
+  f.revokeEvidence(a.identity);
+  assert.equal(f.effectiveRevoked(c.identity).revoked, true);
+});
+test('P1-F1b 异常多 origin 记录保守拒绝（fail-closed）——新 DDL 约束实证 + 旧形态库防御纵深', () => {
+  // a) 新 DDL：数据库约束直接阻止同 alias 双 origin（FIX-1③ 约束保证实证）
+  {
+    const { db, f } = freshDb();
+    const a = f.registerEvidence('/ws', 'A', 1, evidenceContentHash('A'));
+    const b = f.registerEvidence('/ws', 'B', 1, evidenceContentHash('B'));
+    const c = f.registerEvidence('/ws', 'C', 1, evidenceContentHash('C'));
+    f.registerForkAlias(c.identity, a.identity);
+    assert.throws(() => db.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)")
+      .run(c.identity, b.identity, 'fork-seed', 'parentSession-header', new Date().toISOString()), /UNIQUE/, '同 alias 双 origin 被数据库 UNIQUE 约束阻止');
+  }
+  // b) 旧形态库（复合 PK 变体，模拟约束生效前的异常历史记录）：effectiveRevoked fail-closed + 新登记保守拒绝
+  const legacy = new DatabaseSync(':memory:');
+  legacy.exec(`CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq));
+    CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL, origin_identity TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('fork-seed')), registered_via TEXT NOT NULL CHECK (registered_via IN ('parentSession-header')),
+      registered_at TEXT NOT NULL, PRIMARY KEY(alias_identity, origin_identity));
+    CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE trusted_manifests (job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch));
+    CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('alias-copy','manifest-entry','self')), ref TEXT NOT NULL, created_at TEXT NOT NULL);`);
+  const f = createEvidenceFoundation(legacy);
+  const a = f.registerEvidence('/ws', 'A', 1, evidenceContentHash('A'));
+  const b = f.registerEvidence('/ws', 'B', 1, evidenceContentHash('B'));
+  const c = f.registerEvidence('/ws', 'C', 1, evidenceContentHash('C'));
+  legacy.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)").run(c.identity, a.identity, 'fork-seed', 'parentSession-header', new Date().toISOString());
+  legacy.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)").run(c.identity, b.identity, 'fork-seed', 'parentSession-header', new Date().toISOString());
+  const eff = f.effectiveRevoked(c.identity);
+  assert.equal(eff.revoked, true, '异常多 origin fail-closed 视为撤销');
+  assert.equal(eff.failClosed, 'alias_multi_origin');
+  // 多 origin 记录下新登记保守拒绝（两形态：悬空 D fail-closed；已注册 D 走单源冲突）
+  const conflictGhost = f.registerForkAlias(c.identity, encodeEvidenceIdentity('/ws', 'D', 1));
+  assert.equal(conflictGhost.ok, false, '多 origin 记录下新登记保守拒绝（悬空 fail-closed）');
+  assert.equal(conflictGhost.reason, 'alias_dangling');
+  const d = f.registerEvidence('/ws', 'D', 1, evidenceContentHash('D'));
+  const conflictReg = f.registerForkAlias(c.identity, d.identity);
+  assert.equal(conflictReg.ok, false, '多 origin 记录下新登记保守拒绝（单源冲突）');
+  assert.equal(conflictReg.reason, 'alias_origin_conflict');
+});
+test('P1-F3 权威一致性：已撤/继承撤销/未登记/错哈希四反例全拒 + 幂等历史保留带 stale 标记', () => {
+  const { f } = freshDb();
+  const ok1 = f.registerEvidence('/ws', 'ok', 1, evidenceContentHash('合法'));
+  const rv = f.registerEvidence('/ws', 'revoked', 2, evidenceContentHash('将被撤销'));
+  const child = f.registerEvidence('/ws', 'child', 3, evidenceContentHash('将被撤销')); // alias 继承撤销形态
+  f.registerForkAlias(child.identity, rv.identity);
+  f.revokeEvidence(rv.identity);
+  const snapOk = f.createSnapshot('sc', [{ identity: ok1.identity, content_hash: evidenceContentHash('合法') }]);
+  assert.equal(snapOk.ok, true, '合法对照可建');
+  // ①已撤销证据
+  const r1 = f.createSnapshot('sc', [{ identity: rv.identity, content_hash: evidenceContentHash('将被撤销') }]);
+  assert.equal(r1.ok, false, '已撤销证据建快照拒');
+  assert.equal(r1.reason, 'evidence_revoked');
+  // ②明确继承撤销的 alias
+  const r2 = f.createSnapshot('sc', [{ identity: child.identity, content_hash: evidenceContentHash('将被撤销') }]);
+  assert.equal(r2.ok, false, 'alias 继承撤销拒');
+  assert.equal(r2.reason, 'evidence_revoked');
+  // ③未登记 Evidence ID
+  const ghost = encodeEvidenceIdentity('/ws', 'ghost', 9);
+  const r3 = f.createSnapshot('sc', [{ identity: ghost, content_hash: evidenceContentHash('x') }]);
+  assert.equal(r3.ok, false, '未登记 ID 拒');
+  assert.equal(r3.reason, 'evidence_unregistered');
+  // ④已登记 ID 携带错误 content_hash
+  const r4 = f.createSnapshot('sc', [{ identity: ok1.identity, content_hash: evidenceContentHash('篡改哈希') }]);
+  assert.equal(r4.ok, false, '内容绑定与权威行不一致拒');
+  assert.equal(r4.reason, 'content_binding_mismatch');
+  // 历史冻结记录保留 vs 新提炼资格：先建合法 snapshot→撤销其证据→同 snapshot 幂等返回（保留）但 stale=true
+  const snap2 = f.createSnapshot('sc2', [{ identity: ok1.identity, content_hash: evidenceContentHash('合法') }]);
+  f.revokeEvidence(ok1.identity);
+  const idem = f.createSnapshot('sc2', [{ identity: ok1.identity, content_hash: evidenceContentHash('合法') }]);
+  assert.equal(idem.ok, true, '历史冻结记录幂等保留');
+  assert.equal(idem.created, false);
+  assert.equal(idem.currentEffectiveRevoked, true, '遗忘后 stale 标记（不得重新赋予合法提炼资格）');
+  // 新建授权同场景拒（撤销后不能再建含已撤证据的新 manifest）
+  const mNew = f.createTrustedManifest('j2', 1, snap2.snapshotId, 'sc2', [{ identity: ok1.identity, content_hash: evidenceContentHash('合法') }]);
+  assert.equal(mNew.ok, false, '撤销后新建 manifest 授权拒');
+  assert.equal(mNew.reason, 'evidence_revoked');
 });

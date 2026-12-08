@@ -485,6 +485,7 @@ try {
       pending_invalidations: ["id", "revoked_identity", "derived_identity", "kind", "ref", "created_at"],
     };
     const tableSqlEj = (() => { try { return db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='extract_jobs'").get()?.sql ?? ""; } catch { return ""; } })();
+    // P1-FIX-2：权威约束校验（列名之外，验证主键/唯一/非空关键约束）——列齐但权威约束缺失时不得登记迁移完成；已是 v3 的异常结构同样 fail-closed。
     const verifyTables = () => {
       if (tableSqlEj) {
         const infoEj = db.prepare("PRAGMA table_info(extract_jobs)").all();
@@ -492,6 +493,52 @@ try {
           if (!infoEj.some((c) => c.name === col)) throw new Error(`iip1 schema verify failed: extract_jobs.${col} missing (bc3 compat)`);
         }
       }
+      const pkCols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().filter((c) => c.pk > 0).map((c) => c.name);
+      const uniqueIndexCols = (t, col) => db.prepare(`PRAGMA index_list(${t})`).all()
+        .filter((ix) => ix.unique === 1)
+        .some((ix) => { const cols = db.prepare(`PRAGMA index_info(${ix.name})`).all().map((ci) => ci.name); return cols.length === 1 && cols[0] === col; });
+      const requirePk = (t, cols) => {
+        const got = pkCols(t);
+        if (JSON.stringify(got) !== JSON.stringify(cols)) throw new Error(`iip1 schema verify failed: ${t} primary key = [${got}] expected [${cols}]`);
+      };
+      const requireNotNull = (t, cols) => {
+        const info = db.prepare(`PRAGMA table_info(${t})`).all();
+        for (const col of cols) {
+          const c = info.find((x) => x.name === col);
+          if (!c) throw new Error(`iip1 schema verify failed: ${t}.${col} missing`);
+          if (!c.notnull) throw new Error(`iip1 schema verify failed: ${t}.${col} not null constraint missing`);
+        }
+      };
+      // evidence：identity 主键 + workspace/session_id/seq 唯一（权威身份约束）
+      requirePk("evidence", ["identity"]);
+      {
+        const info = db.prepare("PRAGMA table_info(evidence)").all();
+        const hasIdentityPk = info.find((c) => c.name === "identity")?.pk === 1;
+        if (!hasIdentityPk) throw new Error("iip1 schema verify failed: evidence.identity primary key missing");
+        const uniqCols = db.prepare("PRAGMA index_list(evidence)").all()
+          .filter((ix) => ix.unique === 1)
+          .map((ix) => db.prepare(`PRAGMA index_info(${ix.name})`).all().map((ci) => ci.name).sort());
+        const want = ["seq", "session_id", "workspace"].sort();
+        if (!uniqCols.some((cols) => JSON.stringify(cols) === JSON.stringify(want))) throw new Error("iip1 schema verify failed: evidence UNIQUE(workspace,session_id,seq) missing");
+      }
+      // evidence_alias：单一直接 origin（P1-FIX-1③）+ 多 origin 异常记录保守拒绝
+      requirePk("evidence_alias", ["alias_identity"]);
+      if (!uniqueIndexCols("evidence_alias", "alias_identity") && pkCols("evidence_alias").length !== 1) throw new Error("iip1 schema verify failed: evidence_alias single-origin constraint missing");
+      {
+        const multi = db.prepare("SELECT alias_identity, count(*) n FROM evidence_alias GROUP BY alias_identity HAVING n > 1").all();
+        if (multi.length > 0) throw new Error(`iip1 schema verify failed: evidence_alias multi-origin records present (${multi.length} aliases)`);
+      }
+      // snapshots / manifests / pending_invalidations 主键
+      requirePk("evidence_snapshots", ["snapshot_id"]);
+      requirePk("trusted_manifests", ["job_id", "epoch"]);
+      requirePk("pending_invalidations", ["id"]);
+      // 必要非空（已冻结关键约束）
+      requireNotNull("evidence", ["workspace", "session_id", "content_hash", "revoked", "registered_at"]);
+      requireNotNull("evidence_alias", ["origin_identity", "kind", "registered_via"]);
+      requireNotNull("evidence_snapshots", ["scope", "entries", "snapshot_hash"]);
+      requireNotNull("trusted_manifests", ["snapshot_id", "scope", "entries", "manifest_hash"]);
+      requireNotNull("pending_invalidations", ["revoked_identity", "derived_identity", "kind", "ref"]);
+      // 列名检查（原有语义保持）
       for (const t of REQUIRED_TABLES) {
         for (const col of REQUIRED_COLUMNS[t]) {
           const info = db.prepare(`PRAGMA table_info(${t})`).all();
@@ -538,11 +585,11 @@ try {
         revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL,
         UNIQUE(workspace, session_id, seq))`);
       db.exec(`CREATE TABLE IF NOT EXISTS evidence_alias (
-        alias_identity TEXT NOT NULL, origin_identity TEXT NOT NULL,
+        alias_identity TEXT NOT NULL PRIMARY KEY, -- P1-FIX-1③：单一直接 origin 由数据库约束保证（不引入多来源图谱）
+        origin_identity TEXT NOT NULL,
         kind TEXT NOT NULL CHECK (kind IN ('fork-seed')),
         registered_via TEXT NOT NULL CHECK (registered_via IN ('parentSession-header')),
-        registered_at TEXT NOT NULL,
-        PRIMARY KEY(alias_identity, origin_identity))`);
+        registered_at TEXT NOT NULL)`);
       db.exec(`CREATE TABLE IF NOT EXISTS evidence_snapshots (
         snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL,
         snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)`);

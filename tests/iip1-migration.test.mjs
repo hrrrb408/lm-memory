@@ -98,7 +98,7 @@ test('P1-M3 重复迁移幂等：连续三启状态一致（验收 3）', async 
   assert.equal(s3.ver, '3');
 }, { timeout: 45_000 });
 
-test('P1-M4 迁移中途异常：faultPoint exit 9 → 重启恢复完成迁移（验收 4）', async (t) => {
+test('P1-M4 半迁移进程退出及重启幂等恢复：faultPoint iip1MigrationMidStep exit 9（进程中断，非 DDL 事务回滚）→ 重启恢复完成迁移（验收 4）', async (t) => {
   const dir = temp(t, 'iip1-m4-');
   seedV2Baseline(dir);
   const r1 = await spawnOnce(dir, { LM_FAULT: 'iip1MigrationMidStep' });
@@ -132,3 +132,68 @@ test('P1-M5 不一致 schema fail-closed：v3 标记但缺表 → 启动 exit 1�
   assert.equal(code, 1, 'v3 标记缺表 → fail-closed exit 1（FIX-2 同款，不静默自愈重升级）');
   assert.ok(auditLog(dir).includes('ledger_init_failed_startup_aborted'), '启动中止审计在场');
 }, { timeout: 45_000 });
+
+// ---------- P1-FIX-2 收口反例（外审 §三：迁移权威约束校验） ----------
+test('P1-M6 malformed schema fail-closed：v3 标记+五表列齐但无主键/唯一约束 → 启动 exit 1，不登记迁移完成（验收 5 深化）', async (t) => {
+  const dir = temp(t, 'iip1-m6-');
+  // 构造「v3 标记 + 五表列齐全但权威约束缺失」的 malformed 库（外审反例形态：无主键及唯一约束）
+  const d = new DatabaseSync(dbPath(dir));
+  d.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+  d.exec(`CREATE TABLE evidence (identity TEXT, workspace TEXT, session_id TEXT, seq INTEGER, content_hash TEXT, revoked INTEGER, revoked_at TEXT, registered_at TEXT)`);
+  d.exec(`CREATE TABLE evidence_alias (alias_identity TEXT, origin_identity TEXT, kind TEXT, registered_via TEXT, registered_at TEXT)`);
+  d.exec(`CREATE TABLE evidence_snapshots (snapshot_id TEXT, scope TEXT, entries TEXT, snapshot_hash TEXT, created_at TEXT)`);
+  d.exec(`CREATE TABLE trusted_manifests (job_id TEXT, epoch INTEGER, snapshot_id TEXT, scope TEXT, entries TEXT, manifest_hash TEXT, created_at TEXT)`);
+  d.exec(`CREATE TABLE pending_invalidations (id INTEGER, revoked_identity TEXT, derived_identity TEXT, kind TEXT, ref TEXT, created_at TEXT)`);
+  d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+  d.close();
+  const code = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir }, stdio: ['pipe', 'pipe', 'inherit'] });
+    child.on('exit', (code) => resolve(code));
+  });
+  assert.equal(code, 1, '列齐但权威约束缺失 → fail-closed exit 1（不静默自愈、不登记迁移完成）');
+  const after = schemaState(dir);
+  assert.equal(after.ver, '3', '版本标记不被篡改');
+  // 结构不被静默重写（列形态保持原样 = 未自愈即拒绝）
+  const chk = new DatabaseSync(dbPath(dir), { readOnly: true });
+  const pk = chk.prepare("PRAGMA table_info(evidence)").all().filter((c) => c.pk > 0).map((c) => c.name);
+  chk.close();
+  assert.deepEqual(pk, [], 'malformed 结构保持原样（约束缺失不被静默修复——fail-closed 语义）');
+  assert.ok(auditLog(dir).includes('ledger_init_failed_startup_aborted'), '启动中止审计在场');
+}, { timeout: 45_000 });
+
+test('P1-M6b 合法结构正向对照：v3 完整约束库启动 exit 0（与 malformed 精确区分）', async (t) => {
+  const dir = temp(t, 'iip1-m6b-');
+  const r1 = await spawnOnce(dir); // 正常 v3
+  assert.equal(r1.code, 0);
+  const r2 = await spawnOnce(dir); // v3 幂等快路径（含权威约束校验）仍通过
+  assert.equal(r2.code, 0);
+  assert.equal(schemaState(dir).ver, '3');
+}, { timeout: 45_000 });
+
+test('P1-M7 alias 多 origin 异常记录库 fail-closed：v3 标记 + 旧形态 alias 表两条同 alias origin → 启动 exit 1（P1-FIX-1④ 保守拒绝）', async (t) => {
+  const dir = temp(t, 'iip1-m7-');
+  // 手工构造「约束生效前的历史形态」：v3 标记 + 旧复合 PK alias 表 + 同 alias 两条 origin（外审反例形态——
+  // 新 DDL 单列 PK 下该形态无法经正常路径产生，故以构造库表达「已是 v3 的异常结构」）
+  const d = new DatabaseSync(dbPath(dir));
+  d.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+  d.exec(`CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq))`);
+  d.exec(`CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL, origin_identity TEXT NOT NULL, kind TEXT NOT NULL, registered_via TEXT NOT NULL, registered_at TEXT NOT NULL, PRIMARY KEY(alias_identity, origin_identity))`);
+  d.exec("CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)");
+  d.exec("CREATE TABLE trusted_manifests (job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch))");
+  d.exec("CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, created_at TEXT NOT NULL)");
+  d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
+  const t0 = new Date().toISOString();
+  for (const [sid, seq] of [['A', 1], ['B', 1], ['C', 1]]) d.prepare("INSERT INTO evidence (identity, workspace, session_id, seq, content_hash, revoked, revoked_at, registered_at) VALUES (?,?,?,?,?,0,NULL,?)").run(`id-${sid}`, '/ws', sid, seq, 'h', t0);
+  d.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)").run('id-C', 'id-A', 'fork-seed', 'parentSession-header', t0);
+  d.prepare("INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)").run('id-C', 'id-B', 'fork-seed', 'parentSession-header', t0);
+  d.close();
+  const code = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir }, stdio: ['pipe', 'pipe', 'inherit'] });
+    child.on('exit', (code) => resolve(code));
+  });
+  assert.equal(code, 1, '异常多 origin 记录（已是 v3 的异常结构）→ 权威约束校验 fail-closed exit 1（保守拒绝，不静默）');
+  // 说明：旧形态复合 PK 先被单源约束校验拦截（primary key 校验失败 throw）——multi-origin 行级检测（GROUP BY HAVING）
+  // 为约束缺失形态的纵深防御；两者均为 fail-closed，exit 1 + 启动中止审计为统一外显证据。
+  assert.ok(auditLog(dir).includes('ledger_init_failed_startup_aborted'), '启动中止审计在场（异常结构保守拒绝统一外显）');
+  assert.ok(auditLog(dir).match(/evidence_alias/), '校验失败定位到 evidence_alias（错误消息在场）');
+}, { timeout: 60_000 });
