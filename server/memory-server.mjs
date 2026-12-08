@@ -1096,7 +1096,12 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
         return { ok: false, reason: "supersedes_conflict" };
       }
     }
-    if (source === "auto-extract" && db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return {ok:false, reason:"suppressed"}; } // P0-02：终态处置事务化（标记+COMMIT，不 ROLLBACK 后补写）
+    // MC-1B.1-i（外审令批准：手工精确写入防复活）：suppression 检查**去除来源限定**——forget/correct/adopt/
+    // 历史未知四类抑制记录统一视为「内容曾被移出有效集」的防复活约束（不区分是否用户主动遗忘——保守方向，
+    // 不做强解释）。所有来源（auto-extract/agent 手工/batch）命中即终态拒绝——fail-closed：Agent 传入任何
+    // 声明均不解除约束（工具 schema 无 relearn 参数——R6 静态判定）；普通未抑制内容写入完全不受影响。
+    // 事务内检查（BEGIN IMMEDIATE 内）覆盖竞态：forget 与手工写入由单写者排队串行化，无检查-提交间隙。
+    if (db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(contentHash(c))) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); audit("commit_rejected", { reason: "suppressed", source, suppressedHashPrefix: contentHash(c).slice(0, 8) }); return { ok: false, reason: "suppressed" }; } // P0-02：终态处置事务化（标记+COMMIT，不 ROLLBACK 后补写）
     if (supersedesId && validityOf(supersedesId)) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec('COMMIT'); return { ok: false, reason: 'dated_requires_explicit_update' }; } // P0-02：同上
     // Exact text first (indexed), then the same atomic claim in other punctuation or
     // width. Both lookups are kind-scoped: the same sentence stored as a fact and as
@@ -1441,6 +1446,7 @@ server.registerTool("memory_remember", {
       try { commitFlush(); } catch (e) { console.error("[memory] heal flush on EXISTS:", e.message); }
       return ok(`EXISTS: 已有相同记忆 id=${r.id}，未重复写入。`);
     }
+    if (r.reason === "suppressed") return ok(`RELEARN_REQUIRED: 该内容此前已被遗忘（撤销约束有效）。重新学习需要可信授权通道（当前未开放）；本次请求已记录（relearn_requested），不解除遗忘约束。`);
     return ok("ERROR: 内容过短（≥3 字符）。");
   }
   await commitEmbed(r.id, content.trim());
