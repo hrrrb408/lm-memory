@@ -11,7 +11,8 @@ import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
 import { confirmedOutcomes, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
 import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, policyWriteFailureActive, readSettings, REMOTE_PATHS, resolveRemotePolicy, revocationUnconfirmedActive, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
-import { filterTextsForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）
+import { filterTextsForLLM, filterEvidenceForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）+ II-P2 身份化条目过滤
+import { encodeEvidenceIdentity, evidenceContentHash } from "../../server/evidence-foundation.mjs"; // II-P2 P2-G1：身份编码与原文哈希单一事实源（纯函数，无 db 依赖）
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -63,6 +64,36 @@ function extractSessionModel(session) {
     return last && last.provider && last.model ? { provider: last.provider, model: last.model } : null;
   } catch { return null; }
 }
+// II-P2 P2-G1：身份化采集——每条产出 {identity, seq, rawText, rawHash, inputText, inputHash, workspace}。
+// seq 取宿主事件信封（G1 实证稳定锚）；rawText=截断/归一化前原文；inputText=date 前缀组装形态（实际模型输入）；
+// identity 按 E-1R 生产编码由 capture 端计算（输入仅来自宿主事件信封，Agent 不可自报——Server 端复算校验）。
+// ownEvents 继承前缀排除 + source.kind==='user' 注入排除保持（不扩大采集范围）。
+function extractUserEvidence(session, localConfirmations = false, workspace = "") {
+  let events;
+  try { events = session.ownEvents(); } catch (e) { log(`ownEvents failed: ${e.message}`); return null; }
+  const items = [];
+  for (const e of events) {
+    if (e?.type !== "user/message") continue;
+    if (e?.data?.source?.kind !== "user") continue; // 排除 runtime-context / time-context 等注入
+    if (typeof e.seq !== "number") continue; // 无宿主 seq 锚的内容不采集（未知来源不获得自动学习资格）
+    const text = (e.data.content || []).filter((c) => c?.type === "text").map((c) => c.text).join(" ").trim();
+    if (text.length >= 2 && !(localConfirmations && isOutcomeConfirmation(text))) {
+      const stamp = e.time ?? e.timestamp ?? e.ts ?? e.data?.timestamp;
+      const d = stamp == null ? null : new Date(stamp);
+      const date = d && !isNaN(d) ? d.toLocaleDateString("sv") : "unknown";
+      const rawText = text;
+      const inputText = `[message_date=${date}] ${text}`;
+      const rawHash = evidenceContentHash(rawText);
+      const inputHash = evidenceContentHash(inputText);
+      const identity = encodeEvidenceIdentity(workspace, session.id, e.seq);
+      items.push({ identity, seq: e.seq, rawText, rawHash, inputText, inputHash, workspace });
+    }
+  }
+  return items;
+}
+// 兼容形态：从身份化条目导出 texts（会话摘要 rec 与 dispatchExtraction 既有消费继续可用）
+function evidenceTexts(items) { return (items ?? []).map((it) => it.inputText); }
+
 function extractUserTexts(session, localConfirmations = false) {
   let events;
   try { events = session.ownEvents(); } catch (e) { log(`ownEvents failed: ${e.message}`); return null; }
@@ -314,7 +345,7 @@ function initializeStartup(ctx, config) {
   }).catch((error) => log(`viewer ensure error: ${error?.message ?? error}`));
 }
 
-function dispatchExtraction(session, texts, config, dir) {
+function dispatchExtraction(session, texts, config, dir, evidenceInputs = null) {
   try {
     // v0.15 allowRemote 开关；M0-A 默认拒绝翻转（ADR-0001）：唯一判定见 settings.mjs resolveRemotePolicy ——
     // allowRemote !== true 一律拦截（settings 缺失/损坏/degraded 的旧版隐式允许不再继承）；extract===false 语义保留。
@@ -338,6 +369,7 @@ function dispatchExtraction(session, texts, config, dir) {
       date: new Date().toLocaleDateString("sv"),
       cwd: session.header?.cwd ?? "",
       texts,
+      evidenceInputs: Array.isArray(evidenceInputs) && evidenceInputs.length ? evidenceInputs : undefined, // II-P2 P2-G1：身份化输入清单（无 seq 锚的旧采集形态缺省=旧协议任务，不经证据门）
       llm: typeof config?.llm === "object" ? config.llm : {}, // {model, baseURL, apiKeyEnv} 显式配置优先
       sessionModel: extractSessionModel(session) || undefined, // 会话真实模型（request/header），未显式配置时跟随
     }), { mode: 0o600 }); // M0-A (R2-5)：job 含用户原文，落盘即 0600（与 settings.json 同级）
@@ -364,11 +396,17 @@ function capture(session, config, store = legacyCapture) {
         store.confirmed.add(outcome.eid);
       }
     }
-    const rawTexts = extractUserTexts(session, config?.projectMemory === true && config.confirmedOutcomes === true);
-    if (!rawTexts || !session?.id) return;
+    const cwd0 = session.header?.cwd ?? session.meta?.cwd ?? "";
+    const evidenceItems = extractUserEvidence(session, config?.projectMemory === true && config.confirmedOutcomes === true, cwd0);
+    if (!evidenceItems || !session?.id) return;
+    const rawTexts = evidenceTexts(evidenceItems);
     // v0.15 外发前防线：脱敏/剔除发生在任何落盘（会话卡首末句、提炼 job）之前——
     // 修复外审实锤「原始文本先写 job/pending，SECRET 检查来不及」。
-    const { texts, dropped, redacted } = filterTextsForLLM(rawTexts, (op, d) => log(`${op} ${JSON.stringify(d)}`));
+    // II-P2 P2-G2：身份化条目过滤（同源语义）——optout 条目整条剔除（不进模型输入），secret 条目占位替换+inputHash 重算（rawHash 原文绑定不变）。
+    const filtered = filterEvidenceForLLM(evidenceItems, (op, d) => log(`${op} ${JSON.stringify(d)}`), (t) => evidenceContentHash(t));
+    const { dropped, redacted } = filtered;
+    const evidenceInputs = filtered.entries.map(({ identity, seq, rawHash, inputHash, inputText, workspace }) => ({ identity, seq, rawHash, inputHash, inputText, workspace })); // inputText 随任务传递（P2-G3：Server 剔除后重写 texts 与 manifest 同源）
+    const texts = evidenceTexts(filtered.entries);
     if (dropped || redacted) log(`filtered before persist: ${dropped} dropped, ${redacted} redacted`);
     if (!texts.length) return;
     const hash = textHash(texts);
@@ -389,7 +427,7 @@ function capture(session, config, store = legacyCapture) {
     };
     fs.mkdirSync(store.dir, { recursive: true });
     appendQueue(store.pending, rec);
-    if (dispatchExtraction(session, texts, config, store.dir)) markCaptured(store, session.id, hash);
+    if (dispatchExtraction(session, texts, config, store.dir, evidenceInputs)) markCaptured(store, session.id, hash);
     log(`captured ${session.id} (${texts.length} user msgs)`);
   } catch (e) {
     log(`capture error: ${e?.message ?? e}`);

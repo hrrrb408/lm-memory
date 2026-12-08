@@ -27,6 +27,28 @@ export const OPTOUT_RE = /(别记|不要记|不用记|无需记|勿记|跳过记
  * - 命中 SECRET_PATTERNS 的消息整条替换为占位符（保留条数与位置，不保留内容）
  * @returns {{texts: string[], dropped: number, redacted: number}}
  */
+/** II-P2 P2-G2：身份化证据条目的外发过滤（与 filterTextsForLLM 同源语义——单一事实源）。
+ *  entries: [{identity, seq, rawHash, workspace, inputText, inputHash?}]（capture 端产出，rawHash=原文绑定）。
+ *  optout 命中 → 整条剔除（证据不进模型输入，审计）；checkSecret 命中 → inputText 替换为占位并重算 inputHash
+ *  （rawHash 保持原文绑定不变——脱敏只改模型输入形态）。返回 { entries, dropped, redacted }。 */
+export function filterEvidenceForLLM(entries, onEvent = () => {}, inputHashOf = null) {
+  const out = [];
+  let dropped = 0, redacted = 0;
+  for (const e of Array.isArray(entries) ? entries : []) {
+    const t = e.inputText;
+    if (OPTOUT_RE.test(t)) { dropped++; onEvent("llm_input_optout_dropped", { identity: String(e.identity).slice(0, 12), len: String(t).length }); continue; }
+    if (checkSecret(t)) {
+      redacted++;
+      const redactedText = "[本条含疑似凭据，已脱敏]";
+      out.push(inputHashOf ? { ...e, inputText: redactedText, inputHash: inputHashOf(redactedText) } : { ...e, inputText: redactedText });
+      onEvent("llm_input_redacted", { identity: String(e.identity).slice(0, 12), len: String(t).length });
+      continue;
+    }
+    out.push(e);
+  }
+  return { entries: out, dropped, redacted };
+}
+
 export function filterTextsForLLM(texts, onEvent = () => {}) {
   const out = [];
   let dropped = 0, redacted = 0;

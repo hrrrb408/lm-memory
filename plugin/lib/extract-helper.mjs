@@ -13,6 +13,7 @@ import { appendQueue } from "../../server/file-lock.mjs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { checkSecret, filterTextsForLLM } from "../../server/guards.mjs";
 
 const jobPath = process.argv[2];
@@ -24,6 +25,33 @@ const CANDIDATES = path.join(MEM_DIR, "pending-memories.jsonl");
 const audit = (op, data = {}) => {
   try { fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), op, by: "extract-helper", ...data }) + "\n"); } catch {}
 };
+
+// ---------- II-P2 P2-G3 消费端校验（新协议任务：inputSnapshot 在场） ----------
+// 校验三件事：①接收输入字节哈希=快照声明（inputsHash）②manifest 行在场且 hash 一致（LM_MEMORY_DIR 只读连接）
+// ③快照清单无失效（currentEffectiveRevoked 派发侧已拦，此处防御性复核）。任一不符 → exit 3（job 保留），不静默回退。
+if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
+  const calc = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}`, "utf8").digest("hex");
+  if (calc !== job.inputSnapshot.inputsHash) {
+    audit("helper_input_rejected", { sessionId: job.sessionId, reason: "inputs_hash_mismatch", declared: String(job.inputSnapshot.inputsHash).slice(0, 12), computed: calc.slice(0, 12) });
+    console.error(`[extract] ${job.sessionId}: 接收输入字节与快照声明不一致（tamper 或损坏），拒绝提炼（job 保留）`);
+    process.exit(3);
+  }
+  try {
+    const rdb = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
+    const jobKey = Buffer.from(JSON.stringify([String(job.sessionId), String(job.rev)])).toString("base64url"); // encodeJobKey 同构（结构化任务键单一事实源形态）
+    const man = rdb.prepare("SELECT manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch=?").get(jobKey, Number(job.inputSnapshot.epoch ?? -1));
+    rdb.close();
+    if (!man || man.manifest_hash !== job.inputSnapshot.manifestHash) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_missing_or_mismatch" });
+      console.error(`[extract] ${job.sessionId}: 权威 manifest 缺失或不匹配，拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
+  } catch (e) {
+    audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_check_failed", error: String(e.message || e).slice(0, 80) });
+    process.exit(3);
+  }
+  audit("helper_input_consumed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot.inputsHash).slice(0, 16), snapshotId: String(job.inputSnapshot.snapshotId).slice(0, 12), texts: (job.texts || []).length }); // 模型替身/真实链路共用的接收字节记录
+}
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
 // M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）

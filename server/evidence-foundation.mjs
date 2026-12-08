@@ -32,7 +32,11 @@ function normalizeEntries(entries) {
     .map((e) => {
       if (typeof e !== "object" || e === null || typeof e.identity !== "string" || typeof e.content_hash !== "string")
         throw new Error("manifest entry must be {identity, content_hash} strings");
-      return { identity: e.identity, content_hash: e.content_hash };
+      // II-P2 P2-G3 扩展：可选 input_hash（模型输入哈希，与 content_hash=原文绑定成对关联）——
+      // 参与规范编码（哈希覆盖）；II-P1 形态（无 input_hash）保持兼容。
+      const out = { identity: e.identity, content_hash: e.content_hash };
+      if (typeof e.input_hash === "string") out.input_hash = e.input_hash;
+      return out;
     })
     .sort((a, b) => (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0));
 }
