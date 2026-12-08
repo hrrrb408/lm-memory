@@ -18,7 +18,7 @@ const origPrepare = DatabaseSync.prototype.prepare;
 let barrierFired = false;
 let failFired = false;
 const LEDGER_POLL = "SELECT lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?";
-const SUMMARY_INVALIDATE = "UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND status='active' AND kind='episode'";
+const SUMMARY_INVALIDATE = "UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND status IN ('active','dormant') AND kind='episode'"; // FIX-MC1A-3 后生产文本（active∪dormant 覆盖）
 DatabaseSync.prototype.prepare = function (sql) {
   const stmt = origPrepare.call(this, sql);
   if (this.__lmBarrier) return stmt;

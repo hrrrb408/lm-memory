@@ -137,7 +137,11 @@ test('FIX-MC1A-3 同源休眠摘要失效：dormant 摘要同步失效 + Wake �
   assert.equal(dormantSum?.status, 'deleted', `F3：dormant 摘要同步失效（实际 ${JSON.stringify(dormantSum)}）`);
   assert.equal(otherSum?.status, 'active', `F3：其它未撤销任务对照不误伤（实际 ${JSON.stringify(otherSum)}）`);
   const wakeText = rpcText(await a.rpc.call('memory_pin', { id: deadSumId, action: 'wake' }));
-  assert.match(wakeText, /ERROR/, `F3：Wake 不得复活已失效摘要（${wakeText.slice(0, 60)}）`);
+  assert.match(wakeText, /SKIP|ERROR/, `F3：Wake 不得复活已失效摘要（${wakeText.slice(0, 60)}）`); // 快速路径 SKIP（deleted 非 dormant）/吸收态 ERROR——行为面均未复活
+  const d3 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const afterWake = d3.prepare("SELECT status FROM memories WHERE id=?").get(deadSumId);
+  d3.close();
+  assert.equal(afterWake?.status, 'deleted', `F3：Wake 后行态保持 deleted（实际 ${JSON.stringify(afterWake)}）——零复活的行为级判定`);
 }, { timeout: 60_000 });
 
 // T10 补验：真实 ledgerClaim 后 forget + 撤销任务派发拒绝
@@ -154,14 +158,18 @@ test('T10 真实 claim 后 forget：撤销任务派发被入口拒绝（dispatch
   await a.rpc.call('memory_recall', { query: 'T10 真实派发触发' });
   const d0 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const claimed = d0.prepare("SELECT status, lease_epoch FROM extract_jobs WHERE session_id='s-t10'").get();
-  const claimedEvt = d0.prepare("SELECT COUNT(*) n FROM outbox WHERE op='extract_claimed'").get().n; // extract_claimed 是 outbox 事件（R-6 同事务），不在 log.jsonl
+  const claimedEvt = d0.prepare("SELECT COUNT(*) n FROM outbox WHERE op='extract_claimed'").get().n;
+  const claimedHot = fs.existsSync(path.join(dir, 'changes.jsonl')) ? fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').includes('extract_claimed') : false; // flushOutbox 投递后清空 outbox——热流文件 changes.jsonl 为投递终点
   d0.close();
   assert.equal(claimed?.status, 'running', `T10：真实 ledgerClaim 发生（实际 ${JSON.stringify(claimed)}）`);
-  assert.ok(claimedEvt >= 1, `T10：extract_claimed outbox 事件在场（${claimedEvt}）`);
+  assert.ok(claimedEvt >= 1 || claimedHot, `T10：extract_claimed 事件在场（outbox ${claimedEvt} / 热流 ${claimedHot}）`);
+  // forget 该任务先前产出的记忆行（seed——helper 无 LLM 配置不产出，行由 fixture 直接 seed；语义=forget 任务既有产物 → 来源撤销）
   const d1 = new DatabaseSync(path.join(dir, 'memory.db'));
-  const memRow = d1.prepare("SELECT id FROM memories WHERE content LIKE 'T10%'").get();
+  const memInfo = d1.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'fact', 'T10 既有记忆（任务先前产物）', 'auto,session:s-t10', 'auto-extract', 'active', ?, ?)").run(REV, new Date().toISOString());
+  const memId = Number(memInfo.lastInsertRowid);
+  d1.prepare("INSERT INTO provenance (memory_id, session_id, revision, evidence) VALUES (?, 's-t10', ?, ?)").run(memId, REV, JSON.stringify([{ message_index: 1, text: 'x' }]));
   d1.close();
-  if (memRow) await a.rpc.call('memory_forget', { id: memRow.id, reason: 'T10 遗忘' });
+  await a.rpc.call('memory_forget', { id: memId, reason: 'T10 遗忘' });
   fs.appendFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-t10', rev: REV, jobFile: 's-t10.json' }) + '\n');
   await a.rpc.call('memory_recall', { query: 'T10 撤销后派发触发' });
   assert.ok(auditLog(dir).includes('dispatch_source_revoked_skipped'), 'T10：撤销任务派发入口拒绝审计在场');
