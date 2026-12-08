@@ -549,11 +549,14 @@ function revokeSourceTaskInTx(fresh, reason, op) { // MC-1A：撤销登记+同�
   //   ①行 source='auto-extract'（server 自动提炼，非 Agent 自填来源）
   //   ②唯一且无歧义 session 标签（恰一个且=撤销源 sid——多标签不猜测归属）
   //   ③created_at 与任务 revision 精确匹配
-  //   ④相应账本在撤销登记前已验证在场（revokeSourceTaskInTx 上游 derived/trusted 判定承载）
+  //   ④**本分支自身账本存在检查**（最终收口微调：上游仅 derived 验证账本——trusted 只验 provenance 不验账本；
+  //     外审反例：可信 provenance 在场、对应账本不存在 → histCand 仍失效无 provenance 摘要。补账本检查后
+  //     账本缺失时兼容分支不工作，可信 provenance 正常撤销与 provenance JOIN 主路径摘要失效保持不变）
   //   ⑤状态 active/dormant（可召回集）
   //   ⑥**已有 provenance 的记录不进本分支**（NOT EXISTS——provenance 权威优先，冲突 provenance 不误伤）
   // 不恢复无条件标签匹配；不新增表；不提前实施 MC-1B lineage。
-  const histCand = db.prepare("SELECT m.id, m.tags FROM memories m WHERE m.source='auto-extract' AND m.kind='episode' AND m.tags LIKE 'summary,%' AND m.status IN ('active','dormant') AND NOT EXISTS (SELECT 1 FROM provenance p WHERE p.memory_id=m.id) AND instr(','||m.tags||',', ',session:'||?||',')>0 AND m.created_at=?").all(rsid, rrev);
+  const ledgerPresent = db.prepare("SELECT 1 FROM extract_jobs WHERE session_id=? AND revision=?").get(rsid, rrev); // 微调1：兼容分支自身验证账本在场（trusted 路径上游未验证）
+  const histCand = ledgerPresent ? db.prepare("SELECT m.id, m.tags FROM memories m WHERE m.source='auto-extract' AND m.kind='episode' AND m.tags LIKE 'summary,%' AND m.status IN ('active','dormant') AND NOT EXISTS (SELECT 1 FROM provenance p WHERE p.memory_id=m.id) AND instr(','||m.tags||',', ',session:'||?||',')>0 AND m.created_at=?").all(rsid, rrev) : [];
   for (const h of histCand) {
     const tags = [...String(h.tags).matchAll(/(?:^|,)session:([^,]+)/g)].map((m) => m[1]);
     if (tags.length === 1 && tags[0] === rsid) staleSum.push(h); // 唯一且无歧义（恰一个标签且=撤销源）——多标签不猜测

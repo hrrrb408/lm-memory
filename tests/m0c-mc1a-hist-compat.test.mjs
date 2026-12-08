@@ -67,7 +67,7 @@ test('H1-H4 历史摘要兼容：合法历史 active/dormant 摘要失效 + 冲�
     d.close(); return Number(info.lastInsertRowid); })();
   // 冲突 provenance 独立摘要：provenance=indep（真实来源），tags 误导指向 legacy，active → 不得被兼容分支误伤（断言3）
   const sumConflict = (() => { const d = new DatabaseSync(path.join(dir, 'memory.db'));
-    const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'H 冲突provenance独立摘要', 'summary,session:legacy', 'auto-extract', 'active', ?, ?)").run('2026-12-07T01:00:00.000Z', new Date().toISOString());
+    const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'H 冲突provenance独立摘要', 'summary,session:legacy', 'auto-extract', 'active', ?, ?)").run(R5, new Date().toISOString()); // 同 created_at=R5：确保命中兼容分支候选集再被 NOT EXISTS 排除（外审：增强测试证明力）
     d.prepare("INSERT INTO provenance (memory_id, session_id, revision, evidence) VALUES (?, 'indep', '2026-12-07T01:00:00.000Z', ?)").run(Number(info.lastInsertRowid), JSON.stringify([{ message_index: 1, text: 'x' }]));
     d.close(); return Number(info.lastInsertRowid); })();
   // 来源不明确的历史摘要：多 session 标签（legacy+indep）、无 provenance → 不得猜测归属（断言4）
@@ -120,8 +120,39 @@ test('H1-H4 历史摘要兼容：合法历史 active/dormant 摘要失效 + 冲�
   d.close();
 }, { timeout: 90_000 });
 
-// U5 延伸：失效后实际召回（memory_list/recall）不得返回已失效历史摘要
-test('H-U5 scope=all 与 dormant 召回不返回已失效历史摘要（真实入口）', async (t) => {
+// H6 · 微调 1（外审 §二.1）反例：可信 provenance 在场但**对应账本不存在**——历史兼容分支不得失效摘要
+// （原注释声称上游 derived/trusted 均验证账本，实际只有 derived 验证；trusted+账本缺失时 histCand 仍删摘要）。
+test('H6 账本条件微调：可信 provenance 在场但账本不存在 → 兼容分支不得失效无 provenance 摘要', async (t) => {
+  const dir = temp(t, 'lm-mc1aH6-');
+  const a = await spawnServer(t, dir);
+  const R3 = '2026-12-07T00:00:00.000Z';
+  // 注意：**不 seed** 任何 (src/r3) 账本行——外审反例「可信 provenance 存在、对应账本不存在」
+  const id = (() => { const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'fact', 'H6 可信provenance但账本缺失的行', 'auto', 'auto-extract', 'active', ?, ?)").run(R3, new Date().toISOString());
+    d.prepare("INSERT INTO provenance (memory_id, session_id, revision, evidence) VALUES (?, 'src', ?, ?)").run(Number(info.lastInsertRowid), R3, JSON.stringify([{ message_index: 1, text: 'x' }]));
+    d.close(); return Number(info.lastInsertRowid); })(); // tags 无 session 标签（不触发标签回退歧义）；provenance=src/r3 trusted
+  // 无 provenance 的历史摘要（dormant）——兼容分支目标（错误失效形态）
+  const sumH = (() => { const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'H6 无provenance历史摘要', 'summary,session:src', 'auto-extract', 'dormant', ?, ?)").run(R3, new Date().toISOString());
+    d.close(); return Number(info.lastInsertRowid); })();
+  const fm = await a.rpc.call('memory_forget', { id, reason: 'H6 账本缺失撤销' });
+  const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const revS = d.prepare("SELECT value FROM meta WHERE key=?").get(`revocation:${jobKeyB64('src', R3)}`);
+  const sumRow = d.prepare('SELECT status FROM memories WHERE id=?').get(sumH);
+  const jobRow = d.prepare("SELECT status FROM extract_jobs WHERE session_id='src'").get();
+  d.close();
+  // trusted 撤销登记保持（provenance 权威——外审：可信 provenance 正常撤销保持不变）
+  assert.ok(revS, 'H6：可信 provenance 正常撤销登记保持不变');
+  // 微调后：兼容分支自身账本检查——账本不存在 → 无 provenance 摘要不被失效
+  assert.equal(sumRow?.status, 'dormant', `H6：账本不存在时兼容分支不得失效摘要（实际 ${JSON.stringify(sumRow)}）`);
+  // 账本行仍不在场（不凭空创建）
+  assert.ok(!jobRow, `H6：账本行不被凭空创建（实际 ${JSON.stringify(jobRow)}）`);
+}, { timeout: 60_000 });
+
+// H-U5 修正（外审令 §二.2）：memory_list 实际固定查询 active、不支持 scope——旧版双 PASS 不能证明
+// dormant/all 召回防线。改用真实 memory_recall(scope=all / scope=dormant)：RPC 成功 + 撤销摘要不返回 +
+// 未撤销正向对照正常命中（证明召回面本身活着，防线是真实的）。
+test('H-U5 修正：真实 memory_recall scope=all/dormant 零失效摘要 + 未撤销正向对照正常命中', async (t) => {
   const dir = temp(t, 'lm-mc1aH5-');
   const a = await spawnServer(t, dir);
   const R5 = '2026-12-07T00:00:00.000Z';
@@ -132,11 +163,20 @@ test('H-U5 scope=all 与 dormant 召回不返回已失效历史摘要（真实�
   const sumId = (() => { const d = new DatabaseSync(path.join(dir, 'memory.db'));
     const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'episode', 'H5 同任务休眠摘要（将失效）', 'summary,session:legacy', 'auto-extract', 'dormant', ?, ?)").run(R5, new Date().toISOString());
     d.close(); return Number(info.lastInsertRowid); })();
+  // 未撤销正向对照（active，独立内容）：证明 recall 通路本身健康、防线非空转
+  const ctrlId = (() => { const d = new DatabaseSync(path.join(dir, 'memory.db'));
+    const info = d.prepare("INSERT INTO memories (version, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'fact', 'H5 未撤销正向对照内容唯一标识词', 'auto,session:legacy-ctrl', 'auto-extract', 'active', ?, ?)").run(new Date().toISOString(), new Date().toISOString());
+    d.close(); return Number(info.lastInsertRowid); })();
   await a.rpc.call('memory_forget', { id: factId, reason: 'H5 遗忘' });
-  const listText = rpcText(await a.rpc.call('memory_list', { scope: 'all', limit: 50 }));
-  assert.ok(!listText.includes('H5 同任务休眠摘要'), 'H-U5：scope=all 召回不含已失效摘要');
-  const dormText = rpcText(await a.rpc.call('memory_list', { scope: 'dormant', limit: 50 }));
-  assert.ok(!dormText.includes('H5 同任务休眠摘要'), 'H-U5：dormant 馆不含已失效摘要');
-  const recallText = rpcText(await a.rpc.call('memory_recall', { query: 'H5 同任务休眠摘要' }));
-  assert.ok(!recallText.includes('H5 同任务休眠摘要'), 'H-U5：recall 不返回已失效摘要');
+  // scope=all：RPC 成功 + 撤销摘要不返回 + 正向对照命中
+  const allMsg = await a.rpc.call('memory_recall', { query: 'H5', scope: 'all', limit: 20 });
+  const allText = rpcText(allMsg);
+  assert.ok(!allMsg.__timeout && allMsg.result, `H-U5：scope=all RPC 成功`);
+  assert.ok(!allText.includes('H5 同任务休眠摘要'), `H-U5：scope=all 不返回已失效摘要`);
+  assert.ok(allText.includes('H5 未撤销正向对照'), `H-U5：scope=all 未撤销正向对照正常命中（证明召回面存活）`);
+  // scope=dormant：RPC 成功 + 撤销摘要不返回
+  const dormMsg = await a.rpc.call('memory_recall', { query: 'H5', scope: 'dormant', limit: 20 });
+  const dormText = rpcText(dormMsg);
+  assert.ok(!dormMsg.__timeout && dormMsg.result, `H-U5：scope=dormant RPC 成功`);
+  assert.ok(!dormText.includes('H5 同任务休眠摘要'), `H-U5：scope=dormant 不返回已失效摘要`);
 }, { timeout: 60_000 });
