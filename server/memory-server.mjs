@@ -543,6 +543,21 @@ function revokeSourceTaskInTx(fresh, reason, op) { // MC-1A：撤销登记+同�
   // + tags 指向 src 被错杀）。无 provenance 的摘要不被失效（保守能力边界——条件写入缺失形态）。
   // 覆盖 status IN ('active','dormant')（可召回集一致——FIX-MC1A-3）。
   const staleSum = db.prepare("SELECT m.id FROM memories m JOIN provenance p ON p.memory_id=m.id WHERE p.session_id=? AND p.revision=? AND m.kind='episode' AND m.tags LIKE 'summary,%' AND m.status IN ('active','dormant')").all(rsid, rrev);
+  // MC-1A 历史摘要兼容最终收口（外审收口令 §三）：无 provenance 历史摘要的**受控兼容分支**——
+  // 任务判定保留历史兼容（derived），摘要匹配也须一致（外审反例：任务 failed 但 invalidatedSummaries=0、
+  // 摘要仍 active/dormant——两规则不一致）。受控条件（全满足才失效）：
+  //   ①行 source='auto-extract'（server 自动提炼，非 Agent 自填来源）
+  //   ②唯一且无歧义 session 标签（恰一个且=撤销源 sid——多标签不猜测归属）
+  //   ③created_at 与任务 revision 精确匹配
+  //   ④相应账本在撤销登记前已验证在场（revokeSourceTaskInTx 上游 derived/trusted 判定承载）
+  //   ⑤状态 active/dormant（可召回集）
+  //   ⑥**已有 provenance 的记录不进本分支**（NOT EXISTS——provenance 权威优先，冲突 provenance 不误伤）
+  // 不恢复无条件标签匹配；不新增表；不提前实施 MC-1B lineage。
+  const histCand = db.prepare("SELECT m.id, m.tags FROM memories m WHERE m.source='auto-extract' AND m.kind='episode' AND m.tags LIKE 'summary,%' AND m.status IN ('active','dormant') AND NOT EXISTS (SELECT 1 FROM provenance p WHERE p.memory_id=m.id) AND instr(','||m.tags||',', ',session:'||?||',')>0 AND m.created_at=?").all(rsid, rrev);
+  for (const h of histCand) {
+    const tags = [...String(h.tags).matchAll(/(?:^|,)session:([^,]+)/g)].map((m) => m[1]);
+    if (tags.length === 1 && tags[0] === rsid) staleSum.push(h); // 唯一且无歧义（恰一个标签且=撤销源）——多标签不猜测
+  }
   for (const s of staleSum) db.prepare("UPDATE memories SET status='deleted', updated_at=? WHERE id=? AND status IN ('active','dormant') AND kind='episode'").run(now(), s.id);
   return { registered: true, sessionId: rsid, revision: rrev, sourceOp: op, confidence, invalidatedSummaries: staleSum.length, taskFailed };
 }
