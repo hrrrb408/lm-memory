@@ -158,8 +158,8 @@ console.log("== 14. config.memoryDir 影响全部路径（v0.16.3：PENDING/MARK
     id: "sess-path",
     header: { cwd: "/tmp" },
     ownEvents: () => [
-      { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "路径测试一" }] } },
-      { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "路径测试二" }] } },
+      { type: "user/message", seq: 0, data: { source: { kind: "user" }, content: [{ type: "text", text: "路径测试一" }] } },
+      { type: "user/message", seq: 1, data: { source: { kind: "user" }, content: [{ type: "text", text: "路径测试二" }] } },
     ],
   };
   handlers["session/created"][0](fakeSession); // 注册会话对象（handlers 存的是数组）

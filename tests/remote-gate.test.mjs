@@ -100,7 +100,7 @@ function fakeSession(id, texts) {
     id,
     header: { cwd: '/tmp/remote-gate' },
     ownEvents: () => texts.map((text, i) => ({
-      type: 'user/message', time: `2026-11-30T0${i}:10:00Z`,
+      type: 'user/message', seq: i, time: `2026-11-30T0${i}:10:00Z`,
       data: { source: { kind: 'user' }, content: [{ type: 'text', text }] },
     })),
   };

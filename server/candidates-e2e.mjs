@@ -124,9 +124,14 @@ await call("memory_recall", { query: "半截" });
 t("坏行保留待重试", fs.existsSync(path.join(MEM_DIR, "pending-memories.jsonl")) && fs.readFileSync(path.join(MEM_DIR, "pending-memories.jsonl"), "utf8").includes("半截"));
 t("坏行未入库", rows("SELECT 1 FROM memories WHERE content LIKE '%半截%'").length === 0);
 
-// helper 已无独立写库权：静态检查
+// helper 已无独立写库权：静态检查——II-P2 语义精确化：允许只读校验连接（DatabaseSync + readOnly: true，
+// P2-G3 消费端 manifest 一致性校验），仍禁止任何写语句与可写连接（INSERT INTO/UPDATE/DELETE FROM/非 readOnly 开库）。
 const helper = fs.readFileSync(fileURLToPath(new URL("../plugin/lib/extract-helper.mjs", import.meta.url)), "utf8");
-t("helper 已无独立写库权（无 DatabaseSync/INSERT INTO）", !helper.includes("DatabaseSync") && !/INSERT INTO/.test(helper));
+const hasWriteSql = /INSERT INTO|DELETE FROM|UPDATE\s+\S+\s+SET/.test(helper);
+// 每个 new DatabaseSync 开括号段内必须声明 readOnly: true（只读校验连接允许，可写开库拒绝）
+// 开库调用在 helper 中均为单行——逐行检查：含 new DatabaseSync 的行必须声明 readOnly: true
+const hasWritableDb = helper.split("\n").some((line) => line.includes("new DatabaseSync") && !/readOnly\s*:\s*true/.test(line));
+t("helper 已无独立写库权（禁写语句与可写开库；readOnly 只读校验连接允许）", !hasWriteSql && !hasWritableDb);
 
 // 故障注入②：helper 候选入队失败 → 保留 job + 非零退出（复核实锤旧版 job 被删 + exit 0，重试依据消失）
 const http = await import("node:http");
