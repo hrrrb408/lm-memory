@@ -1018,9 +1018,11 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 覆盖「遗忘前启动、遗忘后返回」全窗口：checkJobFence 只见账本行态，撤销权威独立于行态
     //（同撤销来源不得经新 epoch / 行态恢复获得学习资格）。fencedReject 零持久化 + 终态标记防重放。
     if (jobFence && db.prepare("SELECT 1 FROM meta WHERE key=?").get(sourceRevocationKey(String(jobFence.sessionId), String(jobFence.revision)))) {
-      // MC-1A（IB-M0C-8 事务内最终提交边界）：终态出口惯例（P0-02 同型）——标 cand:eid 防重放 + COMMIT + 审计 + {ok:false}；
-      // 被撤销来源候选永久拒绝（该任务任何 epoch/文本形态均不再有学习资格——重学走新任务/新 revision）
-      if (dedupeKey) markDedupe(dedupeKey, jobFence);
+      // FIX-MC1A-1（外审反例闭合）：撤销分支**零持久化**——v0 原实现在此 markDedupe(dedupeKey, jobFence)，
+      // 会把已存在其它任务的 cand:<eid> 处置标记 value 覆盖为被撤销任务 jobKey（fencing 绕过的全局处置副作用）；
+      // 且被撤销来源候选的新增 cand:eid 亦为零副作用契约违反。被撤销任务已终态（failed/source-revoked）——
+      // 候选永久拒绝并消费（terminal），拒绝依据 = revocation 权威（独立于 cand:eid 存续，同 eid 重放幂等拒绝），
+      // 无需处置标记完成 done 结算。不修改已结案 M0-B 执行权威（checkJobFence 语义原样）。
       db.exec("COMMIT");
       audit("candidate_source_revoked", { source, sessionId: jobFence.sessionId, revision: jobFence.revision });
       return { ok: false, reason: "source_revoked" };
