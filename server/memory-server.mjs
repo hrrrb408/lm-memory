@@ -652,6 +652,22 @@ try {
       // 历史零回填（冻结 14.14 继承）：II-P2 隔离候选无记忆行；II-P2 前历史 provenance 不猜测 Evidence ID。
       // 依赖边仅由 II-P3 事务内复检通过的提交原子写入（回填=伪造，不做）。
       audit("iip3_migration_no_backfill", {});
+      // III-A（启动令 §五/§六）：撤销→派生记忆失效锚登记（DB 层触发器——与任何撤销入口兼容：
+      // UPDATE evidence.revoked 0→1 时，deps 含该来源的派生记忆逐个登记 pending_invalidations
+      // （ref=memory:<id>，kind 复用 manifest-entry 不改 CHECK 约束）。只登记不清理——读侧失效
+      // 与消费归 III-B；历史 provenance 零回填（trigger 仅对新撤销动作生效）。历史来源不丢失、
+      // 内容变化不得解除原来源撤销约束（外审 §五）。
+      db.exec(`CREATE TRIGGER IF NOT EXISTS evidence_revoked_dep_anchor
+        AFTER UPDATE OF revoked ON evidence
+        WHEN NEW.revoked = 1 AND OLD.revoked = 0
+        BEGIN
+          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
+          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          FROM memory_evidence_deps d
+          WHERE d.evidence_identity = NEW.identity
+            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
+        END;`);
+      audit("iip3_migration_dep_anchor_trigger", {});
       { // protocol 列验证（补列成功性——B.1 权威锚在 v4 库必须在场）
         const infoEj4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
         if (!infoEj4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
@@ -1296,7 +1312,7 @@ function fencedReject(metaKey, jobFence, reason, detail = {}) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const fence = checkJobFence(jobFence);
-    if (!fence.ok) { db.exec("COMMIT"); audit(reason, detail); return false; } // 零持久化（旧代次/身份不符）
+    if (!fence.ok) { db.exec("COMMIT"); audit(reason, { ...detail, disposition: fence.disposition, curEpoch: fence.curEpoch ?? null }); return false; } // 零持久化（旧代次/身份不符）——audit 带 disposition（可观测性：detail-only 曾掩盖真实 fence 原因）
     if (metaKey) markDedupe(metaKey, jobFence);
     db.exec("COMMIT");
     audit(reason, detail);
@@ -1687,7 +1703,7 @@ function ingestCandidates() {
       const quote = String(rec.evidenceQuote ?? "").trim();
       const supported = quote.length >= 3 && Array.isArray(rec.evidence) && rec.evidence.some(e=>String(e.text ?? "").includes(quote));
       if (!old || old.kind !== rec.kind || old.source !== "auto-extract" || !old.tags.split(",").includes(`session:${sid}`) || !(rec.capturedAt > old.created_at) || !supported) {
-        fencedReject(metaKey, { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch }, "candidate_update_rejected", { eid: rec.eid, sessionId: sid, reason: "invalid-revision-or-evidence" }); return true; // BBR-2：统一 fenced 入口（事务内复检）
+        fencedReject(metaKey, { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch }, "candidate_update_rejected", { eid: rec.eid, sessionId: sid, reason: "invalid-revision-or-evidence", cond: { supersedesId: rec.supersedesId, supersedes_id: rec.supersedes_id ?? null, old_exists: !!old, kind_match: !!old && old.kind === rec.kind, source_ok: !!old && old.source === "auto-extract", tag_ok: !!old && old.tags.split(",").includes(`session:${sid}`), rev_ok: !!old && rec.capturedAt > old.created_at, supported, quote_len: quote.length, evidence_arr: Array.isArray(rec.evidence) } }); return true; // BBR-2：统一 fenced 入口（事务内复检）——逐条件 detail（可观测性）
       }
       supersedesId = old.id;
     }
@@ -2156,6 +2172,17 @@ server.registerTool("memory_correct", {
       db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(newIdNum,effective_from ?? prior.starts);
     }
     // v0.15.2 复核实锤：correct 内容提交却事件为零——事件必须与内容同事务
+    // III-A（外审启动令 §五）：correct 接棒 = 原记忆的派生（用户人工修正）——**继承权威依赖边与
+    // provenance 追溯列**：原来源撤销后派生结果不再具备自动提供资格（内容变化不得解除原来源撤销约束）；
+    // 不覆盖/不改动原行依赖边（历史来源不丢失——旧行 superseded 保留可查）。派生继承 ≠ 新学习资格
+    //（MC-1B.2 可信重学授权继续关闭）。
+    const oldDepsIIIa = db.prepare("SELECT evidence_identity, job_id, epoch, manifest_hash FROM memory_evidence_deps WHERE memory_id=?").all(id);
+    for (const d of oldDepsIIIa) {
+      db.prepare("INSERT OR REPLACE INTO memory_evidence_deps (memory_id, evidence_identity, job_id, epoch, manifest_hash, registered_at) VALUES (?,?,?,?,?,?)")
+        .run(newIdNum, d.evidence_identity, d.job_id, d.epoch, d.manifest_hash, now());
+    }
+    const oldProvIIIa = db.prepare("SELECT session_id, revision, evidence FROM provenance WHERE memory_id=?").get(id);
+    if (oldProvIIIa) db.prepare("INSERT OR IGNORE INTO provenance (memory_id, session_id, revision, evidence) VALUES (?,?,?,?)").run(newIdNum, oldProvIIIa.session_id, oldProvIIIa.revision, oldProvIIIa.evidence);
     outboxInsert("correct", { old_id: id, new_id: newIdNum, version: row.version + 1, kind: row.kind, content: clip200(content), reason: reason.slice(0, 80) });
     db.exec("COMMIT");
   } catch (e) {

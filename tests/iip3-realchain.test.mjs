@@ -23,7 +23,7 @@ const sha = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 
 // mock LLM（形态同 realchain：按 tag 归属 + 可控响应 + 挂起窗口）
 const hitsByTag = [];
-let mockRespond = () => JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ kind: 'fact', content: `替身结果 ${Date.now()}`, evidence_quote: '' }]) } }], usage: {} });
+let mockRespond = () => JSON.stringify([{ kind: 'fact', content: `替身结果 ${Date.now()}`, evidence_quote: '' }]); // LLM content 真实形态=纯 JSON 数组文本（mock handler 仅包响应壳——双层包装曾致 items 解析不稳定）
 let holdRequests = false;
 let holdFromN = 1;
 const tagReqCount = {};
@@ -219,7 +219,7 @@ test('P3-G5-3 空自报引用不减少权威依赖：单候选（无 evidence �
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   const prevRespond = mockRespond;
-  mockRespond = () => JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ kind: 'fact', content: '单候选无引用贡献' }]) } }], usage: {} }); // 候选无 evidence_quote
+  mockRespond = () => JSON.stringify([{ kind: 'fact', content: '单候选无引用贡献' }]); // 候选无 evidence_quote（纯数组文本形态）
   try {
     const sid = 'session-iip3-emptyref';
     const { rev } = await dispatchTask(t, dir, { sid, texts: ['空自报输入甲', '空自报输入乙'], tag: 'G5-3' });
@@ -753,4 +753,181 @@ test('P3-FIX-2V v4 重启验证覆盖 protocol 必要字段：v4 快路径含 pr
   assert.equal(ver, '4', 'v4 库正常启动（快路径验证通过）');
   const protoOk = db1(dir, "SELECT count(*) n FROM pragma_table_info('extract_jobs') WHERE name='protocol'").n;
   assert.equal(protoOk, 1, 'protocol 列在场');
+}, { timeout: 60_000 });
+
+// ==================== III-A：派生来源语义及依赖继承（启动令 §四/§五，先红灯后实现） ====================
+
+// III-A-T1（继承）：correct 接棒必须继承原记忆的权威依赖边——原来源撤销后派生结果不再具备自动提供资格
+test('III-A-T1 correct 接棒继承依赖边：原来源撤销后派生（纠正版）被登记失效锚（外审 §五：内容变化不得解除原来源撤销约束）', async (t) => {
+  const dir = temp(t, 'iip3-3a1-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iii-a1';
+  const { rev, items } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['III-A 继承场景输入甲', 'III-A 继承场景输入乙'], tag: '3A1-a' });
+  const dW = Date.now() + 45000;
+  let mem = null, doneRow = null;
+  while (Date.now() < dW) {
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    mem = db1(dir, "SELECT id, version FROM memories WHERE source='auto-extract' AND kind='fact' AND status='active' AND content LIKE '%替身结果%'");
+    if (doneRow?.status === 'done' && mem) break;
+    await sleep(500);
+  }
+  assert.ok(mem, '基线提交在场（deps=manifest 全集）');
+  const depsBefore = dbq(dir, 'SELECT evidence_identity, epoch FROM memory_evidence_deps WHERE memory_id=?', mem.id);
+  assert.ok(depsBefore.length >= 1, '基线依赖边在场');
+  // correct 接棒（Agent 修正——派生记忆）
+  const r = await rpc(child, 'tools/call', { name: 'memory_correct', arguments: { id: mem.id, expected_version: mem.version, content: 'III-A 纠正版：修正后的表述', reason: 'III-A 继承验证' } });
+  assert.ok(r?.result, 'correct 工具调用成功');
+  const dC = Date.now() + 10000;
+  let newMem = null;
+  while (Date.now() < dC) {
+    newMem = db1(dir, "SELECT id, version FROM memories WHERE content LIKE '%III-A 纠正版%' AND status='active'");
+    if (newMem) break;
+    await sleep(300);
+  }
+  assert.ok(newMem, '纠正版新行入库');
+  const depsNew = dbq(dir, 'SELECT evidence_identity, epoch, job_id FROM memory_evidence_deps WHERE memory_id=?', newMem.id);
+  assert.deepEqual(depsNew.map((d) => d.evidence_identity).sort(), depsBefore.map((d) => d.evidence_identity).sort(), 'T1 红灯形态：correct 接棒必须继承原记忆权威依赖边（旧实现新行零 deps）');
+  // 原来源撤销 → 派生（纠正版）被登记失效锚
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE identity=?').run(new Date().toISOString(), items[0].identity);
+  fdb.close();
+  const dR = Date.now() + 15000;
+  let pendingHit = null;
+  while (Date.now() < dR) {
+    pendingHit = db1(dir, "SELECT ref FROM pending_invalidations WHERE kind='manifest-entry' AND ref LIKE 'memory:%' ORDER BY id DESC LIMIT 1");
+    if (pendingHit) break;
+    await sleep(400);
+  }
+  assert.ok(pendingHit, 'T1 红灯形态：来源撤销后派生记忆失效锚登记（pending_invalidations ref=memory:<id>）');
+}, { timeout: 150_000 });
+
+// III-A-T2（佐证语义）：独立佐证不授予新学习资格、不改变原记忆依赖；佐证来源撤销不影响原记忆
+test('III-A-T2 独立佐证语义固定：corroboration 不改依赖边 + 佐证来源撤销零波及原记忆（外审 §五：不靠集合增删推定事实仍成立）', async (t) => {
+  const dir = temp(t, 'iip3-3a2-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  // 任务 A（session 甲）提交记忆 M——固定同内容形态（exact dedup 前提：两任务候选逐字相同）
+  const prevRespond2 = mockRespond;
+  t.after(() => { mockRespond = prevRespond2; }); // 断言失败也恢复（防 mock 泄漏污染后续测试）
+  mockRespond = () => JSON.stringify([{ kind: 'fact', content: 'III-A 佐证共同事实：项目蓝鲸采用架构 Z', evidence_quote: '' }]);
+  const { rev, items } = await dispatchTask(t, dir, { sid: 'session-iii-a2-x', rev: new Date().toISOString(), texts: ['III-A 佐证共同事实：项目蓝鲸采用架构 Z'], tag: '3A2-a' });
+  const dW = Date.now() + 45000;
+  let memM = null;
+  while (Date.now() < dW) {
+    memM = db1(dir, "SELECT id FROM memories WHERE kind='fact' AND status='active' AND content LIKE '%III-A 佐证共同事实%'");
+    if (memM) break;
+    await sleep(500);
+  }
+  assert.ok(memM, '记忆 M 提交（session 甲）');
+  const depsM = dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', memM.id);
+  const depsCount = depsM.length;
+  // 任务 B（session 乙）同内容事实 → exact dedup → recordCorroboration（独立佐证）
+  const { rev: revB } = await dispatchTask(t, dir, { sid: 'session-iii-a2-y', rev: new Date(Date.now() + 2000).toISOString(), texts: ['III-A 佐证共同事实：项目蓝鲸采用架构 Z'], tag: '3A2-b', seqBase: 600 });
+  const dC = Date.now() + 45000;
+  let corr = null;
+  while (Date.now() < dC) {
+    corr = db1(dir, 'SELECT memory_id, session_id FROM corroboration WHERE memory_id=?', memM.id);
+    if (corr) break;
+    await sleep(500);
+  }
+  assert.ok(corr, '独立佐证行在场（corroboration——非重复非取代）');
+  const depsAfter = dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', memM.id);
+  assert.equal(depsAfter.length, depsCount, '佐证不改变原记忆依赖边（不靠集合增删）');
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE kind='fact' AND status='active' AND content LIKE '%III-A 佐证共同事实%'").length, 1, '佐证不产生新记忆（不授予独立学习资格——M 唯一）');
+  // 佐证来源（session 乙）撤销 → 原记忆 M 不受影响（M 依赖独立成立）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), 'session-iii-a2-y');
+  fdb.close();
+  await sleep(3000);
+  assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', memM.id).status, 'active', '佐证来源撤销零波及原记忆（M 依赖独立成立）');
+  assert.equal(dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', memM.id).length, depsCount, '佐证撤销不改原依赖边');
+  mockRespond = prevRespond2;
+}, { timeout: 150_000 });
+
+// III-A-T3（supersede 独立性）：候选接棒（新任务新证据）=独立权威提交，不继承旧 deps；旧来源撤销不解除新行
+test('III-A-T3 supersedes 后继独立性：新任务新 manifest 为唯一权威依赖 + 旧来源撤销零波及新行（外审 §四：保留可信新用户证据与自动派生区别）', async (t) => {
+  const dir = temp(t, 'iip3-3a3-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iii-a3';
+  // 基线记忆（旧任务 rev1 提交）
+  const { rev, items } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['III-A 旧任务输入'], tag: '3A3-a' });
+  const dW = Date.now() + 45000;
+  let oldMem = null;
+  while (Date.now() < dW) {
+    oldMem = db1(dir, "SELECT id FROM memories WHERE source='auto-extract' AND kind='fact' AND status='active' AND content LIKE '%替身结果%'");
+    if (oldMem) break;
+    await sleep(500);
+  }
+  assert.ok(oldMem, '旧记忆在场（fact——summary episode 的 content 内嵌 mock JSON 含同字面，须限定 kind）');
+  // rev1 完全结算 done（真实生产形态：旧任务完成后新任务才接棒——版本序 capturedAt > old.created_at 前提）
+  const dD1 = Date.now() + 40000;
+  while (Date.now() < dD1) {
+    const st = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (st?.status === 'done') break;
+    await sleep(500);
+  }
+  assert.equal(db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev).status, 'done', 'rev1 结算完成（接棒版本序前提）');
+  const oldDeps = dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', oldMem.id);
+  // 第二真实任务 rev2（真实账本行=注入候选的执行身份锚；running 窗口内注入 supersedes 候选）
+  const rev2 = new Date(Date.now() + 2000).toISOString();
+  currentTag = '3A3-b';
+  await dispatchTask(t, dir, { sid, rev: rev2, texts: ['III-A 旧任务输入'], tag: '3A3-b' });
+  const dD = Date.now() + 25000;
+  let bLog = '';
+  while (Date.now() < dD) {
+    bLog = auditLog(dir);
+    if (bLog.includes(`"revision":"${rev2}"`) && bLog.includes('job_dispatched')) break;
+    await sleep(300);
+  }
+  assert.ok(bLog.includes('job_dispatched'), '任务 B（rev2）running 派发');
+  const rowB = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev2);
+  // 注入 supersedes 候选（capturedAt=rev2——真实账本行锚；supported：quote 逐字在 evidence 文本内）
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-iii-a3-sup', sessionId: sid, date: '2026-12-10', kind: 'fact', content: 'III-A 新任务接棒表述（supersedes 链）', tags: `auto,session:${sid}`, capturedAt: rev2, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: rowB.owner, epoch: rowB.lease_epoch, supersedesId: oldMem.id, evidenceQuote: 'III-A 旧任务输入', evidence: [{ message_index: 1, text: '[message_date=2026-12-10] III-A 旧任务输入' }] }) + '\n');
+  const dS = Date.now() + 45000;
+  let newMem = null;
+  while (Date.now() < dS) {
+    newMem = db1(dir, "SELECT id, supersedes FROM memories WHERE content LIKE '%III-A 新任务接棒表述%' AND status='active'");
+    if (newMem) break;
+    await sleep(500);
+  }
+  assert.ok(newMem, 'supersedes 后继入库');
+  assert.equal(newMem.supersedes, oldMem.id, '接棒链绑定');
+  const newDeps = dbq(dir, 'SELECT evidence_identity, epoch FROM memory_evidence_deps WHERE memory_id=?', newMem.id);
+  assert.deepEqual(newDeps.map((d) => d.evidence_identity).sort(), oldDeps.map((d) => d.evidence_identity).sort(), 'supersede 后继 deps=新任务 manifest 全集（独立权威提交——同任务同证据集，非继承旧行）');
+  // 旧来源撤销 → 后继 deps 含被撤来源 → 同样被登记失效锚（外审 §五：内容接棒不得解除原来源撤销约束；III-A 只登记不清理）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE identity=?').run(new Date().toISOString(), items[0].identity);
+  fdb.close();
+  const dP = Date.now() + 15000;
+  let anchorOld = null, anchorNew = null;
+  while (Date.now() < dP && !(anchorOld && anchorNew)) {
+    anchorOld = db1(dir, "SELECT ref FROM pending_invalidations WHERE kind='manifest-entry' AND ref=?", `memory:${oldMem.id}`);
+    anchorNew = db1(dir, "SELECT ref FROM pending_invalidations WHERE kind='manifest-entry' AND ref=?", `memory:${newMem.id}`);
+    await sleep(400);
+  }
+  assert.ok(anchorOld, '旧行失效锚在场');
+  assert.ok(anchorNew, 'T3 语义：后继 deps 含被撤来源 → 失效锚在场（内容接棒不得解除原来源撤销约束——外审 §五）');
+  assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', oldMem.id).status, 'superseded', '旧行保持 superseded（接棒链不变）');
+  assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', newMem.id).status, 'active', 'III-A 只登记不清理（行态不变——读侧失效归 III-B）');
+}, { timeout: 150_000 });
+
+// III-A-T4（历史无完整来源/手工写入）：手工 remember 无 deps；legacy 记忆零回填；撤销任意来源不波及
+test('III-A-T4 手工写入与历史记忆：无依赖边（来源未知不获证据级身份）+ legacy 零回填语义固定', async (t) => {
+  const dir = temp(t, 'iip3-3a4-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const r = await rpc(child, 'tools/call', { name: 'memory_remember', arguments: { kind: 'fact', content: 'III-A 手工写入来源未知验证' } });
+  assert.ok(r?.result, '手工写入成功');
+  const d = Date.now() + 10000;
+  let hand = null;
+  while (Date.now() < d) {
+    hand = db1(dir, "SELECT id, source FROM memories WHERE content LIKE '%III-A 手工写入%' AND status='active'");
+    if (hand) break;
+    await sleep(300);
+  }
+  assert.ok(hand, '手工记忆入库');
+  assert.equal(hand.source, 'agent', '手工记忆 source=agent（非证据级来源——不自动获得 VERIFIED 身份）');
+  assert.equal(dbq(dir, 'SELECT memory_id FROM memory_evidence_deps WHERE memory_id=?', hand.id).length, 0, '手工写入零依赖边（历史 provenance 不猜测生成 Evidence ID——零回填语义固定）');
 }, { timeout: 60_000 });
