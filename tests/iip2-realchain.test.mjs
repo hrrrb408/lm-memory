@@ -520,6 +520,37 @@ test('P2-F3-11 新协议无历史上下文 + 旧协议保持原行为（外审�
   assert.equal(doneRow?.status, 'done', '旧协议账本正常结算（原行为）');
 }, { timeout: 180_000 });
 
+// ---------- 断言 A：旧协议 previousMemories 实际模型消费（prompt 注入恢复） ----------
+test('P2-F3-12 旧协议 prompt 注入已有主张与 supersedes 纠正提示 + ii-p2 完全禁用（外审微调 A：替身实际请求体断言）', async (t) => {
+  const dir = temp(t, 'iip2-rc12-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-prompt';
+  // seed 指定历史上下文（可被纠正的既有主张——supersedes 链路输入）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const ts = new Date().toISOString();
+  fdb.prepare("INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at) VALUES ('fact', '用户当前定居在城市春晖市', ?, 'auto-extract', 'active', ?, ?)").run(`auto,session:${sid}`, ts, ts);
+  fdb.close();
+  // 场景1：旧协议——实际模型请求体必须包含指定历史上下文与纠正提示（外审 A：不检查实际模型消费=未验收）
+  await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['我搬去城市临江市了'], legacy: true, tag: 'F3-12a' });
+  const dA = Date.now() + 30000;
+  let hitA = null;
+  while (Date.now() < dA && !(hitA = hitsByTag.filter((h) => h.tag === 'F3-12a' && h.seq === 1).pop())) await sleep(300);
+  assert.ok(hitA, '旧协议替身首请求到达');
+  assert.ok(hitA.body.includes('已有主张'), '旧协议请求体注入「已有主张」段（supersedes 纠正提示恢复）');
+  assert.ok(hitA.body.includes('supersedes_id') && hitA.body.includes('evidence_quote'), '旧协议请求体含 supersedes_id/evidence_quote 纠正输出提示');
+  assert.ok(hitA.body.includes('用户当前定居在城市春晖市'), '旧协议请求体包含指定历史上下文（seed 主张逐字在场）');
+  // 场景2：ii-p2 新协议——请求体不得包含指定历史上下文，也不得有「已有主张」段（完全禁用）
+  const rev2 = new Date(Date.now() + 2000).toISOString();
+  await dispatchTask(t, dir, { sid, rev: rev2, texts: ['新协议输入不涉及历史'], tag: 'F3-12b' });
+  const dB = Date.now() + 30000;
+  let hitB = null;
+  while (Date.now() < dB && !(hitB = hitsByTag.filter((h) => h.tag === 'F3-12b' && h.seq === 1).pop())) await sleep(300);
+  assert.ok(hitB, '新协议替身首请求到达');
+  assert.ok(!hitB.body.includes('已有主张'), 'ii-p2 请求体无「已有主张」段（完全禁用）');
+  assert.ok(!hitB.body.includes('用户当前定居在城市春晖市'), 'ii-p2 请求体不含指定历史上下文');
+}, { timeout: 120_000 });
+
 // ---------- 断言 B.3：真实执行权威变化（接管行态）后的请求拒绝 ----------
 test('P2-F3-13 真实执行权威变化后原代次后续实际请求被拒（外审微调 B：M0-B 接管验证，非 M0-A 授权撤销）', async (t) => {
   const dir = temp(t, 'iip2-rc13-');
