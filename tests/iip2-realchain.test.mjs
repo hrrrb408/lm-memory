@@ -25,14 +25,17 @@ const sha = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 const hitsByTag = [];
 let mockRespond = () => JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ kind: 'fact', content: `替身结果 ${Date.now()}`, evidence_quote: '' }]) } }], usage: {} });
 let holdRequests = false;
+let holdFromN = 1; // F3-13：从第 N 个请求起挂起（1=全部挂起；2=首请求放行、后续挂起）
+const tagReqCount = {};
 const heldResponses = [];
 const releaseHeld = () => { for (const res of heldResponses.splice(0)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content: mockRespond() } }], usage: {} })); } };
 const mock = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
-    hitsByTag.push({ tag: currentTag, body });
-    if (holdRequests) { heldResponses.push(res); return; } // 挂起：请求已到达（计入 hits）但不响应
+    const n = (tagReqCount[currentTag] = (tagReqCount[currentTag] ?? 0) + 1);
+    hitsByTag.push({ tag: currentTag, body, seq: n });
+    if (holdRequests && n >= holdFromN) { heldResponses.push(res); return; } // 挂起：请求已到达（计入 hits）但不响应
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: mockRespond() } }], usage: {} }));
   });
@@ -510,3 +513,140 @@ test('P2-F3-11 新协议无历史上下文 + 旧协议保持原行为（外审�
   const doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev2);
   assert.equal(doneRow?.status, 'done', '旧协议账本正常结算（原行为）');
 }, { timeout: 180_000 });
+
+// ---------- 断言 A：旧协议 previousMemories 实际模型消费（prompt 注入恢复） ----------
+test('P2-F3-12 旧协议 prompt 注入已有主张与 supersedes 纠正提示 + ii-p2 完全禁用（外审微调 A：替身实际请求体断言）', async (t) => {
+  const dir = temp(t, 'iip2-rc12-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-prompt';
+  // seed 指定历史上下文（可被纠正的既有主张——supersedes 链路输入）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const ts = new Date().toISOString();
+  fdb.prepare("INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at) VALUES ('fact', '用户当前定居在城市春晖市', ?, 'auto-extract', 'active', ?, ?)").run(`auto,session:${sid}`, ts, ts);
+  fdb.close();
+  // 场景1：旧协议——实际模型请求体必须包含指定历史上下文与纠正提示（外审 A：不检查实际模型消费=未验收）
+  await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['我搬去城市临江市了'], legacy: true, tag: 'F3-12a' });
+  const dA = Date.now() + 30000;
+  let hitA = null;
+  while (Date.now() < dA && !(hitA = hitsByTag.filter((h) => h.tag === 'F3-12a' && h.seq === 1).pop())) await sleep(300);
+  assert.ok(hitA, '旧协议替身首请求到达');
+  assert.ok(hitA.body.includes('已有主张'), '旧协议请求体注入「已有主张」段（supersedes 纠正提示恢复）');
+  assert.ok(hitA.body.includes('supersedes_id') && hitA.body.includes('evidence_quote'), '旧协议请求体含 supersedes_id/evidence_quote 纠正输出提示');
+  assert.ok(hitA.body.includes('用户当前定居在城市春晖市'), '旧协议请求体包含指定历史上下文（seed 主张逐字在场）');
+  // 场景2：ii-p2 新协议——请求体不得包含指定历史上下文，也不得有「已有主张」段（完全禁用）
+  const rev2 = new Date(Date.now() + 2000).toISOString();
+  await dispatchTask(t, dir, { sid, rev: rev2, texts: ['新协议输入不涉及历史'], tag: 'F3-12b' });
+  const dB = Date.now() + 30000;
+  let hitB = null;
+  while (Date.now() < dB && !(hitB = hitsByTag.filter((h) => h.tag === 'F3-12b' && h.seq === 1).pop())) await sleep(300);
+  assert.ok(hitB, '新协议替身首请求到达');
+  assert.ok(!hitB.body.includes('已有主张'), 'ii-p2 请求体无「已有主张」段（完全禁用）');
+  assert.ok(!hitB.body.includes('用户当前定居在城市春晖市'), 'ii-p2 请求体不含指定历史上下文');
+}, { timeout: 120_000 });
+
+// ---------- 断言 B.3：真实执行权威变化（接管行态）后的请求拒绝 ----------
+test('P2-F3-13 真实执行权威变化后原代次后续实际请求被拒（外审微调 B：M0-B 接管验证，非 M0-A 授权撤销）', async (t) => {
+  const dir = temp(t, 'iip2-rc13-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-takeover';
+  const prevRespond = mockRespond;
+  mockRespond = () => '[]'; // facts 零候选（合法）——越过候选发布层，直测 summary 请求前的执行权威复检
+  try {
+    holdRequests = true; holdFromN = 1; // facts 请求挂起——接管发生在窗口内，summary 请求尚未发出
+    await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['接管窗口输入'], tag: 'F3-13' });
+    const d0 = Date.now() + 30000;
+    while (Date.now() < d0 && !(hitsByTag.filter((h) => h.tag === 'F3-13').length >= 1)) await sleep(300);
+    assert.ok(hitsByTag.filter((h) => h.tag === 'F3-13').length >= 1, 'facts 请求已挂起（接管窗口就绪）');
+    // 窗口内真实执行权威变化：BCR-4 接管完成后的账本行态（新 owner + epoch 2 + 有效租约——加速等价形态，同 F3-6 认可口径）
+    const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+    fdb.prepare("UPDATE extract_jobs SET owner='srv-takeover-f313', lease_epoch=2, lease_until='2027-01-01T00:00:00.000Z' WHERE session_id=?").run(sid);
+    fdb.close();
+    holdRequests = false;
+    releaseHeld(); // 原代次 helper 处理 facts 响应（零候选）→ summary 请求前 authorityRecheck 执行身份复检
+    let lost = null;
+    const d1 = Date.now() + 30000;
+    while (Date.now() < d1) {
+      const hit = auditLog(dir).split('\n').filter((l) => l.includes('extract_lease_lost_before_request')).pop();
+      if (hit) { lost = JSON.parse(hit); break; }
+      await sleep(400);
+    }
+    assert.ok(lost, '执行权威变化后请求拒绝审计在场（extract_lease_lost_before_request）');
+    assert.match(String(lost.stage ?? ''), /llm-attempt/, '拒绝发生在后续实际请求前');
+    assert.equal(lost.epoch, 1, '被拒身份=原代次 epoch 1');
+    await sleep(6000); // 迟到窗口收敛
+    const after = hitsByTag.filter((h) => h.tag === 'F3-13').length;
+    assert.equal(after, 1, '接管后原代次 summary 请求未发出（请求前被拒，零新增外发）');
+  } finally { mockRespond = prevRespond; holdRequests = false; holdFromN = 1; delete tagReqCount['F3-13']; }
+}, { timeout: 120_000 });
+
+// ---------- 断言 B.2：manifest epoch 与可信 JOB_EPOCH 一致（跨代次 manifest 伪装拒绝） ----------
+test('P2-F3-14 manifest epoch 与可信 JOB_EPOCH 不一致拒绝（外审微调 B：跨代次 manifest 自洽伪装不得放行）', async (t) => {
+  const dir = temp(t, 'iip2-rc14-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-epoch-bind';
+  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['跨代次伪装输入'], tag: 'F3-14' });
+  // 等原代次任务终态（回执/结算完成，账本行态稳定）
+  const dW = Date.now() + 30000;
+  let row = null;
+  while (Date.now() < dW) {
+    row = db1(dir, 'SELECT status, owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (row?.status === 'done' || row?.status === 'failed') break;
+    await sleep(500);
+  }
+  assert.ok(row, '原代次任务终态');
+  // 跨代次伪装构造：epoch 2 manifest 行与快照 inputSnapshot 自洽（snapshot_id/manifest_hash/entries 全抄）——
+  // 唯独 epoch 与可信 JOB_EPOCH(1) 不一致。权威收口：manifest 行自身 epoch 必须等于执行身份代次。
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const man1 = fdb.prepare('SELECT snapshot_id, manifest_hash, entries, scope FROM trusted_manifests WHERE job_id=? AND epoch=1').get(encodeJobKey(sid, rev));
+  fdb.prepare('INSERT INTO trusted_manifests (job_id, epoch, snapshot_id, scope, entries, manifest_hash, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(encodeJobKey(sid, rev), 2, man1.snapshot_id, man1.scope, man1.entries, man1.manifest_hash, new Date().toISOString());
+  // 账本行恢复为运行中形态（夹具加速等价：任务仍在跑、owner/epoch/租约对 spawn 身份完全一致）——
+  // 精确隔离「manifest epoch ↔ JOB_EPOCH 绑定」这一层防线（否则 done 行被既有 status 检查提前拦截，测不到目标层）。
+  fdb.prepare("UPDATE extract_jobs SET status='running', lease_until='2027-01-01T00:00:00.000Z' WHERE session_id=? AND revision=?").run(sid, rev);
+  fdb.close();
+  const workDir = path.join(dir, 'extraction-jobs', 'work');
+  const snapFiles = [];
+  (function walk(d) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name === 'input.json') snapFiles.push(p); } })(workDir);
+  const tampered = JSON.parse(fs.readFileSync(snapFiles[0], 'utf8'));
+  tampered.inputSnapshot.epoch = 2; // 快照自洽改绑 epoch 2（manifest_hash/snapshot_id 均与伪造行一致）
+  const snapPath = path.join(dir, 'extraction-jobs', 'tampered-epoch.json');
+  fs.writeFileSync(snapPath, JSON.stringify(tampered), { mode: 0o600 });
+  // 以账本行真实 owner 直接 spawn（通过初始 assertLease——精确隔离 epoch 绑定这层防线）
+  const code = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [HELPER, snapPath], { env: { ...process.env, LM_MEMORY_DIR: dir, LM_TEST_KEY: 'test', LM_JOB_OWNER: row.owner, LM_JOB_EPOCH: '1' }, stdio: 'ignore' });
+    ch.on('exit', (c) => resolve(c));
+  });
+  assert.equal(code, 3, 'manifest epoch(2) 与可信 JOB_EPOCH(1) 不一致 → helper 拒（exit 3）');
+  const before = hitsByTag.filter((h) => h.tag === 'F3-14').length;
+  await sleep(2000);
+  assert.equal(hitsByTag.filter((h) => h.tag === 'F3-14').length, before, '伪装任务零模型请求');
+}, { timeout: 120_000 });
+
+// ---------- 断言 B.4：缺新协议必要字段不得降级为历史旧协议 ----------
+test('P2-F3-15 权威登记在场但协议字段缺失 → 不得降级为历史旧协议（外审微调 B：fail-closed）', async (t) => {
+  const dir = temp(t, 'iip2-rc15-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-downgrade';
+  const rev = new Date().toISOString();
+  // 权威登记在场（该任务键的 trusted_manifests 行——说明实为 ii-p2 任务，协议字段缺失/被剥离）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('INSERT INTO trusted_manifests (job_id, epoch, snapshot_id, scope, entries, manifest_hash, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(encodeJobKey(sid, rev), 1, 'snap-x', 'extract', '[]', 'h-'.padEnd(64, '0'), new Date().toISOString());
+  fdb.close();
+  const before = hitsByTag.length;
+  await dispatchTask(t, dir, { sid, rev, texts: ['降级伪装输入'], legacy: true, tag: 'F3-15' }); // 无 protocol/evidenceInputs 的任务
+  const d = Date.now() + 30000;
+  let dg = null;
+  while (Date.now() < d) {
+    const hit = auditLog(dir).split('\n').filter((l) => l.includes('protocol_downgrade_rejected')).pop();
+    if (hit) { dg = JSON.parse(hit); break; }
+    await sleep(400);
+  }
+  assert.ok(dg, '降级拒绝审计在场（protocol_downgrade_rejected）');
+  await sleep(6000);
+  assert.equal(hitsByTag.filter((h) => h.tag === 'F3-15').length, 0, '降级任务零模型请求（不按历史旧协议直通）');
+}, { timeout: 120_000 });

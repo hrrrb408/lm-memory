@@ -62,6 +62,13 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
       console.error(`[extract] ${job.sessionId}: 权威 manifest 缺失或不匹配，拒绝提炼（job 保留）`);
       process.exit(3);
     }
+    // ②a 外审微调 B.2：manifest epoch 必须与可信 JOB_EPOCH 一致——跨代次自洽伪装（快照 epoch/manifest_hash
+    // 抄伪造行）不得放行：manifest 行自身 epoch 绑定执行身份代次（LM_JOB_EPOCH 由 server claim 注入为可信值）。
+    if (Number(man.epoch) !== (Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : NaN)) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_epoch_mismatch", manifestEpoch: Number(man.epoch), jobEpoch: Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : null });
+      console.error(`[extract] ${job.sessionId}: 权威 manifest epoch 与可信 JOB_EPOCH 不一致（跨代次伪装），拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
     if (man.snapshot_id !== job.inputSnapshot.snapshotId) {
       audit("helper_input_rejected", { sessionId: job.sessionId, reason: "snapshot_mismatch", declared: String(job.inputSnapshot.snapshotId).slice(0, 12), authority: String(man.snapshot_id).slice(0, 12) });
       console.error(`[extract] ${job.sessionId}: 快照身份与权威记录不一致，拒绝提炼（job 保留）`);
@@ -134,6 +141,24 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
     process.exit(3);
   }
 } // 模型替身/真实链路共用的接收字节记录（inputsHash=冻结任务输入绑定，非最终 prompt 字节哈希）
+
+// 外审微调 B.4：缺新协议必要字段不得降级为历史旧协议——任务无 protocol/inputSnapshot，但权威登记
+//（trusted_manifests）在该任务键在场 = 实为 ii-p2 协议任务（必要字段缺失/被剥离）→ fail-closed 拒绝，
+// 绝不按历史旧协议直通。复用现有权威表查询（不新建任务管理系统）。
+if (!job.inputSnapshot) {
+  let rdbDg = null;
+  try {
+    rdbDg = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
+    const jobKeyDg = encodeJobKey(String(job.sessionId), String(job.rev));
+    const gateRow = rdbDg.prepare("SELECT 1 FROM trusted_manifests WHERE job_id=? LIMIT 1").get(jobKeyDg);
+    if (gateRow) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_downgrade_rejected", jobKey: String(jobKeyDg).slice(0, 12) });
+      console.error(`[extract] ${job.sessionId}: 权威登记在场但协议字段缺失——不得降级为历史旧协议，拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
+  } catch (e) { audit("protocol_downgrade_check_error", { sessionId: job.sessionId, error: String(e.message || e).slice(0, 80) }); } // 查询异常：无法证明降级，保持旧协议既有行为（审计留痕）
+  finally { try { rdbDg?.close(); } catch {} }
+}
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
 // M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）
@@ -219,8 +244,23 @@ if (!KEY) {
 // 每次复核实时新开只读连接（不复用已关闭连接实例——"database is not open" 教训）。
 function authorityRecheck(stage) {
   if (!job.inputSnapshot) return; // 旧协议任务无输入快照（既有行为跳过——断言 E 原行为保持）
+  // 外审微调 B.3：后续实际请求前执行身份仍有效（M0-B 账本/租约权威复用，BCR-1 同一检查）——
+  // 接管（owner/epoch 变化）/租约过期/历史隔离代次不得继续外发。不新建任务管理系统。
+  try {
+    assertLease(path.join(MEM_DIR, "memory.db"), String(job.sessionId), String(job.rev), process.env.LM_JOB_OWNER ?? null, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined);
+  } catch (leaseErr) {
+    audit("extract_lease_lost_before_request", { sessionId: job.sessionId, stage, owner: String(process.env.LM_JOB_OWNER ?? "").slice(0, 12), epoch: Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : null, error: String(leaseErr.message || leaseErr).slice(0, 80) });
+    console.error(`[extract] ${job.sessionId}: 执行权威已变化（接管/租约失效），${stage} 实际发送前拒绝（job 保留）`);
+    process.exit(3);
+  }
   let rdbLive = null;
   try {
+    // 外审微调 B.2 纵深：快照自报 epoch 与可信 JOB_EPOCH 的等价性在初始消费已强制（manifest_epoch_mismatch），
+    // 此处快速断言防御内存对象中途篡改的窗口。
+    if (Number(job.inputSnapshot.epoch ?? NaN) !== (Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : NaN)) {
+      audit("extract_authority_recheck_failed", { sessionId: job.sessionId, stage, reason: "epoch_mismatch" });
+      process.exit(3);
+    }
     rdbLive = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
     const jobKey = encodeJobKey(String(job.sessionId), String(job.rev)); // 结构化任务键单一事实源（与 Server/消费校验同源）
     const man = rdbLive.prepare("SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=?").get(jobKey, Number(job.inputSnapshot.epoch ?? -1));
@@ -379,6 +419,14 @@ function pickWindow(arr, budget = 8000) {
   return {transcript:parts.join("\n"),evidence:kept.map(k=>({message_index:k.i+1,text:clipTwoEnds(arr[k.i])}))};
 }
 const {transcript,evidence} = pickWindow(texts);
+// 外审微调 A：旧协议恢复「已有主张」历史上下文及 supersedes_id/evidence_quote 纠正提示（49eb87a v0.17.0
+// 原行为——f856886 时移除是对所有协议一刀切）；ii-p2 继续完全禁用（历史来源继承由 III 批次完成后恢复）。
+// 配对保证：消费校验已强制 ii-p2⇔inputSnapshot 且降级伪装被 protocol_downgrade_rejected 拒绝——
+// 此处 !job.inputSnapshot 即真实历史旧协议。
+const supersedesRule = job.inputSnapshot
+  ? `- 若明确纠正过的事实，按最终表述提炼或直接跳过（ii-p2 任务不注入 previousMemories——历史来源继承由 III 批次完成后恢复）`
+  : `- 若明确纠正下列已有主张，输出 supersedes_id（对应旧 id）以及 evidence_quote（逐字引用本次用户纠正原文）。只是相关、历史事件或未明确变化时不要取代。
+已有主张：${JSON.stringify(job.previousMemories || [])}`;
 const prompt = `以下是用户与 AI 助手的一次会话中，用户的原始发言（按顺序编号，中间可能有省略标注）：
 
 ${transcript}
@@ -391,7 +439,7 @@ ${transcript}
 - 每条 content 一句原子主张，中文，≤120字，自包含（不知道会话上下文也能懂）
 - todo 必须含时间线索（如"明天""下周"）
 - 任何条目出现相对时间（昨天/上周/上个月等）都换算出绝对日期（以该条 message_date 为锚，unknown 时保留不确定性，不得使用采集日替代）——相对时间不锚定是时间类问题的最大失分源
-- 若明确纠正过的事实，按最终表述提炼或直接跳过（ii-p2 任务不注入 previousMemories——历史来源继承由 III 批次完成后恢复）
+${supersedesRule}
 - 最多 4 条，没有就输出空数组
 - 输出纯 JSON 数组，如 [{"kind":"preference","content":"..."}]`;
 
