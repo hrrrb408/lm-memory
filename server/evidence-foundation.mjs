@@ -36,6 +36,7 @@ function normalizeEntries(entries) {
       // 参与规范编码（哈希覆盖）；II-P1 形态（无 input_hash）保持兼容。
       const out = { identity: e.identity, content_hash: e.content_hash };
       if (typeof e.input_hash === "string") out.input_hash = e.input_hash;
+      if (Number.isSafeInteger(e.position)) out.position = e.position; // II-P2 最终收口：发言顺序位置绑定（保留原始对话时间顺序，不按 identity 重排）
       return out;
     })
     .sort((a, b) => (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0));

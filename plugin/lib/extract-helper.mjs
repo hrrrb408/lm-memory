@@ -42,7 +42,7 @@ if (job.inputSnapshot && job.protocol !== 'ii-p2') {
 }
 if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
   // ①实际输入字节哈希（含 previousMemories 绑定——与 Server 公式一致，P2-FIX-1.7）：非最终 prompt 字节哈希（LLM prompt 由 filter/窗口规则在消费时确定性构造，转换哈希另见 helper_input_transformed 审计）
-  const calc = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}\u0000${JSON.stringify(job.previousMemories ?? [])}`, "utf8").digest("hex");
+  const calc = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}`, "utf8").digest("hex"); // P2-FIX-1.7 最终裁决：ii-p2 不提供 previousMemories（公式与 Server 同源）
   if (calc !== job.inputSnapshot.inputsHash) {
     audit("helper_input_rejected", { sessionId: job.sessionId, reason: "inputs_hash_mismatch", declared: String(job.inputSnapshot.inputsHash).slice(0, 12), computed: calc.slice(0, 12) });
     console.error(`[extract] ${job.sessionId}: 接收输入字节与快照声明不一致（tamper 或损坏），拒绝提炼（job 保留）`);

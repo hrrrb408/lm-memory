@@ -143,7 +143,7 @@ test('P2-F3-2/3 同文本不同 seq 独立对照 + 替身输入与权威快照�
     await sleep(400);
   }
   assert.ok(tr, '转换审计在场（helper_input_transformed）');
-  const recomputed = sha(`lm-inputs-v1\u0000${JSON.stringify(items.map((i) => i.inputText))}\u0000${JSON.stringify([])}`);
+  const recomputed = sha(`lm-inputs-v1\u0000${JSON.stringify(items.map((i) => i.inputText))}`); // 公式与 Server/Helper 同源（ii-p2 不含 previousMemories 项）
   assert.equal(tr.inputsHash.slice(0, 16), recomputed.slice(0, 16), 'transformed 审计 inputsHash 复算一致');
   const hit = hitsByTag.filter((h) => h.tag === 'F3-2').pop();
   assert.ok(hit, '替身收到请求（场景归属）');

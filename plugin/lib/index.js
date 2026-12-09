@@ -406,7 +406,7 @@ function capture(session, config, store = legacyCapture) {
     // II-P2 P2-G2：身份化条目过滤（同源语义）——optout 条目整条剔除（不进模型输入），secret 条目占位替换+inputHash 重算（rawHash 原文绑定不变）。
     const filtered = filterEvidenceForLLM(evidenceItems, (op, d) => log(`${op} ${JSON.stringify(d)}`), (t) => evidenceContentHash(t));
     const { dropped, redacted } = filtered;
-    const evidenceInputs = filtered.entries.map(({ identity, seq, rawHash, inputHash, inputText, workspace }) => ({ identity, seq, rawHash, inputHash, inputText, workspace })); // inputText 随任务传递（P2-G3：Server 剔除后重写 texts 与 manifest 同源）
+    const evidenceInputs = filtered.entries.map(({ identity, seq, rawHash, inputHash, inputText, workspace }, pos) => ({ identity, seq, rawHash, inputHash, inputText, workspace, position: pos })); // position=实际输入数组下标（发言时间顺序，P2-FIX 最终收口：权威绑定位置+identity+input_hash）
     const texts = evidenceTexts(filtered.entries);
     if (dropped || redacted) log(`filtered before persist: ${dropped} dropped, ${redacted} redacted`);
     if (!texts.length) return;

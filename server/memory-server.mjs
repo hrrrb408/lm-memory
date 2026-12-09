@@ -931,6 +931,7 @@ function dispatchJob(jobFile, sid, rev) {
     }
   }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
+    if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：ii-p2 暂不向模型提供 previousMemories（Server DB 查询≠历史来源完整可信；III 完成派生来源继承后恢复；旧协议行为保持）
   ledgerRegister(sid, job.rev); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）
   const prior = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
   if (prior?.status === "done" || prior?.status === "failed") return "terminal";
@@ -1012,8 +1013,8 @@ function dispatchJob(jobFile, sid, rev) {
     if (man.currentEffectiveRevoked === true) return archiveGateFail("evidence_gate_stale"); // 历史 manifest 遗忘后不得重新派发（P2-G2）
     // 实际输入字节绑定（P2-G3 第 4 层）：对快照文件中 texts 的规范序列化字节计算——helper 对读到的 texts 同法重算比对。
     // P2-FIX-1.7：previousMemories（Server DB 查询的可信上下文产物）纳入实际输入绑定——inputsHash 覆盖其内容。
-    const prevBind = JSON.stringify(job.previousMemories ?? []);
-    const inputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}\u0000${prevBind}`, "utf8").digest("hex");
+    const inputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}`, "utf8").digest("hex");
+    job.inputSnapshot = { snapshotId: snap.snapshotId, manifestHash: man.manifestHash, entries: kept, inputsHash, scope, epoch, includesPreviousMemories: false };
     job.inputSnapshot = { snapshotId: snap.snapshotId, manifestHash: man.manifestHash, entries: kept, inputsHash, scope, epoch, includesPreviousMemories: true };
     audit("evidence_gate_manifest_created", { sessionId: String(sid), revision: String(job.rev), epoch, snapshotId: snap.snapshotId.slice(0, 12), manifestHash: man.manifestHash.slice(0, 12), kept: kept.length, filtered: job.evidenceInputs.length - kept.length });
   }
@@ -1270,17 +1271,6 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
   let id;
   db.exec("BEGIN IMMEDIATE");
   try {
-    // ---------- II-P2/P3 门禁（裁决 §九）：新协议任务（trusted_manifests 在场）的候选，在 II-P3 接入最终来源权威复检前，
-    // 不得经旧协议自动提交为有效生产记忆。候选已隔离生成与验证（Helper 链路完整）；此拒绝点 = 门禁闸。
-    // jobFence 缺失的手工写入（memory_remember）不受影响（已结案手工写入契约不修改）。
-    if (jobFence && source === "auto-extract") {
-      const gate = db.prepare("SELECT 1 FROM trusted_manifests WHERE job_id=? AND epoch IS NOT NULL").get(encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
-      if (gate) {
-        db.exec("COMMIT"); // 只读事务：无任何写入副作用
-        audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, note: "II-P2 candidate awaiting II-P3 final source re-check" });
-        return { ok: false, reason: "evidence_gate_pending" };
-      }
-    }
     // MC-1A（IB-M0C-8 事务内最终提交边界）：来源撤销权威复检——先于一切内容检查与副作用。
     // 覆盖「遗忘前启动、遗忘后返回」全窗口：checkJobFence 只见账本行态，撤销权威独立于行态
     //（同撤销来源不得经新 epoch / 行态恢复获得学习资格）。fencedReject 零持久化 + 终态标记防重放。
@@ -1298,6 +1288,32 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 旧代次候选不得借任何出口写入 cand:eid（外审 P0-02 反例）。
     const fence = checkJobFence(jobFence);
     if (jobFence && !fence.ok) return fencedDisposition(dedupeKey, jobFence, fence, { source });
+    // ---------- II-P2/P3 门禁（裁决 §九）——位置：fencing 与来源撤销权威复检之后（P2-FIX-2 §三.1：
+    // 执行身份与撤销权威不得被证据隔离处置绕过）。新协议任务（trusted_manifests 在场）的候选在 II-P3
+    // 接入最终来源权威复检前不得经旧协议提交为有效生产记忆。手工写入（无 jobFence）不受影响。
+    if (jobFence && source === "auto-extract") {
+      const gate = db.prepare("SELECT 1 FROM trusted_manifests WHERE job_id=? AND epoch IS NOT NULL").get(encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
+      if (gate) {
+        // 隔离持久化（quarantine + gate:eid 处置标记，独立键空间——不伪造 cand:eid 正式提交记录）。
+        // 持久化失败 → 不得确认原候选已消费（保留重试，零持久化）。
+        const evidenceQuarantine = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
+        let quarantined = false;
+        try {
+          fs.mkdirSync(path.dirname(evidenceQuarantine), { recursive: true });
+          fs.appendFileSync(evidenceQuarantine, JSON.stringify({ eid: dedupeKey, sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), epoch: jobFence.epoch, owner: jobFence.owner, kind, content: c, tags, capturedAt: String(jobFence.revision) }) + "\n");
+          quarantined = true;
+        } catch (e) { audit("evidence_gate_quarantine_write_failed", { eid: dedupeKey, error: String(e.message).slice(0, 80) }); }
+        if (quarantined) {
+          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`gate:${dedupeKey}`, encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
+          audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: true, note: "II-P2 candidate quarantined awaiting II-P3 final source re-check" });
+          db.exec("COMMIT");
+          return { ok: false, reason: "evidence_gate_pending", quarantined: true };
+        }
+        audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: false, note: "quarantine write failed; candidate retained for retry" });
+        db.exec("COMMIT");
+        return { ok: false, reason: "evidence_gate_pending", quarantined: false };
+      }
+    }
     if (c.length < 3) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return { ok: false, reason: "too_short" }; }
     const pat = checkSecret(c);
     if (pat) { audit("commit_rejected", { reason: "secret-like", pattern: pat.slice(0, 30), source }); if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return { ok: false, reason: "secret" }; }
