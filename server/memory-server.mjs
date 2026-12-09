@@ -828,9 +828,9 @@ function settleLedger() { // M0-B B-B 定向整改（P0-03/P0-04）：严格回�
         const disposed = new Set([
           ...db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyStruct),
           ...(legacyTrustworthy ? db.prepare("SELECT key FROM meta WHERE value=?").all(jobKeyLegacy) : []),
-        ].filter((r) => String(r.key).startsWith("cand:") || String(r.key).startsWith("gate:")).map((r) => String(r.key).split(":")[0] === "gate" ? String(r.key).slice(5) : String(r.key).slice(5)));
-        // P2-FIX-2 §三：gate: 前缀（II-P2 隔离终态处置标记，独立键空间不伪造 cand:eid）计入已处置——
-        // 回执 declared 与 disposed 双向等式语义不变（正式提交与证据门隔离均为合法终态处置）
+        ].filter((r) => String(r.key).startsWith("cand:") || String(r.key).startsWith("gate:")).map((r) => String(r.key).slice(5)));
+        // P2-FIX-2 §三 + 外审纠偏令 §二：处置键解码统一——`cand:<eid>` 与 `gate:<eid>` 两层键
+        // 统一剥离 5 字符前缀即回执 eid（编码端 gate:<eid> 两层写入，eidOfDedupeKey 单一事实源）。
         const declared = new Set(rcEids);
         const complete = [...declared].every((e) => disposed.has(e)) && [...disposed].every((e) => declared.has(e));
         if (!complete) { db.exec("ROLLBACK"); continue; } // 双向不等 → 行保持 running/pending（可查询），回执保留顶层
@@ -933,8 +933,7 @@ function dispatchJob(jobFile, sid, rev) {
     }
   }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
-  if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：ii-p2 暂不向模型提供 previousMemories（旧协议行为保持；III 完成派生来源继承后恢复）
-    if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：ii-p2 暂不向模型提供 previousMemories（Server DB 查询≠历史来源完整可信；III 完成派生来源继承后恢复；旧协议行为保持）
+  if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：仅 ii-p2 禁用（Server DB 查询≠历史来源完整可信；III 完成派生来源继承后恢复）——旧协议保持原行为（查询填充）
   ledgerRegister(sid, job.rev); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）
   const prior = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
   if (prior?.status === "done" || prior?.status === "failed") return "terminal";
@@ -1258,6 +1257,10 @@ function fencedReject(metaKey, jobFence, reason, detail = {}) {
     return true;
   } catch (e) { try { db.exec("ROLLBACK"); } catch {} console.error("[memory] fenced reject:", e.message); return false; }
 }
+// II-P2 处置键编解码单一事实源（外审纠偏令 §二）：证据门隔离终态键 = `gate:<eid>` 两层，
+// 与正式提交 `cand:<eid>` 对偶——旧实现写 `gate:cand:<eid>` 三层，settleLedger 统一 slice(5)
+// 解码后残留 `cand:` 前缀，与回执 eid 双向集合等式永假（外审实测 settled=0、回执保留、账本永不 done）。
+const eidOfDedupeKey = (dedupeKey) => String(dedupeKey).replace(/^cand:/, "");
 function fencedDisposition(dedupeKey, jobFence, fence, detail = {}) {
   // BBR-2：terminal 重复候选只允许**确认已有处置结果**——不创建新的消费标记（零持久化业务副作用）。
   db.exec("COMMIT"); // 空事务释放写锁
@@ -1302,7 +1305,7 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
           quarantined = true;
         } catch (e) { audit("evidence_gate_quarantine_write_failed", { eid: dedupeKey, error: String(e.message).slice(0, 80) }); }
         if (quarantined) {
-          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`gate:${dedupeKey}`, encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
+          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`gate:${eidOfDedupeKey(dedupeKey)}`, encodeJobKey(String(jobFence.sessionId), String(jobFence.revision))); // 编码单一事实源：gate:<eid> 两层（与回执 eid 解码统一）
           audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: true, note: "II-P2 candidate quarantined awaiting II-P3 final source re-check" });
           db.exec("COMMIT");
           return { ok: false, reason: "evidence_gate_pending", quarantined: true };
@@ -1495,6 +1498,7 @@ function ingestCandidates() {
       return true;
     }
     if (db.prepare("SELECT 1 FROM meta WHERE key=?").get(metaKey)) return true; // 已消费（含跨 offset 重放）
+    if (rec.eid && db.prepare("SELECT 1 FROM meta WHERE key=?").get(`gate:${String(rec.eid)}`)) { audit("candidate_gate_disposal_replayed", { eid: rec.eid, sessionId: sid }); return true; } // II-P2 隔离终态已处置（外审纠偏令 §四C：重启/队列重放不重复隔离——处置幂等）
     if (tags.includes("summary,") || tags.startsWith("summary,")) {
       const old = db.prepare("SELECT id, created_at FROM memories WHERE status='active' AND tags LIKE 'summary,%' AND tags LIKE ?").get(`%session:${sid}%`);
       if (old) {

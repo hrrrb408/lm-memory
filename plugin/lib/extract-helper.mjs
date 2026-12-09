@@ -22,6 +22,9 @@ const jobPath = process.argv[2];
 if (!jobPath || !fs.existsSync(jobPath)) { console.error("usage: extract-helper.mjs <job.json>"); process.exit(1); }
 const job = JSON.parse(fs.readFileSync(jobPath, "utf8"));
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".lm-memory");
+// M0-B B-B（I-D）：spawn 快照绑定代次——LM_JOB_EPOCH 由 server claim 后注入；NaN → undefined → 候选无 epoch 字段 → 消费端隔离（R-1），不直通。
+// II-P2 最终纠偏③：解析上移至消费校验之前——消费前验证 owner/epoch/有效租约（外审纠偏令 §三）需要本值。
+const JOB_EPOCH = Number.parseInt(process.env.LM_JOB_EPOCH, 10);
 const LOG = path.join(MEM_DIR, "log.jsonl");
 const CANDIDATES = path.join(MEM_DIR, "pending-memories.jsonl");
 const audit = (op, data = {}) => {
@@ -64,8 +67,24 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
       console.error(`[extract] ${job.sessionId}: 快照身份与权威记录不一致，拒绝提炼（job 保留）`);
       process.exit(3);
     }
-    // ③P2-FIX-1.3：实际冻结输入（job.texts）与权威 input_hash 的对应关系及顺序完整性——
-    // 逐条重算每条输入的 inputHash 与 manifest entries.input_hash 按序比对；entries 与 texts 数量必须一致。
+    // ②b 可信协议登记的 scope 与执行身份验证（外审纠偏令 §三）：scope 双端一致且为可信登记值；
+    // 消费前验证 owner/epoch/有效租约（BCR-1 统一租约权威——租约过期/被接管/历史隔离代次不得消费输入）。
+    if (String(man.scope) !== String(job.inputSnapshot.scope ?? "") || String(man.scope) !== "extract") {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_scope_mismatch", authority: String(man.scope), declared: String(job.inputSnapshot.scope ?? "") });
+      console.error(`[extract] ${job.sessionId}: 权威 manifest scope 与任务声明不一致，拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
+    try {
+      assertLease(path.join(MEM_DIR, "memory.db"), String(job.sessionId), String(job.rev), process.env.LM_JOB_OWNER ?? null, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined);
+    } catch (leaseErr) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "lease_invalid_at_consume", owner: String(process.env.LM_JOB_OWNER ?? "").slice(0, 12), epoch: Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : null, error: String(leaseErr.message || leaseErr).slice(0, 80) });
+      console.error(`[extract] ${job.sessionId}: 消费前租约验证失败（owner/epoch/租约有效性），拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
+    // ③P2-FIX-1.3 + 外审纠偏令 §一：实际冻结输入（job.texts）与权威 input_hash 的对账采用「权威 position 映射」——
+    // manifest entries 规范编码按 identity 升序，与 job.texts 发言顺序解耦；旧实现按数组下标逐位对齐，
+    // 两序相反时必然错配（外审真实 SQLite 实验：不同文本规范排序相反 → exit 3）。
+    // 现校验 position 完整性/唯一性/边界后按 entry.position 对账发言顺序下标；job.texts 不重排（保持原发言顺序）。
     rFound = createEvidenceFoundation(rdb); // 只读连接上的读函数（effectiveRevoked/getEvidence；写函数不会被调用）
     const manEntries = JSON.parse(man.entries);
     const jobInputHashes = (job.texts ?? []).map((t) => evidenceContentHash(t)); // 与 capture 端同源公式（纯 sha256，单一事实源）
@@ -73,22 +92,40 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
       audit("helper_input_rejected", { sessionId: job.sessionId, reason: "entries_count_mismatch", authority: manEntries.length, received: jobInputHashes.length });
       process.exit(3);
     }
-    for (let i = 0; i < manEntries.length; i++) {
-      if (manEntries[i].input_hash !== jobInputHashes[i]) {
-        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "input_hash_order_mismatch", index: i });
+    const seenPositions = new Set();
+    for (const en of manEntries) {
+      const pos = en.position;
+      if (!Number.isInteger(pos) || pos < 0 || pos >= jobInputHashes.length) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "position_out_of_range", position: String(pos), entries: manEntries.length, texts: jobInputHashes.length });
+        console.error(`[extract] ${job.sessionId}: 权威 position 越界或缺失（完整性/边界校验），拒绝提炼（job 保留）`);
         process.exit(3);
       }
-      const row = rFound.getEvidence(manEntries[i].identity);
-      if (!row || row.content_hash !== manEntries[i].content_hash) {
-        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "content_binding_mismatch", index: i, identity: String(manEntries[i].identity).slice(0, 12) });
+      if (seenPositions.has(pos)) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "position_duplicate", position: pos });
+        console.error(`[extract] ${job.sessionId}: 权威 position 重复（唯一性校验），拒绝提炼（job 保留）`);
         process.exit(3);
       }
-      const eff = rFound.effectiveRevoked(manEntries[i].identity);
+      seenPositions.add(pos);
+      if (en.input_hash !== jobInputHashes[pos]) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "input_hash_position_mismatch", position: pos, identity: String(en.identity).slice(0, 12) });
+        console.error(`[extract] ${job.sessionId}: 输入哈希按权威 position 对账不一致，拒绝提炼（job 保留）`);
+        process.exit(3);
+      }
+      const row = rFound.getEvidence(en.identity);
+      if (!row || row.content_hash !== en.content_hash) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "content_binding_mismatch", position: pos, identity: String(en.identity).slice(0, 12) });
+        process.exit(3);
+      }
+      const eff = rFound.effectiveRevoked(en.identity);
       if (eff.revoked) { // P2-FIX-1⑥：manifest 建立后来源撤销（含 alias 继承）→ 消费端拒绝
-        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "evidence_revoked", index: i, identity: String(manEntries[i].identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12) });
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "evidence_revoked", position: pos, identity: String(en.identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12) });
         console.error(`[extract] ${job.sessionId}: 权威输入已撤销（含继承），拒绝提炼（job 保留）`);
         process.exit(3);
       }
+    }
+    if (seenPositions.size !== manEntries.length) { // 双射防御（唯一性+边界+数量相等已蕴涵；显式断言防未来演化）
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "position_incomplete", covered: seenPositions.size, entries: manEntries.length });
+      process.exit(3);
     }
     rdb.close();
     audit("helper_input_consumed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot.inputsHash).slice(0, 16), snapshotId: String(job.inputSnapshot.snapshotId).slice(0, 12), manifestHash: String(man.manifest_hash).slice(0, 12), entries: manEntries.length, texts: (job.texts || []).length, note: "inputsHash=冻结任务输入绑定，非最终 prompt 字节哈希" }); // 模型替身/真实链路共用的接收字节记录
@@ -114,8 +151,6 @@ if (job.llm?.model) {
   MODEL = process.env.LM_LLM_MODEL || "glm-5.3-flash"; MODEL_SRC = job.sessionModel ? `default(session provider ${job.sessionModel.provider} 不可映射)` : "default";
   BASE = process.env.LM_LLM_BASE || PROVIDER_MAP["zai-coding-cn"].baseURL;
 }
-// M0-B B-B（I-D）：spawn 快照绑定代次——LM_JOB_EPOCH 由 server claim 后注入；NaN → undefined → 候选无 epoch 字段 → 消费端隔离（R-1），不直通
-const JOB_EPOCH = Number.parseInt(process.env.LM_JOB_EPOCH, 10);
 // —— BC-1 心跳通道（helper 不写生产库；心跳写文件，由 server 10s 节拍消费续租）——
 
 // —— BC-1 心跳通道（helper 不写生产库；心跳写文件，由 server 10s 节拍消费续租）——
@@ -178,6 +213,34 @@ if (!KEY) {
 // 都在这里兜底——禁外发时不外呼、保留 job（恢复远程后可重跑），绝不因上游漏检而发请求。
 // （v0.16.4：本检查已前移到无 key 等提前返回之前，此处保留注释说明语义。）
 
+// II-P2 最终纠偏③（外审纠偏令 §三）：每次实际发送（提炼/摘要/重试/同源重定向每一跳）前复检「权威 manifest 依赖」——
+// 重开只读连接重查 trusted_manifests 权威 entries（不重新信任任务文件自报 inputSnapshot.entries），
+// 逐条 effectiveRevoked（含 alias 继承）；任一撤销或权威缺失 → exit 3（job 保留，与消费校验同语义）。
+// 每次复核实时新开只读连接（不复用已关闭连接实例——"database is not open" 教训）。
+function authorityRecheck(stage) {
+  if (!job.inputSnapshot) return; // 旧协议任务无输入快照（既有行为跳过——断言 E 原行为保持）
+  let rdbLive = null;
+  try {
+    rdbLive = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
+    const jobKey = encodeJobKey(String(job.sessionId), String(job.rev)); // 结构化任务键单一事实源（与 Server/消费校验同源）
+    const man = rdbLive.prepare("SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=?").get(jobKey, Number(job.inputSnapshot.epoch ?? -1));
+    if (!man) {
+      audit("extract_authority_recheck_failed", { sessionId: job.sessionId, stage, reason: "manifest_missing" });
+      console.error(`[extract] ${job.sessionId}: 权威 manifest 缺失（${stage}），拒绝外呼（job 保留）`);
+      process.exit(3);
+    }
+    const fLive = createEvidenceFoundation(rdbLive);
+    for (const en of JSON.parse(man.entries)) {
+      const eff = fLive.effectiveRevoked(en.identity);
+      if (eff.revoked) {
+        audit("extract_revoked_evidence_before_request", { sessionId: job.sessionId, stage, identity: String(en.identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12), failClosed: eff.failClosed ?? "" });
+        console.error(`[extract] ${job.sessionId}: 权威输入已撤销（${eff.via || eff.failClosed || "self"}），${stage} 实际发送前拒绝（job 保留）`);
+        process.exit(3);
+      }
+    }
+  } finally { try { rdbLive?.close(); } catch {} }
+}
+
 async function llm(prompt) {
   // v0.16 失败感知（第七轮外审实锤：LLM 连续失败返回空串 → items=[] → exit 0 删任务 = 永久漏记）：
   // 失败返回 null（与「成功返回空内容」严格区分），调用方必须将 null 视为任务失败保留重跑。
@@ -200,24 +263,9 @@ async function llm(prompt) {
       return null;
     }
     try {
-      // P2-FIX-1⑥：每次新的模型请求/重试/重发之前复检来源撤销状态（继承 M0-A 每次外呼前权限检查的同位语义）。
-      // 权威 manifest 逐条 effectiveRevoked（含 alias 继承）——任一撤销 → 终止外呼（job 保留，exit 3 与消费校验同语义）。
-      // 每次复核实时开只读连接（不复用已关闭连接的实例——"database is not open" 教训）。
-      if (job.inputSnapshot && Array.isArray(job.inputSnapshot.entries)) {
-        const rdbLive = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
-        const fLive = createEvidenceFoundation(rdbLive);
-        let revokedHit = null;
-        for (const en of job.inputSnapshot.entries) {
-          const eff = fLive.effectiveRevoked(en.identity);
-          if (eff.revoked) { revokedHit = { identity: String(en.identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12), failClosed: eff.failClosed ?? "" }; break; }
-        }
-        rdbLive.close();
-        if (revokedHit) {
-          audit("extract_revoked_evidence_before_request", { sessionId: job.sessionId, stage: "pre-request", ...revokedHit });
-          console.error(`[extract] ${job.sessionId}: 权威输入已撤销（${revokedHit.via || revokedHit.failClosed || "self"}），模型请求前拒绝（job 保留）`);
-          process.exit(3);
-        }
-      }
+      // P2-FIX-1⑥ + 外审纠偏令 §三：每次新的模型请求/重试之前复检权威——重查权威 manifest entries
+      //（不信任任务自报 entries）；摘要请求走同一 llm() 路径自动覆盖。
+      authorityRecheck(`llm-attempt-${i + 1}`);
       const r = await postWithBoundRedirects(new URL(`${BASE}/chat/completions`), {
         model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 2500, temperature: 0,
       });
@@ -256,6 +304,7 @@ async function postWithBoundRedirects(url, bodyObj, maxHops = 2) {
         console.error(`[extract] ${job.sessionId}: 重定向第 ${hop} 跳前绑定复核被拒（${hopBinding.reason}），终止外呼（job 保留）`);
         throw new Error("redirect hop binding rejected");
       }
+      authorityRecheck(`redirect-hop-${hop}`); // 外审纠偏令 §三：同源重定向每一跳实际重发前复检权威（同位语义）
     }
     const r = await fetch(current, {
       method: "POST",
