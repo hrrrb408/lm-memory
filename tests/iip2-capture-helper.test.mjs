@@ -66,6 +66,7 @@ async function dispatchTask(t, dir, opts = {}) {
   if (opts.drop) items = items.filter((it) => !opts.drop(it));
   const texts = items.map((it) => it.inputText);
   const job = {
+    protocol: 'ii-p2',
     sessionId: opts.sid ?? SID,
     rev: opts.rev ?? new Date().toISOString(),
     date: '2026-12-09',

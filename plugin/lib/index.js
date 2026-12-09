@@ -363,6 +363,7 @@ function dispatchExtraction(session, texts, config, dir, evidenceInputs = null) 
     const rev = new Date().toISOString();
     const jobFile = path.join(jobsDir, `${session.id}-${rev.replace(/[:.]/g, "-")}.json`);
     fs.writeFileSync(jobFile, JSON.stringify({
+      protocol: 'ii-p2', // P2-FIX-2：显式协议版本——新协议任务缺 evidenceInputs/inputSnapshot = 损坏（fail-closed），不静默降级旧协议
       sessionId: session.id,
       rev, // v0.15.3 来源 revision：job 创建时固定——重跑同 job 复用同一 rev，
       // 候选 eid 与版本序都从它派生（复核实锤：helper 每次跑换新身份+刷新时间，旧 job 重跑会退回新摘要）

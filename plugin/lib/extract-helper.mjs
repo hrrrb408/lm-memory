@@ -14,6 +14,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { createEvidenceFoundation, evidenceContentHash } from "../../server/evidence-foundation.mjs"; // II-P2 P2-FIX-1：只读连接上的权威读函数（effectiveRevoked/getEvidence）+ 同源输入哈希公式
 import { checkSecret, filterTextsForLLM } from "../../server/guards.mjs";
 
 const jobPath = process.argv[2];
@@ -26,32 +27,75 @@ const audit = (op, data = {}) => {
   try { fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), op, by: "extract-helper", ...data }) + "\n"); } catch {}
 };
 
-// ---------- II-P2 P2-G3 消费端校验（新协议任务：inputSnapshot 在场） ----------
-// 校验三件事：①接收输入字节哈希=快照声明（inputsHash）②manifest 行在场且 hash 一致（LM_MEMORY_DIR 只读连接）
-// ③快照清单无失效（currentEffectiveRevoked 派发侧已拦，此处防御性复核）。任一不符 → exit 3（job 保留），不静默回退。
+// ---------- II-P2 P2-G3 消费端校验（P2-FIX-1 权威绑定深化 + P2-FIX-2 协议版本判定） ----------
+// 协议判定（P2-FIX-2）：'ii-p2' 缺 inputSnapshot = 损坏 fail-closed；inputSnapshot 在场但 protocol 非 ii-p2 = 形态不一致拒；
+// 无 protocol 且无 inputSnapshot = 真正历史旧协议任务（既有行为跳过）。
+if (job.protocol === 'ii-p2' && !job.inputSnapshot) {
+  audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_ii_p2_missing_input_snapshot" });
+  console.error(`[extract] ${job.sessionId}: ii-p2 任务缺输入快照标记（损坏），拒绝提炼（job 保留）`);
+  process.exit(3);
+}
+if (job.inputSnapshot && job.protocol !== 'ii-p2') {
+  audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_shape_inconsistent" });
+  console.error(`[extract] ${job.sessionId}: 快照标记与协议版本形态不一致，拒绝提炼（job 保留）`);
+  process.exit(3);
+}
 if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
-  const calc = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}`, "utf8").digest("hex");
+  // ①实际输入字节哈希（含 previousMemories 绑定——与 Server 公式一致，P2-FIX-1.7）：非最终 prompt 字节哈希（LLM prompt 由 filter/窗口规则在消费时确定性构造，转换哈希另见 helper_input_transformed 审计）
+  const calc = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}\u0000${JSON.stringify(job.previousMemories ?? [])}`, "utf8").digest("hex");
   if (calc !== job.inputSnapshot.inputsHash) {
     audit("helper_input_rejected", { sessionId: job.sessionId, reason: "inputs_hash_mismatch", declared: String(job.inputSnapshot.inputsHash).slice(0, 12), computed: calc.slice(0, 12) });
     console.error(`[extract] ${job.sessionId}: 接收输入字节与快照声明不一致（tamper 或损坏），拒绝提炼（job 保留）`);
     process.exit(3);
   }
+  // ②完整权威 manifest 行校验（P2-FIX-1.1/1.2：不只 manifest_hash——task/epoch/snapshot 绑定逐一验证）
   try {
     const rdb = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
-    const jobKey = Buffer.from(JSON.stringify([String(job.sessionId), String(job.rev)])).toString("base64url"); // encodeJobKey 同构（结构化任务键单一事实源形态）
-    const man = rdb.prepare("SELECT manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch=?").get(jobKey, Number(job.inputSnapshot.epoch ?? -1));
-    rdb.close();
+    const jobKey = encodeJobKey(String(job.sessionId), String(job.rev)); // 结构化任务键单一事实源（与 Server 同源）
+    const man = rdb.prepare("SELECT job_id, epoch, snapshot_id, scope, entries, manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch=?").get(jobKey, Number(job.inputSnapshot.epoch ?? -1));
     if (!man || man.manifest_hash !== job.inputSnapshot.manifestHash) {
       audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_missing_or_mismatch" });
       console.error(`[extract] ${job.sessionId}: 权威 manifest 缺失或不匹配，拒绝提炼（job 保留）`);
       process.exit(3);
     }
+    if (man.snapshot_id !== job.inputSnapshot.snapshotId) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "snapshot_mismatch", declared: String(job.inputSnapshot.snapshotId).slice(0, 12), authority: String(man.snapshot_id).slice(0, 12) });
+      console.error(`[extract] ${job.sessionId}: 快照身份与权威记录不一致，拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
+    // ③P2-FIX-1.3：实际冻结输入（job.texts）与权威 input_hash 的对应关系及顺序完整性——
+    // 逐条重算每条输入的 inputHash 与 manifest entries.input_hash 按序比对；entries 与 texts 数量必须一致。
+    const rFound = createEvidenceFoundation(rdb); // 只读连接上的读函数（effectiveRevoked/getEvidence；写函数不会被调用）
+    const manEntries = JSON.parse(man.entries);
+    const jobInputHashes = (job.texts ?? []).map((t) => evidenceContentHash(t)); // 与 capture 端同源公式（纯 sha256，单一事实源）
+    if (manEntries.length !== jobInputHashes.length) {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "entries_count_mismatch", authority: manEntries.length, received: jobInputHashes.length });
+      process.exit(3);
+    }
+    for (let i = 0; i < manEntries.length; i++) {
+      if (manEntries[i].input_hash !== jobInputHashes[i]) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "input_hash_order_mismatch", index: i });
+        process.exit(3);
+      }
+      const row = rFound.getEvidence(manEntries[i].identity);
+      if (!row || row.content_hash !== manEntries[i].content_hash) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "content_binding_mismatch", index: i, identity: String(manEntries[i].identity).slice(0, 12) });
+        process.exit(3);
+      }
+      const eff = rFound.effectiveRevoked(manEntries[i].identity);
+      if (eff.revoked) { // P2-FIX-1⑥：manifest 建立后来源撤销（含 alias 继承）→ 消费端拒绝
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "evidence_revoked", index: i, identity: String(manEntries[i].identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12) });
+        console.error(`[extract] ${job.sessionId}: 权威输入已撤销（含继承），拒绝提炼（job 保留）`);
+        process.exit(3);
+      }
+    }
+    rdb.close();
+    audit("helper_input_consumed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot.inputsHash).slice(0, 16), snapshotId: String(job.inputSnapshot.snapshotId).slice(0, 12), manifestHash: String(man.manifest_hash).slice(0, 12), entries: manEntries.length, texts: (job.texts || []).length, note: "inputsHash=冻结任务输入绑定，非最终 prompt 字节哈希" }); // 模型替身/真实链路共用的接收字节记录
   } catch (e) {
     audit("helper_input_rejected", { sessionId: job.sessionId, reason: "manifest_check_failed", error: String(e.message || e).slice(0, 80) });
     process.exit(3);
   }
-  audit("helper_input_consumed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot.inputsHash).slice(0, 16), snapshotId: String(job.inputSnapshot.snapshotId).slice(0, 12), texts: (job.texts || []).length }); // 模型替身/真实链路共用的接收字节记录
-}
+} // 模型替身/真实链路共用的接收字节记录（inputsHash=冻结任务输入绑定，非最终 prompt 字节哈希）
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
 // M0-A：PROVIDER_MAP / keyEnv 解析收敛到 server/llm-providers.mjs（与 server spawnHelperJob 单一事实源，防两份映射漂移）
@@ -230,6 +274,11 @@ const failJob = (op, detail) => { stopHeartbeat(); stopHeartbeat();
 // 修复外审实锤：「原始文本先写 job → 直接进远程 prompt，SECRET 正则只查输出」。
 const filt = filterTextsForLLM(job.texts || [], (op, d) => audit(op, d));
 const texts = filt.texts;
+// P2-FIX-1.5：确定性转换对账——freeze 输入（inputsHash）→ filter 后实际进入 prompt 组装的文本（filteredInputsHash）。
+// filterTextsForLLM 为纯函数：外部以同输入复算即可对账（filteredInputsHash ≠ inputsHash 仅当发生 optout 剔除/凭据脱敏）。
+// 命名声明：两个哈希均为「任务冻结输入/转换后输入」字节绑定，非最终 prompt 字节哈希（prompt 由窗口规则在请求时构造）。
+const filteredInputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(texts)}\u0000${JSON.stringify(job.previousMemories ?? [])}`, "utf8").digest("hex");
+audit("helper_input_transformed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot?.inputsHash ?? "").slice(0, 16), filteredInputsHash: filteredInputsHash.slice(0, 16), textsIn: (job.texts || []).length, textsOut: texts.length });
 if (filt.dropped || filt.redacted) audit("extract_input_filtered", { sessionId: job.sessionId, dropped: filt.dropped, redacted: filt.redacted });
 if (!texts.length) { audit("extract_skipped_all_filtered", { sessionId: job.sessionId }); process.exit(0); } // BCR-3：不删输入快照（不可变；终态清理归 server sweepTerminalJobs 幂等）
 startHeartbeat(job.sessionId, job.rev || "", process.env.LM_JOB_OWNER, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined); // BC-1：LLM 前启动心跳（helper 活跃期在线；身份哨兵路径跳过）

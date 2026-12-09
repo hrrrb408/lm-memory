@@ -31,7 +31,7 @@ import { runSleepPass } from "./sleep.mjs";
 import { findConflictPairs, isConflictPair, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { LEASE_WINDOW_MS } from "./job-lease.mjs"; // B-B：租约窗单一事实源（消灭与 job-lease 双份常量的漂移隐患）
 import { encodeJobKey, decodeJobKey } from "./recall-utils.mjs"; // BCR-3/FIX-3：结构化任务键单一事实源
-import { createEvidenceFoundation, encodeEvidenceIdentity } from "./evidence-foundation.mjs"; // II-P1：证据权威持久化纯模块（db 注入，无 MCP 面）；II-P2：identity 复算
+import { createEvidenceFoundation, encodeEvidenceIdentity, evidenceContentHash } from "./evidence-foundation.mjs"; // II-P1：证据权威持久化纯模块（db 注入，无 MCP 面）；II-P2：identity 复算与输入哈希同源公式
 import { embeddingCacheKey, rrfScore, boundedRecall, boundedIndex } from "./recall-utils.mjs";
 import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
@@ -955,9 +955,20 @@ function dispatchJob(jobFile, sid, rev) {
     audit("extract_job_failed_terminal", { sessionId: sid, revision: job.rev, attempts: after.attempts, epoch });
     return "exhausted";
   }
-  // ---------- II-P2 证据门（P2-G2/G3：仅新协议任务——job.evidenceInputs 在场；旧形态任务旧协议直通） ----------
-  // 顺序：领取成功（可信 owner/epoch 上下文）→ 复算 identity+登记 → effectiveRevoked 过滤 → 剔除后空拒 → 快照冻结 → manifest（Server 上下文绑定）→ 快照文件携带 inputSnapshot。
-  if (Array.isArray(job.evidenceInputs) && job.evidenceInputs.length > 0 && evidenceFoundation) {
+  // ---------- II-P2 证据门（P2-FIX-2 协议版本判定：job.protocol==='ii-p2' = 新协议必过证据门；
+  // 无 protocol 字段 = 真正历史旧协议直通；'ii-p2' 但缺 evidenceInputs/inputSnapshot = 损坏 fail-closed；其它值 = 未知协议拒） ----------
+  if (typeof job.protocol === 'string' && job.protocol !== 'ii-p2') {
+    // P2-FIX-2：未知/未来协议版本 fail-closed（不猜测升级路径）
+    try { fs.renameSync(jobFile, path.join(MEM_DIR, "extraction-jobs", "failed", path.basename(jobFile))); } catch {}
+    audit("evidence_gate_task_rejected", { sessionId: String(sid), revision: String(job.rev), epoch, note: `unknown_protocol_${job.protocol}` });
+    return "exhausted";
+  }
+  if (job.protocol === 'ii-p2' && evidenceFoundation) {
+    if (!Array.isArray(job.evidenceInputs) || job.evidenceInputs.length === 0) {
+      try { fs.renameSync(jobFile, path.join(MEM_DIR, "extraction-jobs", "failed", path.basename(jobFile))); } catch {}
+      audit("evidence_gate_task_rejected", { sessionId: String(sid), revision: String(job.rev), epoch, note: "protocol_ii_p2_missing_evidence_inputs" });
+      return "exhausted";
+    }
     const kept = [];
     const keptInputTexts = []; // P2-G3：实际模型输入文本（与 kept 一一对应）
     for (const ei of job.evidenceInputs) {
@@ -969,16 +980,24 @@ function dispatchJob(jobFile, sid, rev) {
       if (!reg.ok) { audit("evidence_gate_register_rejected", { sessionId: String(sid), seq: String(ei.seq), reason: reg.reason }); continue; } // 漂移/未知 → 剔除（构造模型输入前排除）
       const eff = evidenceFoundation.effectiveRevoked(reg.identity);
       if (eff.revoked) { audit("evidence_gate_revoked_filtered", { sessionId: String(sid), identity: reg.identity.slice(0, 12), via: (eff.via ?? "").slice(0, 12), failClosed: eff.failClosed ?? "" }); continue; } // 已撤/继承撤销 → 剔除
+      // P2-FIX-1.4：Server 独立核对实际输入内容哈希（从随任务传递的 inputText 重算，不只接受 capture 自报 inputHash）——
+      // 公式与 capture 端同源（evidenceContentHash，纯 sha256 无域前缀——单一事实源，杜绝公式漂移）
+      const recomputedInputHash = evidenceContentHash(ei.inputText ?? "");
+      if (recomputedInputHash !== String(ei.inputHash)) { audit("evidence_gate_input_hash_mismatch", { sessionId: String(sid), seq: String(ei.seq), declared: String(ei.inputHash).slice(0, 12), computed: recomputedInputHash.slice(0, 12) }); continue; }
       kept.push({ identity: reg.identity, content_hash: String(ei.rawHash), input_hash: String(ei.inputHash) }); // II-P1 binding 语义（content_hash=原文）+ P2-G3 输入哈希扩展
       keptInputTexts.push(String(ei.inputText ?? "")); // P2-G3：与 kept 一一对应的实际模型输入文本（剔除后重写 texts 与 manifest 同源）
     }
     const archiveGateFail = (note) => {
+      // P2-FIX-2：先本代次权威 CAS（复用 M0-B owner/epoch 终态处置契约），CAS 通过才处置任务文件——
+      // 代次被接管（changes!==1）→ 任务文件归当前代次，零全局持久化副作用（旧代次不越权归档）。
+      const cas = db.prepare("UPDATE extract_jobs SET status='failed', last_note=?, updated_at=? WHERE session_id=? AND revision=? AND lease_epoch=?").run(`evidence-gate:${note}`, now(), sid, job.rev, epoch);
+      if (cas.changes !== 1) { audit("evidence_gate_archive_race_lost", { sessionId: String(sid), revision: String(job.rev), epoch, note }); return "busy"; }
       try {
         const failedDir = path.join(MEM_DIR, "extraction-jobs", "failed");
         fs.mkdirSync(failedDir, { recursive: true });
         fs.renameSync(jobFile, path.join(failedDir, path.basename(jobFile)));
       } catch {}
-      audit("evidence_gate_task_rejected", { sessionId: String(sid), revision: String(job.rev), epoch, note });
+      audit("evidence_gate_task_rejected", { sessionId: String(sid), revision: String(job.rev), epoch, note, terminal: true });
       return "exhausted";
     };
     if (kept.length === 0) return archiveGateFail("no_valid_inputs"); // 剔除后零剩余：空证据自动提炼拒绝（冻结 14.7）
@@ -992,8 +1011,10 @@ function dispatchJob(jobFile, sid, rev) {
     if (!man.ok) return archiveGateFail(`manifest_${man.reason}`);
     if (man.currentEffectiveRevoked === true) return archiveGateFail("evidence_gate_stale"); // 历史 manifest 遗忘后不得重新派发（P2-G2）
     // 实际输入字节绑定（P2-G3 第 4 层）：对快照文件中 texts 的规范序列化字节计算——helper 对读到的 texts 同法重算比对。
-    const inputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}`, "utf8").digest("hex");
-    job.inputSnapshot = { snapshotId: snap.snapshotId, manifestHash: man.manifestHash, entries: kept, inputsHash, scope, epoch };
+    // P2-FIX-1.7：previousMemories（Server DB 查询的可信上下文产物）纳入实际输入绑定——inputsHash 覆盖其内容。
+    const prevBind = JSON.stringify(job.previousMemories ?? []);
+    const inputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(job.texts ?? [])}\u0000${prevBind}`, "utf8").digest("hex");
+    job.inputSnapshot = { snapshotId: snap.snapshotId, manifestHash: man.manifestHash, entries: kept, inputsHash, scope, epoch, includesPreviousMemories: true };
     audit("evidence_gate_manifest_created", { sessionId: String(sid), revision: String(job.rev), epoch, snapshotId: snap.snapshotId.slice(0, 12), manifestHash: man.manifestHash.slice(0, 12), kept: kept.length, filtered: job.evidenceInputs.length - kept.length });
   }
   const staged = `${jobFile}.${process.pid}.tmp`;
@@ -1469,6 +1490,12 @@ function ingestCandidates() {
         if (candRev && oldRev && candRev <= oldRev) { fencedReject(metaKey, { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch }, "candidate_superseded_replay", { eid: rec.eid, sessionId: sid, candRev, oldRev }); return true; } // BBR-2：统一 fenced 入口（事务内复检——接管后旧代次零持久化）
       }
       const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, announceOp: old ? "correct" : "remember", supersedesId: old?.id, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
+      if (c.reason === "evidence_gate_pending") { // P2-FIX-2：II-P2 候选隔离终态——不无限重试、可恢复（隔离文件保留，II-P3 接通后重放）
+        const evidenceQuarantine = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
+        try { fs.mkdirSync(path.dirname(evidenceQuarantine), { recursive: true }); fs.appendFileSync(evidenceQuarantine, JSON.stringify(rec) + "\n"); } catch (e) { console.error("[memory] evidence gate candidate quarantine write failed:", e.message); }
+        audit("candidate_evidence_gate_quarantined", { eid: rec.eid, sessionId: sid });
+        return true; // 已消费（隔离路径），不回写重试
+      }
       // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
       return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict", "source_revoked"].includes(c.reason); // MC-1A：source_revoked = 终态（被撤销来源候选不回写重试）
     }
@@ -1483,6 +1510,12 @@ function ingestCandidates() {
       supersedesId = old.id;
     }
     const c = commitMemoryTx({ kind: rec.kind, content: rec.content, tags, source: "auto-extract", evidence: rec.evidence, sessionId: sid, revision: rec.capturedAt, createdAt: rec.capturedAt, eventDate: rec.eventDate, supersedesId, dedupeKey: metaKey, jobFence: { sessionId: sid, revision: String(rec.capturedAt ?? ""), owner: rec.owner ?? null, epoch: rec.epoch } }); // BBR-1：jobFence 携带 owner // B-B（R-5/I-D）：标记在提交事务内 + 代次权威 fence
+    if (c.reason === "evidence_gate_pending") { // P2-FIX-2：II-P2 候选隔离终态（supersedes 分支同契约）
+      const evidenceQuarantine = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
+      try { fs.mkdirSync(path.dirname(evidenceQuarantine), { recursive: true }); fs.appendFileSync(evidenceQuarantine, JSON.stringify(rec) + "\n"); } catch (e) { console.error("[memory] evidence gate candidate quarantine write failed:", e.message); }
+      audit("candidate_evidence_gate_quarantined", { eid: rec.eid, sessionId: sid });
+      return true;
+    }
     // M0-B B-A（R-7）：supersedes_conflict = 终态拒绝（目标行已被用户动作移出 active 链，迟到候选重试永不可能成功）——
     // 标记与审计由 commitMemoryTx 终态出口负责；此处审计消费端视角（终态丢弃）
     if (c.reason === "supersedes_conflict") audit("candidate_supersedes_conflict", { eid: rec.eid, supersedesId });
