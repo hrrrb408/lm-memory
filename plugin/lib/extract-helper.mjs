@@ -159,13 +159,21 @@ if (!job.inputSnapshot) {
   try {
     rdbDg = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
     const jobKeyDg = encodeJobKey(String(job.sessionId), String(job.rev));
+    // P3-FIX-2（外审源码审查项）：Helper 与 Server 对 extract_jobs.protocol 的权威判断统一——
+    // 账本登记 protocol='ii-p2' 但 manifest 行缺失 → 不得当作合法历史旧协议放行（fail-closed）。
+    const protoRowDg = rdbDg.prepare("SELECT protocol FROM extract_jobs WHERE session_id=? AND revision=?").get(String(job.sessionId), String(job.rev));
+    if (protoRowDg && protoRowDg.protocol === 'ii-p2') {
+      audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_authority_ii_p2_missing_manifest", jobKey: String(jobKeyDg).slice(0, 12) });
+      console.error(`[extract] ${job.sessionId}: 账本登记 ii-p2 但 manifest 缺失——不得按旧协议放行（与 Server 判定统一），拒绝提炼（job 保留）`);
+      process.exit(3);
+    }
     const gateRow = rdbDg.prepare("SELECT 1 FROM trusted_manifests WHERE job_id=? LIMIT 1").get(jobKeyDg);
     if (gateRow) {
       audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_downgrade_rejected", jobKey: String(jobKeyDg).slice(0, 12) });
       console.error(`[extract] ${job.sessionId}: 权威登记在场但协议字段缺失——不得降级为历史旧协议，拒绝提炼（job 保留）`);
       process.exit(3);
     }
-    // 查询成功且无登记 = confirmed legacy（既有放行路径继续）
+    // 查询成功且无登记、账本协议非 ii-p2 = confirmed legacy（既有放行路径继续）
   } catch (e) {
     // TD-P2-01：查询异常（库/表缺失或损坏）= unknown——权威状态无法确认，拒绝放行（job 保留重试）。
     audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_authority_unknown", error: String(e.message || e).slice(0, 80) });

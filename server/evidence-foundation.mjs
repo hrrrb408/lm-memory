@@ -41,6 +41,12 @@ function normalizeEntries(entries) {
     })
     .sort((a, b) => (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0));
 }
+/** P3-FIX-2：快照 ID 公式单一事实源导出（createSnapshot 内部公式原样搬出——事务内最终验证重算用，杜绝 inline 漂移）。 */
+export function snapshotIdOf(scope, entries) {
+  const enc = canonicalEntriesEncoding(entries);
+  return sha256Hex(`lm-snapshot-v1\u0000${String(scope)}\u0000${enc}`);
+}
+
 /** FIX-II-1 完整绑定校验基准：规范编码覆盖全部绑定字段。 */
 export function manifestHashOf({ jobId, epoch, snapshotId, scope, entries }) {
   const payload = JSON.stringify({

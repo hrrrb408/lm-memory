@@ -552,3 +552,205 @@ test('P3-G5-11 旧协议全链无回归 + Agent 手工写入（MCP remember）�
   }
   assert.equal(hand, 1, '手工写入落库（无 jobFence 路径不受 II-P3 复检影响）');
 }, { timeout: 120_000 });
+
+// ==================== P3-FIX-1/2 独立外审最小收口（先红灯后实现） ====================
+import { manifestHashOf, snapshotIdOf } from '../server/evidence-foundation.mjs';
+
+// 构造完全自洽的指定代次 manifest 行（快照+清单按规范公式生成——绿灯后须过 FIX-2 完整验证）
+function craftManifestRow(fdb, { jobId, epoch, entries, scope = 'extract' }) {
+  const snapshotId = snapshotIdOf(scope, entries);
+  const manifestHash = manifestHashOf({ jobId, epoch, snapshotId, scope, entries });
+  fdb.prepare("INSERT OR REPLACE INTO evidence_snapshots (snapshot_id, scope, entries, snapshot_hash, created_at) VALUES (?,?,?,?,?)")
+    .run(snapshotId, scope, JSON.stringify(entries), snapshotId, new Date().toISOString());
+  fdb.prepare("INSERT OR REPLACE INTO trusted_manifests (job_id, epoch, snapshot_id, scope, entries, manifest_hash, created_at) VALUES (?,?,?,?,?,?,?)")
+    .run(jobId, epoch, snapshotId, scope, JSON.stringify(entries), manifestHash, new Date().toISOString());
+  return { snapshotId, manifestHash };
+}
+
+// FIX-1 验收 A：同 Job 两个合法执行代次并存 → 当前代次正确提交且 deps 仅来自当前权威清单
+test('P3-FIX-1A 双代次并存：当前代次（epoch2）候选正确提交且 deps 仅来自当前权威清单（外审 §五 A）', async (t) => {
+  const dir = temp(t, 'iip3-fix1a-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-fix1a';
+  // 基线：epoch1 派发（manifest epoch1 建立；候选提交与否不影响——两种历史形态都成立）
+  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['FIX1-A 输入甲', 'FIX1-A 输入乙'], tag: 'F1A-a' });
+  const dW = Date.now() + 45000;
+  let row = null, man1 = null;
+  while (Date.now() < dW) {
+    row = db1(dir, 'SELECT owner, lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    man1 = db1(dir, 'SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    if (row && man1) break;
+    await sleep(500);
+  }
+  assert.ok(row && man1, 'epoch1 权威在场');
+  // 接管完成行态（加速等价，同 G5-4/G5-13 认可口径）：当前代次 epoch2 + 有效租约
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare("UPDATE extract_jobs SET status='running', lease_epoch=2, lease_until='2027-01-01T00:00:00.000Z' WHERE session_id=? AND revision=?").run(sid, rev);
+  craftManifestRow(fdb, { jobId: encodeJobKey(sid, rev), epoch: 2, entries: JSON.parse(man1.entries) }); // 当前代次清单（全集自洽）
+  fdb.close();
+  // 当前代次候选注入（epoch=2 匹配）
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-fix1a-cur', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '当前代次候选（deps 须来自 epoch2 清单）', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: row.owner, epoch: 2 }) + '\n');
+  const d = Date.now() + 40000;
+  let mem = null, deps = [];
+  while (Date.now() < d) {
+    mem = db1(dir, "SELECT id FROM memories WHERE content LIKE '%当前代次候选%' AND status='active'");
+    deps = mem ? dbq(dir, 'SELECT epoch, evidence_identity FROM memory_evidence_deps WHERE memory_id=?', mem.id) : [];
+    if (mem && deps.length >= 1) break;
+    await sleep(500);
+  }
+  assert.ok(mem, '当前代次候选正确提交（旧实现取任意 epoch → 误隔离）');
+  assert.equal(deps.length, 2, 'deps 来自当前权威清单（epoch2 全集 2 条）');
+  assert.ok(deps.every((r) => r.epoch === 2), 'deps epoch 绑定当前代次（不借用历史 epoch1）');
+}, { timeout: 120_000 });
+
+// FIX-1 验收 B：历史清单中独立撤销的来源不误伤当前合法清单
+test('P3-FIX-1B 历史清单独立撤销来源不误伤当前清单：epoch1 含 srcA（已撤）+ 当前 epoch2 仅含干净 srcB → 提交', async (t) => {
+  const dir = temp(t, 'iip3-fix1b-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-fix1b';
+  const { rev, items } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['历史清单来源甲', '当前清单来源乙'], tag: 'F1B-a' });
+  const dW = Date.now() + 45000;
+  let row = null, man1 = null;
+  while (Date.now() < dW) {
+    row = db1(dir, 'SELECT owner, lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    man1 = db1(dir, 'SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    if (row && man1) break;
+    await sleep(500);
+  }
+  assert.ok(row && man1, 'epoch1 权威在场');
+  // 当前代次清单=干净子集（仅 srcB——srcA 已被证据门剔除的历史形态）
+  const cleanEntry = JSON.parse(man1.entries).filter((e) => e.identity === items[1].identity);
+  assert.equal(cleanEntry.length, 1, '干净子集构造');
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare("UPDATE extract_jobs SET status='running', lease_epoch=2, lease_until='2027-01-01T00:00:00.000Z' WHERE session_id=? AND revision=?").run(sid, rev);
+  craftManifestRow(fdb, { jobId: encodeJobKey(sid, rev), epoch: 2, entries: cleanEntry });
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE identity=?').run(new Date().toISOString(), items[0].identity); // 独立撤销 srcA（仅历史清单含它）
+  fdb.close();
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-fix1b-cur', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '当前清单候选（历史清单撤销不误伤）', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: row.owner, epoch: 2 }) + '\n');
+  const d = Date.now() + 40000;
+  let mem = null, revokedRej = null;
+  while (Date.now() < d) {
+    mem = db1(dir, "SELECT id FROM memories WHERE content LIKE '%当前清单候选%' AND status='active'");
+    revokedRej = auditLog(dir).split('\n').filter((l) => l.includes('candidate_evidence_revoked_rejected')).pop() ?? null;
+    if (mem) break;
+    await sleep(500);
+  }
+  assert.ok(mem, '当前合法清单候选正确提交（旧实现取历史 epoch1 → 误判 evidence_revoked）');
+  assert.ok(!revokedRej || !auditLog(dir).split('\n').filter((l) => l.includes(revokedRej.slice(0, 30))).length, '无历史清单撤销误拒');
+  const deps = dbq(dir, 'SELECT evidence_identity, epoch FROM memory_evidence_deps WHERE memory_id=?', mem.id);
+  assert.equal(deps.length, 1, 'deps=当前清单（仅干净 srcB）');
+  assert.equal(deps[0].epoch, 2, 'deps epoch=当前代次');
+}, { timeout: 120_000 });
+
+// FIX-2 验收 C-1：空权威依赖清单 → 拒绝零有效记忆（不允许新协议产生有效记忆但依赖为空）
+test('P3-FIX-2C1 空权威依赖清单拒绝：entries=[] 提交必须拒绝（外审实验 ok=true/memories=1/deps=0 反例闭合）', async (t) => {
+  const dir = temp(t, 'iip3-fix2c1-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-fix2c1';
+  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['空清单场景输入'], tag: 'F2C1-a' });
+  const dW = Date.now() + 45000;
+  let row = null;
+  while (Date.now() < dW) {
+    row = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (row) break;
+    await sleep(500);
+  }
+  assert.ok(row, '账本行在场');
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const jobKey = encodeJobKey(sid, rev);
+  fdb.prepare('DELETE FROM trusted_manifests WHERE job_id=?').run(jobKey);
+  craftManifestRow(fdb, { jobId: jobKey, epoch: 1, entries: [] }); // 空权威清单（自洽公式——旧实现完整性验证缺失即放行）
+  fdb.close();
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-fix2c1', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '空清单候选不得成为有效记忆', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: row.owner, epoch: row.lease_epoch }) + '\n');
+  const d = Date.now() + 40000;
+  let mem = 0;
+  while (Date.now() < d) {
+    mem = dbq(dir, "SELECT id FROM memories WHERE content LIKE '%空清单候选%'").length;
+    if (mem > 0) break;
+    await sleep(500);
+  }
+  assert.equal(mem, 0, '空权威依赖清单 → 拒绝（零有效记忆——不允许记忆有效但依赖为空）');
+  assert.equal(dbq(dir, 'SELECT memory_id FROM memory_evidence_deps').length, 0, '零空依赖边');
+}, { timeout: 120_000 });
+
+// FIX-2 验收 C-2：manifest scope/hash 异常 → 拒绝（外审实验 ok=true/memories=1/deps=1 反例闭合）
+test('P3-FIX-2C2 manifest scope 与 hash 异常拒绝：重算不匹配即拒（自洽 entries 不豁免）', async (t) => {
+  const dir = temp(t, 'iip3-fix2c2-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-fix2c2';
+  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['hash 异常场景输入'], tag: 'F2C2-a' });
+  const dW = Date.now() + 45000;
+  let row = null;
+  while (Date.now() < dW) {
+    row = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (row) break;
+    await sleep(500);
+  }
+  assert.ok(row, '账本行在场');
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const jobKey = encodeJobKey(sid, rev);
+  const man1 = fdb.prepare('SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=1').get(jobKey);
+  // scope 改写 + manifest_hash 伪造（entries 自洽——旧实现仅比 entries 字节 → 放行）
+  fdb.prepare("UPDATE trusted_manifests SET scope='wrong-scope', manifest_hash=? WHERE job_id=? AND epoch=1").run('f'.repeat(64), jobKey);
+  const snapId = snapshotIdOf('extract', JSON.parse(man1.entries));
+  fdb.close();
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-fix2c2', sessionId: sid, date: '2026-12-10', kind: 'fact', content: 'hash 异常候选不得成为有效记忆', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: row.owner, epoch: row.lease_epoch }) + '\n');
+  const d = Date.now() + 40000;
+  let mem = 0, rejected = false;
+  while (Date.now() < d) {
+    mem = dbq(dir, "SELECT id FROM memories WHERE content LIKE '%hash 异常候选%'").length;
+    rejected = auditLog(dir).includes('candidate_evidence_authority_failed') || auditLog(dir).includes('candidate_evidence_revoked_rejected');
+    if (mem > 0 || rejected) break;
+    await sleep(500);
+  }
+  assert.equal(mem, 0, 'scope/hash 异常 → 零有效记忆（重算验证不匹配即拒）');
+  assert.ok(rejected, '异常权威状态明确拒绝（不降级旧协议）');
+}, { timeout: 120_000 });
+
+// FIX-2 补项：Helper 与 Server 对 extract_jobs.protocol 的权威判断统一
+test('P3-FIX-2H Helper 协议权威统一：账本登记 ii-p2 但 manifest 缺失 → Helper 不得按旧协议放行（外审 §三 源码审查项）', async (t) => {
+  const dir = temp(t, 'iip3-fix2h-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  // 手工账本行：protocol='ii-p2' 登记在场 + manifest 无行（权威缺失形态）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, legacy_fenced, protocol, updated_at) VALUES ('session-fix2h', '2026-12-10T00:00:00.000Z', 'running', 1, 'srv-fix2h', 1, '2027-01-01T00:00:00.000Z', 0, 'ii-p2', ?)").run(new Date().toISOString());
+  fdb.close();
+  const job = {
+    sessionId: 'session-fix2h', rev: '2026-12-10T00:00:00.000Z', date: '2026-12-10', cwd: WS,
+    texts: ['Helper protocol 统一场景输入'], // 表面旧协议形态（无 protocol/inputSnapshot）
+    llm: { baseURL: `http://127.0.0.1:${mockPort}`, apiKeyEnv: 'LM_TEST_KEY', model: 'mock' },
+  };
+  fs.mkdirSync(path.join(dir, 'extraction-jobs'), { recursive: true });
+  const snap = path.join(dir, 'fix2h-job.json');
+  fs.writeFileSync(snap, JSON.stringify(job), { mode: 0o600 });
+  currentTag = 'FIX2H';
+  const code = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [HELPER, snap], { env: { ...process.env, LM_MEMORY_DIR: dir, LM_TEST_KEY: 'test', LM_JOB_OWNER: 'srv-fix2h', LM_JOB_EPOCH: '1' }, stdio: 'ignore' });
+    ch.on('exit', (c) => resolve(c));
+  });
+  assert.equal(code, 3, '账本 protocol=ii-p2 但 manifest 缺失 → Helper 拒绝（与 Server 判定统一）');
+  const rej = auditLog(dir).split('\n').filter((l) => l.includes('protocol_authority_ii_p2_missing_manifest') || l.includes('protocol_downgrade_rejected')).pop();
+  assert.ok(rej, 'Helper 拒绝审计在场（协议权威统一）');
+  assert.equal(hitsByTag.filter((h) => h.tag === 'FIX2H').length, 0, '零模型外发');
+}, { timeout: 60_000 });
+
+// FIX-2 补项：v4 重启验证覆盖新增 protocol 必要字段（源码审查项——最小目标行为断言）
+test('P3-FIX-2V v4 重启验证覆盖 protocol 必要字段：v4 快路径含 protocol 列断言（源码+行为双验证）', async (t) => {
+  const fs2 = await import('node:fs');
+  const src = fs2.readFileSync(SERVER, 'utf8');
+  // v4 快路径必须验证 protocol 列（外审 §三：v4 重启验证应覆盖新增 protocol 必要字段）
+  assert.ok(/schemaVersion === "4"[\s\S]{0,400}protocol/.test(src), 'v4 快路径验证含 protocol 列断言（源码形态）');
+  // 行为验证：v4 库正常重启通过（迁移段行为已在 iip1-migration 覆盖——此处验证 v4 快路径不因新断言误伤）
+  const dir = temp(t, 'iip3-fix2v-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const ver = db1(dir, "SELECT value FROM meta WHERE key='schema_version'").value;
+  assert.equal(ver, '4', 'v4 库正常启动（快路径验证通过）');
+  const protoOk = db1(dir, "SELECT count(*) n FROM pragma_table_info('extract_jobs') WHERE name='protocol'").n;
+  assert.equal(protoOk, 1, 'protocol 列在场');
+}, { timeout: 60_000 });

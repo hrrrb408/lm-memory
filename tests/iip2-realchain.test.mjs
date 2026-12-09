@@ -410,6 +410,116 @@ test('P2-F3-8b（P3 语义）快照缺失 unconfirmed 候选隔离持久化故�
   assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, baselineMem, '重放后仍零有效记忆新增');
 }, { timeout: 180_000 });
 
+// ---------- workspace 隔离边界 ----------
+test('P2-F3-9 workspace 隔离边界明确：同 sid/seq 不同 workspace → 身份不同（真实 capture 形态）', () => {
+  const w1 = encodeEvidenceIdentity('/tmp/ws-one', 'session-x', 3);
+  const w2 = encodeEvidenceIdentity('/tmp/ws-two', 'session-x', 3);
+  assert.notEqual(w1, w2, 'workspace 入身份（边界明确）');
+  assert.equal(w1, encodeEvidenceIdentity('/tmp/ws-one', 'session-x', 3), '同 workspace 复算一致');
+});
+
+// ---------- 断言 D：首次请求后撤销权威 → 后续实际请求被拒 ----------
+test('P2-F3-10 首次请求后撤销来源/执行权威 → 后续实际请求被拒（外审纠偏断言 D：每次实际发送前复检）', async (t) => {
+  // 场景1：撤销来源（证据撤销权威）——挂起首请求制造真实窗口
+  {
+    const dir = temp(t, 'iip2-rc10a-');
+    const child = await spawnServer(dir);
+    t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+    holdRequests = true;
+    await dispatchTask(t, dir, { sid: 'session-rc-hold', rev: new Date().toISOString(), texts: ['请求间撤销来源输入'], tag: 'F3-10a' });
+    const d0 = Date.now() + 30000;
+    while (Date.now() < d0 && !hitsByTag.some((h) => h.tag === 'F3-10a')) await sleep(300);
+    assert.ok(hitsByTag.some((h) => h.tag === 'F3-10a'), '首次请求已发出并被挂起（窗口就绪）');
+    const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+    fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=?').run(new Date().toISOString()); // 窗口内撤销来源
+    fdb.close();
+    holdRequests = false;
+    releaseHeld(); // 首响应放行 → helper 进入摘要请求 → 请求前权威复检
+    let revAudit = null;
+    const d1 = Date.now() + 30000;
+    while (Date.now() < d1) {
+      const hit = auditLog(dir).split('\n').filter((l) => l.includes('extract_revoked_evidence_before_request')).pop();
+      if (hit) { revAudit = JSON.parse(hit); break; }
+      await sleep(400);
+    }
+    assert.ok(revAudit, '后续实际请求前权威复检拒绝审计在场');
+    assert.match(String(revAudit.stage ?? ''), /^llm-attempt/, '拒绝发生在请求前（非响应后）');
+    await sleep(8000); // 迟到窗口收敛（无第二请求的稳定基线）
+    const after = hitsByTag.filter((h) => h.tag === 'F3-10a').length;
+    assert.equal(after, 1, '撤销后零新增模型请求（首请求唯一）');
+    const memRows = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract'");
+    assert.equal(memRows.length, 0, '撤销后候选未消费为有效记忆（exit 3 job 保留）');
+    child.kill('SIGKILL');
+  }
+  // 场景2：撤销执行权威（M0-A 事实源收紧）——同窗口形态
+  {
+    const dir = temp(t, 'iip2-rc10b-');
+    const child = await spawnServer(dir);
+    t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+    holdRequests = true;
+    await dispatchTask(t, dir, { sid: 'session-rc-hold2', rev: new Date().toISOString(), texts: ['请求间撤销授权输入'], tag: 'F3-10b' });
+    const d0 = Date.now() + 30000;
+    while (Date.now() < d0 && !hitsByTag.some((h) => h.tag === 'F3-10b')) await sleep(300);
+    assert.ok(hitsByTag.some((h) => h.tag === 'F3-10b'), '首次请求已发出并被挂起（窗口就绪）');
+    writeConfigSource(dir, { allowRemote: false }); // 窗口内撤销执行授权（事实源）
+    holdRequests = false;
+    releaseHeld();
+    let revAudit = null;
+    const d1 = Date.now() + 30000;
+    while (Date.now() < d1) {
+      const hit = auditLog(dir).split('\n').filter((l) => l.includes('extract_revoked_mid_run')).pop();
+      if (hit) { revAudit = JSON.parse(hit); break; }
+      await sleep(400);
+    }
+    assert.ok(revAudit, '执行权威撤销后外呼终止审计在场');
+    assert.equal(revAudit.stage, 'llm-attempt', '终止发生在下一次实际请求前');
+    await sleep(8000);
+    const after = hitsByTag.filter((h) => h.tag === 'F3-10b').length;
+    assert.equal(after, 1, '授权撤销后零新增模型请求（首请求唯一）');
+    child.kill('SIGKILL');
+  }
+}, { timeout: 180_000 });
+
+// ---------- 断言 E：新协议无历史上下文 + 旧协议保持原行为 ----------
+test('P2-F3-11 新协议无历史上下文 + 旧协议保持原行为（外审纠偏断言 E：previousMemories 仅 ii-p2 禁用）', async (t) => {
+  const dir = temp(t, 'iip2-rc11-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-rc-legacy';
+  // seed 历史记忆（Server previousMemories 查询的命中源：auto-extract active + session 标签）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const ts = new Date().toISOString();
+  fdb.prepare("INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at) VALUES ('fact', '历史上下文事实种子', ?, 'auto-extract', 'active', ?, ?)").run(`auto,session:${sid}`, ts, ts);
+  fdb.close();
+  // 场景1：ii-p2 新协议 → previousMemories 强制空（无历史上下文——Server DB 查询≠历史来源完整可信）
+  const r1 = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['新协议输入'], tag: 'F3-11a' });
+  const snapPath1 = path.join(dir, 'extraction-jobs', 'work', encodeJobKey(sid, r1.rev), 'e1', 'input.json');
+  assert.ok(fs.existsSync(snapPath1), '新协议派发快照在场');
+  const snap1 = JSON.parse(fs.readFileSync(snapPath1, 'utf8'));
+  assert.deepEqual(snap1.previousMemories, [], 'ii-p2 新协议无历史上下文（previousMemories 强制空）');
+  assert.equal(snap1.inputSnapshot.includesPreviousMemories, false, 'inputsHash 绑定声明不含 previousMemories');
+  // 场景2：旧协议（无 protocol/evidenceInputs——真实历史形态）→ previousMemories 原行为 + 候选直通
+  const rev2 = new Date(Date.now() + 2000).toISOString();
+  const r2 = await dispatchTask(t, dir, { sid, rev: rev2, texts: ['旧协议输入甲', '旧协议输入乙'], legacy: true, tag: 'F3-11b' });
+  const snapPath2 = path.join(dir, 'extraction-jobs', 'work', encodeJobKey(sid, r2.rev), 'e1', 'input.json');
+  assert.ok(fs.existsSync(snapPath2), '旧协议派发快照在场');
+  const snap2 = JSON.parse(fs.readFileSync(snapPath2, 'utf8'));
+  assert.ok(Array.isArray(snap2.previousMemories) && snap2.previousMemories.length >= 1, '旧协议 previousMemories 原行为（Server 查询填充不清空）');
+  assert.equal(snap2.protocol, undefined, '旧协议无协议标记');
+  assert.equal(snap2.inputSnapshot, undefined, '旧协议无输入快照（既有行为）');
+  // 旧协议候选直通为有效记忆（无 trusted_manifests 行 → 不经证据门——原行为）
+  const d = Date.now() + 50000;
+  let legacyMem = 0, doneRow = null;
+  while (Date.now() < d) {
+    legacyMem = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND tags LIKE ? AND status='active'", `%session:${sid}%`).length;
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev2);
+    if (legacyMem >= 2 && doneRow?.status === 'done') break; // seed + 旧协议直通候选 + 账本结算完成
+    await sleep(500);
+  }
+  assert.ok(legacyMem >= 2, '旧协议候选直通为有效记忆（不经证据门——原行为保持）');
+  assert.equal(doneRow?.status, 'done', '旧协议账本正常结算（原行为）');
+}, { timeout: 180_000 });
+
 // ---------- 断言 B.3：真实执行权威变化（接管行态）后的请求拒绝 ----------
 test('P2-F3-13 真实执行权威变化后原代次后续实际请求被拒（外审微调 B：M0-B 接管验证，非 M0-A 授权撤销）', async (t) => {
   const dir = temp(t, 'iip2-rc13-');
