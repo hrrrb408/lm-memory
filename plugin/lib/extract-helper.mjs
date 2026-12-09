@@ -15,6 +15,7 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { createEvidenceFoundation, evidenceContentHash } from "../../server/evidence-foundation.mjs"; // II-P2 P2-FIX-1：只读连接上的权威读函数（effectiveRevoked/getEvidence）+ 同源输入哈希公式
+let rFound = null; // 权威读函数实例（消费校验时初始化；每次模型请求前的撤销复核复用）
 import { checkSecret, filterTextsForLLM } from "../../server/guards.mjs";
 
 const jobPath = process.argv[2];
@@ -65,7 +66,7 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
     }
     // ③P2-FIX-1.3：实际冻结输入（job.texts）与权威 input_hash 的对应关系及顺序完整性——
     // 逐条重算每条输入的 inputHash 与 manifest entries.input_hash 按序比对；entries 与 texts 数量必须一致。
-    const rFound = createEvidenceFoundation(rdb); // 只读连接上的读函数（effectiveRevoked/getEvidence；写函数不会被调用）
+    rFound = createEvidenceFoundation(rdb); // 只读连接上的读函数（effectiveRevoked/getEvidence；写函数不会被调用）
     const manEntries = JSON.parse(man.entries);
     const jobInputHashes = (job.texts ?? []).map((t) => evidenceContentHash(t)); // 与 capture 端同源公式（纯 sha256，单一事实源）
     if (manEntries.length !== jobInputHashes.length) {
@@ -199,6 +200,24 @@ async function llm(prompt) {
       return null;
     }
     try {
+      // P2-FIX-1⑥：每次新的模型请求/重试/重发之前复检来源撤销状态（继承 M0-A 每次外呼前权限检查的同位语义）。
+      // 权威 manifest 逐条 effectiveRevoked（含 alias 继承）——任一撤销 → 终止外呼（job 保留，exit 3 与消费校验同语义）。
+      // 每次复核实时开只读连接（不复用已关闭连接的实例——"database is not open" 教训）。
+      if (job.inputSnapshot && Array.isArray(job.inputSnapshot.entries)) {
+        const rdbLive = new DatabaseSync(path.join(MEM_DIR, "memory.db"), { readOnly: true });
+        const fLive = createEvidenceFoundation(rdbLive);
+        let revokedHit = null;
+        for (const en of job.inputSnapshot.entries) {
+          const eff = fLive.effectiveRevoked(en.identity);
+          if (eff.revoked) { revokedHit = { identity: String(en.identity).slice(0, 12), via: String(eff.via ?? "").slice(0, 12), failClosed: eff.failClosed ?? "" }; break; }
+        }
+        rdbLive.close();
+        if (revokedHit) {
+          audit("extract_revoked_evidence_before_request", { sessionId: job.sessionId, stage: "pre-request", ...revokedHit });
+          console.error(`[extract] ${job.sessionId}: 权威输入已撤销（${revokedHit.via || revokedHit.failClosed || "self"}），模型请求前拒绝（job 保留）`);
+          process.exit(3);
+        }
+      }
       const r = await postWithBoundRedirects(new URL(`${BASE}/chat/completions`), {
         model: MODEL, messages: [{ role: "user", content: prompt }], max_tokens: 2500, temperature: 0,
       });
@@ -209,7 +228,7 @@ async function llm(prompt) {
       if (ch.finish_reason === "length") throw new Error("finish_reason=length (truncated)"); // 截断输出不可信
       if (typeof ch.message?.content === "string") return ch.message.content; // 空串也是合法响应（模型判空）
       throw new Error("no content");
-    } catch {}
+    } catch (e) { audit("extract_llm_attempt_error", { sessionId: job.sessionId, attempt: i + 1, error: String(e.message || e).slice(0, 120) }); } // P2-FIX-3：不再静默吞错（外审 §四——LLM 失败原因可定位）
     await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
   }
   return null; // 3 次重试后仍失败
@@ -277,7 +296,7 @@ const texts = filt.texts;
 // P2-FIX-1.5：确定性转换对账——freeze 输入（inputsHash）→ filter 后实际进入 prompt 组装的文本（filteredInputsHash）。
 // filterTextsForLLM 为纯函数：外部以同输入复算即可对账（filteredInputsHash ≠ inputsHash 仅当发生 optout 剔除/凭据脱敏）。
 // 命名声明：两个哈希均为「任务冻结输入/转换后输入」字节绑定，非最终 prompt 字节哈希（prompt 由窗口规则在请求时构造）。
-const filteredInputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(texts)}\u0000${JSON.stringify(job.previousMemories ?? [])}`, "utf8").digest("hex");
+const filteredInputsHash = createHash("sha256").update(`lm-inputs-v1\u0000${JSON.stringify(texts)}`, "utf8").digest("hex"); // P2-FIX-1.7 最终裁决：ii-p2 不提供 previousMemories（公式与 Server 同源）
 audit("helper_input_transformed", { sessionId: job.sessionId, inputsHash: String(job.inputSnapshot?.inputsHash ?? "").slice(0, 16), filteredInputsHash: filteredInputsHash.slice(0, 16), textsIn: (job.texts || []).length, textsOut: texts.length });
 if (filt.dropped || filt.redacted) audit("extract_input_filtered", { sessionId: job.sessionId, dropped: filt.dropped, redacted: filt.redacted });
 if (!texts.length) { audit("extract_skipped_all_filtered", { sessionId: job.sessionId }); process.exit(0); } // BCR-3：不删输入快照（不可变；终态清理归 server sweepTerminalJobs 幂等）
@@ -323,8 +342,7 @@ ${transcript}
 - 每条 content 一句原子主张，中文，≤120字，自包含（不知道会话上下文也能懂）
 - todo 必须含时间线索（如"明天""下周"）
 - 任何条目出现相对时间（昨天/上周/上个月等）都换算出绝对日期（以该条 message_date 为锚，unknown 时保留不确定性，不得使用采集日替代）——相对时间不锚定是时间类问题的最大失分源
-- 若明确纠正下列已有主张，输出 supersedes_id（对应旧 id）以及 evidence_quote（逐字引用本次用户纠正原文）。只是相关、历史事件或未明确变化时不要取代。
-已有主张：${JSON.stringify(job.previousMemories || [])}
+- 若明确纠正过的事实，按最终表述提炼或直接跳过（ii-p2 任务不注入 previousMemories——历史来源继承由 III 批次完成后恢复）
 - 最多 4 条，没有就输出空数组
 - 输出纯 JSON 数组，如 [{"kind":"preference","content":"..."}]`;
 

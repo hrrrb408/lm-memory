@@ -135,7 +135,7 @@ test('P2-F3-2/3 同文本不同 seq 独立对照 + 替身输入与权威快照�
   assert.notEqual(ev[0].identity, ev[1].identity, '权威库独立两行');
   // detached Helper 启动+校验+filter 有秒级延迟（并发跑时更慢）——轮询等待 transformed 审计
   let tr = null;
-  const trDeadline = Date.now() + 15000;
+  const trDeadline = Date.now() + 25000;
   while (Date.now() < trDeadline) {
     const l2 = auditLog(dir);
     tr = l2.split('\n').filter((l) => l.includes('helper_input_transformed')).map((l) => JSON.parse(l)).pop() ?? null;
@@ -222,7 +222,7 @@ test('P2-F3-6 真实新旧代次处置：租约过期 → BCR-4 接管产生 epo
   fdb2.prepare("UPDATE extract_jobs SET lease_until='2026-01-01T00:00:00.000Z' WHERE lease_epoch=1").run();
   fdb2.close();
   // BCR-4 接管（10s 节拍）→ epoch 2 → 证据门（已撤输入）→ no_valid_inputs → archiveGateFail CAS（epoch 2 failed）
-  const gateDeadline = Date.now() + 30000;
+  const gateDeadline = Date.now() + 45000; // B4-03R 同款：并发负载下 BCR-4 10s 节拍偶发延迟——窗口放宽（时序脆弱缓和，非语义弱化）
   let log = '';
   while (Date.now() < gateDeadline) {
     log = auditLog(dir);
@@ -273,6 +273,10 @@ test('P2-F3-8 II-P2 候选零有效记忆新增 + 隔离处置可恢复 + 不产
     isoLines = fs.existsSync(isoFile) ? fs.readFileSync(isoFile, 'utf8').split('\n').filter((l) => l.trim()) : [];
     if (isoLines.length >= 1) break;
     await sleep(500);
+  }
+  if (isoLines.length < 1) {
+    const hl = auditLog(dir).split('\n').filter(l=>l.includes('extract-helper')||l.includes('ingest_candidates')||l.includes('evidence_gate')).map(l=>l.slice(0,180));
+    console.error('[F3-8-diag] quarantine absent; helper/server audit tail:', hl.slice(-8).join(' || '));
   }
   assert.ok(isoLines.length >= 1, '候选隔离保留（可恢复数据在场）');
   const memRows = dbq(dir, "SELECT kind, content, tags, status FROM memories WHERE source='auto-extract'");
