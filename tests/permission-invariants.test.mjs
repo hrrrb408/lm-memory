@@ -420,7 +420,19 @@ test('R4-P103b embed 失败重试路径：每次重试初始化都重新过授�
 
 const HELPER = path.join(ROOT, 'plugin', 'lib', 'extract-helper.mjs');
 
-function runHelper(t, dir, job, env = {}, waitMs = 30000) {
+async function runHelper(t, dir, job, env = {}, waitMs = 30000) {
+  // II-P3 TD-P2-01 生产前提补齐：helper 消费前协议权威检查需要库在场（生产环境 server 必建）——
+  // 测试环境无库时短启动一次 server（建表/迁移）后即杀（R5-P104f bootstrap 同款形态）。
+  if (!fs.existsSync(path.join(dir, 'memory.db'))) {
+    const boot = spawn(process.execPath, [SERVER], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: 'ignore' });
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      try { if (fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8').includes('"op":"server_started"')) break; } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    try { boot.kill('SIGKILL'); } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+  }
   const exitCode = new Promise((resolve) => {
     const ch = spawn(process.execPath, [HELPER, job], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0', ...env }, stdio: 'ignore' });
     const poll = setInterval(() => { if (ch.exitCode !== null) { clearInterval(poll); resolve(ch.exitCode); } }, 150);

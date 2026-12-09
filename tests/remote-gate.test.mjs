@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -1042,11 +1042,18 @@ test('M5 撤销后启动 worker：历史 env 残留在场也不派发不外发�
 
 // ---------- M6：第一次 fetch 失败后撤销 → 重试被拒（helper 每次外呼前重验授权） ----------
 
+// II-P3 TD-P2-01 生产前提补齐：helper 消费前协议权威检查需要库在场（生产环境 server 必建）——
+// 测试环境短启动一次 server（建表/迁移）后即杀（R1f bootstrap 同款形态）。
+function bootstrapDbSync(dir) {
+  spawnSync(process.execPath, [SERVER], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, input: '', timeout: 30000, killSignal: 'SIGTERM' });
+}
+
 test('M6 helper 首呼失败 + 同刻撤销 → 重试在出口处被拒（零重试外呼，job 保留）', async (t) => {
   const { saveSettings } = await settings();
   const http = await import('node:http');
   withGlobalRemote(t);
   const dir = temp(t, 'lm-gate-m6-');
+  bootstrapDbSync(dir); // TD-P2-01 生产前提：权威库在场（unknown 判定的合法环境）
   let hits = 0;
   const stub = http.createServer((req, res) => {
     req.resume(); hits++;
@@ -1119,6 +1126,7 @@ test('M8 仅授 embed：extract 在判定层与 helper 出口双层拒绝，embe
   const http = await import('node:http');
   withGlobalRemote(t);
   const dir = temp(t, 'lm-gate-m8-');
+  bootstrapDbSync(dir); // TD-P2-01 生产前提：权威库在场（unknown 判定的合法环境）
   const s = saveSettings(dir, { allowRemote: false, remoteAuthorizations: { embed: { enabled: true } } });
   assert.equal(s.ok, true, JSON.stringify(s.fields || s));
   assert.equal(resolveRuntimePolicy(dir, 'embed').allowed, true, 'embed 独立授权生效');
@@ -1232,6 +1240,7 @@ test('M10 凭据-端点绑定：不匹配组合拒绝；loopback/声明例外明
   const { saveSettings } = await settings();
   const http = await import('node:http');
   const dir = temp(t, 'lm-gate-m10-');
+  bootstrapDbSync(dir); // TD-P2-01 生产前提：权威库在场（unknown 判定的合法环境）
   let hits = 0;
   const stub = http.createServer((req, res) => { req.resume(); hits++; res.end('{}'); });
   await new Promise((r) => stub.listen(0, '127.0.0.1', r));
@@ -1269,6 +1278,7 @@ test('M11 已授权正常链路：授权 + loopback stub + 合成凭据 → 完�
   withGlobalRemote(t);
   const KEY = randomBytes(24).toString('hex'); // 合成凭据
   const dir = temp(t, 'lm-gate-m11-');
+  bootstrapDbSync(dir); // TD-P2-01 生产前提：权威库在场（unknown 判定的合法环境）
   let hits = 0; let authSeen = null;
   const stub = http.createServer((req, res) => {
     let body = ''; req.on('data', (c) => { body += c; });

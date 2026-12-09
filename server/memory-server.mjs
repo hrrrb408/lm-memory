@@ -476,7 +476,7 @@ let evidenceFoundation = null; // 模块级：II-P2/P3 接入点；本批不挂�
 try {
   const evidenceFoundationReady = (() => {
     const tableSql = (name) => db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(name)?.sql ?? "";
-    const REQUIRED_TABLES = ["evidence", "evidence_alias", "evidence_snapshots", "trusted_manifests", "pending_invalidations"];
+    const REQUIRED_TABLES = ["evidence", "evidence_alias", "evidence_snapshots", "trusted_manifests", "pending_invalidations"]; // v3 五表契约（v4 deps 由 verifyDepsTable 单独把关——v2→v3 迁移时 deps 尚未建）
     const REQUIRED_COLUMNS = {
       evidence: ["identity", "workspace", "session_id", "seq", "content_hash", "revoked", "revoked_at", "registered_at"],
       evidence_alias: ["alias_identity", "origin_identity", "kind", "registered_via", "registered_at"],
@@ -550,16 +550,30 @@ try {
         }
       }
     };
+    // P3-G3：memory_evidence_deps 表校验（v3→v4 迁移与 v4 幂等快路径共用——不进 v3 五表共享清单，
+    // 避免 v2→v3 迁移 verifyTables 在 deps 建表之前误报）。
+    const verifyDepsTable = () => {
+      const infoDeps = db.prepare("PRAGMA table_info(memory_evidence_deps)").all().map((c) => c.name);
+      for (const col of ["memory_id", "evidence_identity", "job_id", "epoch", "manifest_hash", "registered_at"]) {
+        if (!infoDeps.includes(col)) throw new Error(`iip3 schema verify failed: memory_evidence_deps.${col} missing`);
+      }
+      // 自包含约束校验（verifyTables 的 requirePk/requireNotNull 为其函数体内部局部工具——不跨函数引用）
+      const pkCols = db.prepare("PRAGMA table_info(memory_evidence_deps)").all().filter((c) => c.pk > 0).map((c) => c.name).sort();
+      if (JSON.stringify(pkCols) !== JSON.stringify(["evidence_identity", "memory_id"])) throw new Error(`iip3 schema verify failed: memory_evidence_deps composite PK missing`);
+      const nullCols = db.prepare("PRAGMA table_info(memory_evidence_deps)").all().filter((c) => c.notnull !== 1).map((c) => c.name);
+      if (nullCols.length > 0) throw new Error(`iip3 schema verify failed: memory_evidence_deps NOT NULL missing on ${nullCols.join(",")}`);
+    };
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
-    if (schemaVersion === "3") { // 幂等快路径：已 v3 仍验证必要 schema（FIX-2 同款——防外部改动/损坏静默）
+    if (schemaVersion === "4") { // 幂等快路径：II-P3 v4 仍验证必要 schema（FIX-2 同款）
       verifyTables();
+      verifyDepsTable();
       return true;
     }
-    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2") {
-      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径）
+    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3") {
+      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4" 分别由下方链式段处理）
       throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
     }
-    { // v3 以下任意形态（'2' 正常链式 / '1' 或缺失 = v1 库 bc3 已链式完成或 v0.16.2 重建分支刚完成——兼容收敛，一次启动到 3）
+    if (schemaVersion !== "3") { // v3 迁移块跳过条件：已 v3（链式继续 v4）——null/1/2 执行
       audit("iip1_migration_start", { from: schemaVersion ?? "(none)" });
       // 步 1：停派发——迁移在启动同步序列内完成（顺序天然满足）；显式落审计。
       audit("iip1_migration_step1_dispatch_paused", {});
@@ -615,6 +629,33 @@ try {
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')").run();
       // 步 5：恢复派发（迁移同步完成后由既有启动序列自然恢复）。
       audit("iip1_migration_step5_complete", {});
+      // 不 return——链式继续 v3→v4 段（一次启动收敛到 v4，v0.16.2「一次启动收敛」教训同款）
+    }
+    { // v3 → v4（II-P3 mc0-19 P3-G3 + 外审 B.1）：memory_evidence_deps 最小依赖存储表 + extract_jobs.protocol 协议登记列（权威协议类型与实际任务登记绑定——G5-7 缺失判定的任务级权威锚）
+      audit("iip3_migration_start", { from: "3" });
+      // 先验证 v3 五表权威约束（P1-FIX-2 语义继承：入口直接为 '3' 的 malformed 库在此 fail-closed——
+      // 不允许借 v4 迁移静默绕过 v3 结构校验；v2 链式升级路径重复验证幂等无害）。
+      verifyTables();
+      // 步 1：extract_jobs.protocol 幂等补列（iip1 step2b 同款「列已存在」容忍——v3 库一次启动补齐）
+      try { db.exec("ALTER TABLE extract_jobs ADD COLUMN protocol TEXT"); audit("iip3_migration_protocol_column_added", {}); }
+      catch (e) { if (!/duplicate column|already exists/i.test(String(e.message))) throw e; }
+      db.exec(`CREATE TABLE IF NOT EXISTS memory_evidence_deps (
+        memory_id INTEGER NOT NULL,
+        evidence_identity TEXT NOT NULL,
+        job_id TEXT NOT NULL, epoch INTEGER NOT NULL, manifest_hash TEXT NOT NULL,
+        registered_at TEXT NOT NULL,
+        PRIMARY KEY(memory_id, evidence_identity))`);
+      // 历史零回填（冻结 14.14 继承）：II-P2 隔离候选无记忆行；II-P2 前历史 provenance 不猜测 Evidence ID。
+      // 依赖边仅由 II-P3 事务内复检通过的提交原子写入（回填=伪造，不做）。
+      audit("iip3_migration_no_backfill", {});
+      { // protocol 列验证（补列成功性——B.1 权威锚在 v4 库必须在场）
+        const infoEj4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
+        if (!infoEj4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
+      }
+      verifyDepsTable();
+      audit("iip3_migration_verified", {});
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')").run();
+      audit("iip3_migration_complete", {});
       return true;
     }
   })();
@@ -627,10 +668,11 @@ try {
 const LEDGER_LEASE_MS = LEASE_WINDOW_MS;
 // BCR-1：统一租约格式权威——协议级校验（NULL/非串/非法时间戳一律不合法；不做 Number/String 隐式转换）
 const isValidLeaseUntil = (v) => typeof v === "string" && v.length > 0 && Number.isFinite(Date.parse(v)); // B-B：租约窗单一事实源（job-lease.mjs 导出）；B-C 按 Q3 调整窗宽值（现 30min）
-function ledgerRegister(sessionId, revision) { // 接收即登记；返回是否真正写入（复核实锤：INSERT OR IGNORE 静默吞失败）
+function ledgerRegister(sessionId, revision, protocol = null) { // 接收即登记；返回是否真正写入（复核实锤：INSERT OR IGNORE 静默吞失败）。II-P3 B.1：协议类型与任务登记绑定（v4 protocol 列——复检缺失判定的任务级权威锚）
   try {
     db.prepare("INSERT OR IGNORE INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES (?,?, 'pending', 0, ?)")
       .run(String(sessionId), String(revision), now());
+    if (protocol) db.prepare("UPDATE extract_jobs SET protocol=? WHERE session_id=? AND revision=? AND protocol IS NULL").run(String(protocol), String(sessionId), String(revision)); // 首登即绑协议（幂等——已登行不覆盖）
     return true;
   } catch (e) { console.error("[memory] ledger register:", e.message); audit("ledger_register_failed", { sessionId: String(sessionId), revision: String(revision), error: String(e.message).slice(0, 80) }); return false; }
 }
@@ -934,7 +976,7 @@ function dispatchJob(jobFile, sid, rev) {
   }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
   if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：仅 ii-p2 禁用（Server DB 查询≠历史来源完整可信；III 完成派生来源继承后恢复）——旧协议保持原行为（查询填充）
-  ledgerRegister(sid, job.rev); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）
+  ledgerRegister(sid, job.rev, typeof job.protocol === 'string' ? job.protocol : null); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）；B.1 协议绑定（ii-p2 显式登记，无协议=null=legacy）
   const prior = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
   if (prior?.status === "done" || prior?.status === "failed") return "terminal";
   const claimOwner = `${SERVER_OWNER}-${randomUUID()}`;
@@ -1270,6 +1312,7 @@ function fencedDisposition(dedupeKey, jobFence, fence, detail = {}) {
 function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision, dedupeKey, jobFence }) {
   const c = String(content ?? "").trim().slice(0, 2000);
   let id;
+  let depsToPersist = null; // P3-G3：II-P3 复检通过的权威依赖边（manifest 全集）——与记忆行同事务原子持久化
   db.exec("BEGIN IMMEDIATE");
   try {
     // MC-1A（IB-M0C-8 事务内最终提交边界）：来源撤销权威复检——先于一切内容检查与副作用。
@@ -1289,31 +1332,87 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 旧代次候选不得借任何出口写入 cand:eid（外审 P0-02 反例）。
     const fence = checkJobFence(jobFence);
     if (jobFence && !fence.ok) return fencedDisposition(dedupeKey, jobFence, fence, { source });
-    // ---------- II-P2/P3 门禁（裁决 §九）——位置：fencing 与来源撤销权威复检之后（P2-FIX-2 §三.1：
-    // 执行身份与撤销权威不得被证据隔离处置绕过）。新协议任务（trusted_manifests 在场）的候选在 II-P3
-    // 接入最终来源权威复检前不得经旧协议提交为有效生产记忆。手工写入（无 jobFence）不受影响。
+    // ---------- II-P3 证据门接通（mc0-19 §一）——位置不变：fencing 与来源撤销权威复检之后（BEGIN IMMEDIATE 内）。
+    // II-P2 的「一律隔离」改为事务内最终来源权威复检（外审启动令 §三）：
+    //   P3-G1 权威任务上下文定位——JobKey/Owner/Epoch/Lease/Snapshot/Manifest/Scope 全部从 Server 权威表取
+    //   （候选自报 epoch 仅作 ingest 快速路径线索，此处以账本权威行为准；不靠候选自报字段取得执行资格——
+    //   错误 owner/旧代次/无效租约已被上方 checkJobFence 拒绝，零全局持久化副作用）；
+    //   P3-G2 manifest 全集逐条复检（evidence 行存在 + content binding 一致 + effectiveRevoked 全集；
+    //   权威依赖=manifest 全集，候选自报引用仅 provenance 追溯列，不缩小依赖）；
+    //   P3-G4 终态矩阵：复检通过→真实权威提交（依赖边同事务原子持久化）；明确拒绝（撤销/缺失/不一致）→
+    //   cand:eid 拒绝终态；无法确认（账本行/快照异常）→ gate:eid 隔离保留（不伪造终态）；
+    //   旧协议任务（无 manifest）既有行为不变（兼容对照）。
     if (jobFence && source === "auto-extract") {
-      const gate = db.prepare("SELECT 1 FROM trusted_manifests WHERE job_id=? AND epoch IS NOT NULL").get(encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
-      if (gate) {
-        // 隔离持久化（quarantine + gate:eid 处置标记，独立键空间——不伪造 cand:eid 正式提交记录）。
-        // 持久化失败 → 不得确认原候选已消费（保留重试，零持久化）。
-        const evidenceQuarantine = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
-        let quarantined = false;
-        try {
-          fs.mkdirSync(path.dirname(evidenceQuarantine), { recursive: true });
-          fs.appendFileSync(evidenceQuarantine, JSON.stringify({ eid: dedupeKey, sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), epoch: jobFence.epoch, owner: jobFence.owner, kind, content: c, tags, capturedAt: String(jobFence.revision) }) + "\n");
-          quarantined = true;
-        } catch (e) { audit("evidence_gate_quarantine_write_failed", { eid: dedupeKey, error: String(e.message).slice(0, 80) }); }
-        if (quarantined) {
-          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`gate:${eidOfDedupeKey(dedupeKey)}`, encodeJobKey(String(jobFence.sessionId), String(jobFence.revision))); // 编码单一事实源：gate:<eid> 两层（与回执 eid 解码统一）
-          audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: true, note: "II-P2 candidate quarantined awaiting II-P3 final source re-check" });
+      const jobKeyGate = encodeJobKey(String(jobFence.sessionId), String(jobFence.revision));
+      const authMan = db.prepare("SELECT epoch, snapshot_id, scope, entries, manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch IS NOT NULL").get(jobKeyGate);
+      if (!authMan) {
+        // P3-G5.7/G2「缺失即拒绝」（B.1 任务级权威锚）：账本登记 protocol='ii-p2' 但 manifest 行缺失
+        // → 权威被破坏/外部改动——不得落回旧协议兼容路径（降级=伪造 confirmed legacy），拒绝终态。
+        // protocol 为 NULL/legacy 的任务（含同 session 旧协议后续任务）→ confirmed legacy 兼容路径。
+        const protoRow = db.prepare("SELECT protocol FROM extract_jobs WHERE session_id=? AND revision=?").get(String(jobFence.sessionId), String(jobFence.revision));
+        if (protoRow && protoRow.protocol === 'ii-p2') {
+          if (dedupeKey) markDedupe(dedupeKey, jobFence);
+          audit("candidate_evidence_authority_missing", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, note: "II-P3: ledger protocol=ii-p2 but manifest row missing — authority broken, rejected (no legacy downgrade)" });
           db.exec("COMMIT");
-          return { ok: false, reason: "evidence_gate_pending", quarantined: true };
+          return { ok: false, reason: "evidence_authority_failed" };
         }
-        audit("evidence_gate_pending_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: false, note: "quarantine write failed; candidate retained for retry" });
-        db.exec("COMMIT");
-        return { ok: false, reason: "evidence_gate_pending", quarantined: false };
-      }
+      } // 无 manifest 且账本协议非 ii-p2 = confirmed legacy → 既有行为（兼容对照——mc0-19 验收底线 6）
+      if (authMan) {
+        // P3-G2 第一层：manifest 全集逐条依赖复检（**先于执行权威确认**——撤销/缺失是独立权威判定，
+        // 不依赖账本行态：MC-1A「撤销权威独立于行态」同源语义——遗忘先成功提交（任务已 done 结算）后，
+        // 迟到候选仍按撤销权威终态拒绝，而非「无法确认」隔离）。
+        const manEntriesP3 = JSON.parse(authMan.entries);
+        let revokeHitP3 = null, missingHitP3 = null;
+        for (const en of manEntriesP3) {
+          const rowP3 = evidenceFoundation.getEvidence(en.identity);
+          if (!rowP3 || rowP3.content_hash !== en.content_hash) { missingHitP3 = en.identity; break; }
+          const effP3 = evidenceFoundation.effectiveRevoked(en.identity);
+          if (effP3.revoked) { revokeHitP3 = { identity: en.identity, via: String(effP3.via ?? "") }; break; }
+        }
+        if (revokeHitP3) {
+          // mc0-19 验收底线 2：提交前撤销任一 manifest 依赖 → 事务内拒绝（迟到候选终态拒绝——不隔离、不伪造 gate 态）。
+          // 遗忘先成功提交后，迟到候选不得成为有效记忆；已先取得事务权威合法完成的提交不受影响（事务序）。
+          if (dedupeKey) markDedupe(dedupeKey, jobFence);
+          audit("candidate_evidence_revoked_rejected", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, identity: String(revokeHitP3.identity).slice(0, 12), via: revokeHitP3.via.slice(0, 12), note: "II-P3 in-tx recheck: manifest dependency revoked — late candidate terminally rejected" });
+          db.exec("COMMIT");
+          return { ok: false, reason: "evidence_revoked" };
+        }
+        if (missingHitP3) {
+          // P3-G5.7：缺失/不一致 manifest 依赖 → 拒绝终态（不猜写、不降级）
+          if (dedupeKey) markDedupe(dedupeKey, jobFence);
+          audit("candidate_evidence_authority_failed", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, identity: String(missingHitP3).slice(0, 12), note: "II-P3 in-tx recheck: manifest dependency missing/mismatched — rejected" });
+          db.exec("COMMIT");
+          return { ok: false, reason: "evidence_authority_failed" };
+        }
+        // P3-G1 第二层：权威任务上下文确认 + P3-G4「无法确认」判定（账本行 running + 租约有效 + epoch 绑定 + 快照哈希复核）
+        const authJob = db.prepare("SELECT owner, lease_epoch, status, lease_until, legacy_fenced FROM extract_jobs WHERE session_id=? AND revision=?").get(String(jobFence.sessionId), String(jobFence.revision));
+        const authSnap = db.prepare("SELECT entries, snapshot_hash FROM evidence_snapshots WHERE snapshot_id=?").get(authMan.snapshot_id);
+        const authorityConfirmed = authJob && authJob.status === "running" && !authJob.legacy_fenced
+          && isValidLeaseUntil(authJob.lease_until) && Date.parse(authJob.lease_until) > Date.now()
+          && Number(authMan.epoch) === Number(authJob.lease_epoch)
+          && authSnap && authSnap.entries === authMan.entries; // 快照字节级复核（snapshot_id 即规范编码哈希链）
+        if (!authorityConfirmed) {
+          // 无法确认的权威状态 → gate:eid 隔离保留（不伪造终态；故障解除/重授权后受控重放——生产能力边界声明）
+          const evidenceQuarantine = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
+          let quarantined = false;
+          try {
+            fs.mkdirSync(path.dirname(evidenceQuarantine), { recursive: true });
+            fs.appendFileSync(evidenceQuarantine, JSON.stringify({ eid: dedupeKey, sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), epoch: jobFence.epoch, owner: jobFence.owner, kind, content: c, tags, capturedAt: String(jobFence.revision) }) + "\n");
+            quarantined = true;
+          } catch (e) { audit("evidence_gate_quarantine_write_failed", { eid: dedupeKey, error: String(e.message).slice(0, 80) }); }
+          if (quarantined) {
+            db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(`gate:${eidOfDedupeKey(dedupeKey)}`, encodeJobKey(String(jobFence.sessionId), String(jobFence.revision)));
+            audit("evidence_gate_quarantined_unconfirmed", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: true, note: "II-P3 authority unconfirmed (ledger/snapshot/epoch) — quarantined, not a terminal reject" });
+            db.exec("COMMIT");
+            return { ok: false, reason: "evidence_gate_pending", quarantined: true };
+          }
+          audit("evidence_gate_quarantined_unconfirmed", { sessionId: String(jobFence.sessionId), revision: String(jobFence.revision), kind, eid: dedupeKey, quarantined: false, note: "quarantine write failed; candidate retained for retry" });
+          db.exec("COMMIT");
+          return { ok: false, reason: "evidence_gate_pending", quarantined: false };
+        }
+        // 复检通过（依赖健康 + 执行权威确认）：依赖边数据就绪——真实权威提交路径下方 INSERT memories 成功点同事务原子持久化（P3-G3）
+        depsToPersist = { entries: manEntriesP3, jobId: jobKeyGate, epoch: Number(authMan.epoch), manifestHash: authMan.manifest_hash, scope: String(authMan.scope), snapshotId: String(authMan.snapshot_id) };
+      } // 无 manifest = 旧协议任务 → 既有行为（兼容对照——mc0-19 验收底线 6；confirmed legacy）
     }
     if (c.length < 3) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); return { ok: false, reason: "too_short" }; }
     const pat = checkSecret(c);
@@ -1377,6 +1476,16 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     }
     if (validFrom) db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(id, validFrom);
     if (Array.isArray(evidence) && evidence.length) db.prepare("INSERT INTO provenance (memory_id,session_id,revision,evidence) VALUES (?,?,?,?)").run(id, sessionId ?? null, revision ?? null, JSON.stringify(evidence));
+    // P3-G3：记忆与完整权威证据依赖原子持久化（同一 BEGIN IMMEDIATE 事务——不允许记忆有效但来源关系未登记；
+    // deps INSERT 失败 → 事务整体 ROLLBACK → 记忆零残留，P3-G5.9）。权威依赖=manifest 全集（P3-G2 复检通过件），
+    // 多证据共同贡献=多行（不把 alias 改造成多来源图谱）；候选自报 evidence 仅 provenance 追溯列。
+    if (depsToPersist) {
+      for (const en of depsToPersist.entries) {
+        db.prepare("INSERT OR REPLACE INTO memory_evidence_deps (memory_id, evidence_identity, job_id, epoch, manifest_hash, registered_at) VALUES (?,?,?,?,?,?)")
+          .run(id, en.identity, depsToPersist.jobId, depsToPersist.epoch, depsToPersist.manifestHash, now());
+      }
+      audit("evidence_deps_persisted", { memoryId: id, deps: depsToPersist.entries.length, jobId: String(depsToPersist.jobId).slice(0, 12), epoch: depsToPersist.epoch, manifestHash: String(depsToPersist.manifestHash).slice(0, 12), scope: depsToPersist.scope });
+    }
     // 事件与内容同事务持久（outbox）：COMMIT 后二者要么都在、要么都不在
     db.prepare("INSERT INTO outbox (eid, ts, op, payload) VALUES (?,?,?,?)").run(randomUUID(), t, announceOp, JSON.stringify({ id, kind, content: clip200(c), tags: String(tags), source })); // v0.16.1：事务内事件也带 eid（复核实锤：主路径 remember 事件一直 eid=null，重放重复注入）
     if (dedupeKey) markDedupe(dedupeKey, jobFence); // 成功路径：标记在提交事务内（R-5，B-B 值=jobKey）
@@ -1513,7 +1622,7 @@ function ingestCandidates() {
         return false; // 持久化失败 → 保留重试（不确认消费）
       }
       // done 由 settleLedger 按回执全量核对，单条成功不算任务完成（v0.16.1 复核实锤）；标记已由 commitMemoryTx 七终态出口负责（R-5）
-      return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict", "source_revoked"].includes(c.reason); // MC-1A：source_revoked = 终态（被撤销来源候选不回写重试）
+      return c.ok || ["exists", "secret", "too_short", "suppressed", "supersedes_conflict", "source_revoked", "evidence_revoked", "evidence_authority_failed"].includes(c.reason); // MC-1A：source_revoked = 终态；P3-G2：事务内复检拒绝（撤销/权威缺失）= 终态（迟到候选不回写重试）
     }
     let supersedesId;
     if (Number.isInteger(rec.supersedesId)) {
@@ -1533,7 +1642,7 @@ function ingestCandidates() {
     // M0-B B-A（R-7）：supersedes_conflict = 终态拒绝（目标行已被用户动作移出 active 链，迟到候选重试永不可能成功）——
     // 标记与审计由 commitMemoryTx 终态出口负责；此处审计消费端视角（终态丢弃）
     if (c.reason === "supersedes_conflict") audit("candidate_supersedes_conflict", { eid: rec.eid, supersedesId });
-    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update', 'supersedes_conflict', 'source_revoked'].includes(c.reason); // MC-1A：source_revoked = 终态
+    const terminal = c.ok || ['exists', 'secret', 'too_short', 'suppressed', 'dated_requires_explicit_update', 'supersedes_conflict', 'source_revoked', 'evidence_revoked', 'evidence_authority_failed'].includes(c.reason); // MC-1A：source_revoked = 终态；P3-G2：事务内复检拒绝 = 终态
     return terminal;
   });
   if (r.read) audit("ingest_candidates", r);
@@ -1654,7 +1763,7 @@ function ingestAll() { // 先消化自动采集与提炼候选，保证刚结束
         // FIX-C：rev 缺失 = 前置持久化未完成（进行中/失败可重试）——**不得登记**（"unknown" 冻结行会与
         // 故障解除后按真实 rev 的合法登记并存成垃圾行；旧 unknown 冻结语义随 FIX-3 前置持久化作废）。
         // 文件保留原地，通知消费器保留重试；无通知的孤儿文件由恢复扫描跳过（rev-less 不重派发）。
-        if (j.rev) ledgerRegister(j.sessionId, j.rev);
+        if (j.rev) ledgerRegister(j.sessionId, j.rev, typeof j.protocol === 'string' ? j.protocol : null);
         else audit("ledger_skip_revless_persist_pending", { file: f, sessionId: j.sessionId });
       } catch {}
     }

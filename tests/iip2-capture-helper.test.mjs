@@ -168,7 +168,7 @@ test('P2-G5-4/5 直接撤销与继承撤销的证据不进入后续模型输入'
   fdb2.close();
   hits.length = 0; // 清空 dir2 首任务（撤销前）的替身请求——只对 rev3（撤销后）请求断言
   const { rev: rev3 } = await dispatchTask(t, dir2, { rev: new Date(Date.now() + 1000).toISOString() });
-  const log3 = await waitSettled(dir2, rev3);
+  let log3 = await waitSettled(dir2, rev3);
   console.error('[4/5-diag] rev3 dispatched=', log3.includes('job_dispatched'), 'gate_created=', log3.includes('evidence_gate_manifest_created'), 'task_rejected=', log3.includes('evidence_gate_task_rejected'));
   const man = q1(dir2, "SELECT entries FROM trusted_manifests ORDER BY created_at DESC");
   console.error('[4/5-diag] man found=', !!man, 'entries=', man ? JSON.parse(man.entries).length : 0);
@@ -185,6 +185,9 @@ test('P2-G5-4/5 直接撤销与继承撤销的证据不进入后续模型输入'
   const rev3Snap = JSON.parse(fs.readFileSync(snaps2[0].p, 'utf8'));
   assert.ok((rev3Snap.texts ?? []).every((tx) => !tx.includes('用户输入甲')), 'rev3 代次快照（helper 消费字节来源）不含已撤证据文本');
   assert.ok((rev3Snap.texts ?? []).some((tx) => tx.includes('用户输入乙')), 'rev3 快照含干净证据文本');
+  // detached helper 慢形态（全量并发 CPU 竞争）下 consumed 审计可能晚于 waitSettled 返回——轮询窗兜底（非语义弱化）
+  const cDeadline = Date.now() + 20000;
+  while (!log3.includes('helper_input_consumed') && Date.now() < cDeadline) { log3 = fs.readFileSync(path.join(dir2, 'log.jsonl'), 'utf8'); await sleep(400); }
   assert.ok(log3.includes('helper_input_consumed'), 'rev3 helper 消费审计在场（inputsHash 锁定接收字节）');
 }, { timeout: 90_000 });
 

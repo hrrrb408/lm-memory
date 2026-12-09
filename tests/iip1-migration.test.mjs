@@ -27,7 +27,7 @@ function spawnOnce(dir, env = {}) {
     setTimeout(() => done(0), 5000); // initialize 回复后正常收尾
   });
 }
-const TABLES = ['evidence', 'evidence_alias', 'evidence_snapshots', 'trusted_manifests', 'pending_invalidations'];
+const TABLES = ['evidence', 'evidence_alias', 'evidence_snapshots', 'trusted_manifests', 'pending_invalidations', 'memory_evidence_deps']; // II-P3 v4：+memory_evidence_deps（版本链演进）
 const REQUIRED_COLUMNS = {
   evidence: ['identity', 'workspace', 'session_id', 'seq', 'content_hash', 'revoked', 'revoked_at', 'registered_at'],
   evidence_alias: ['alias_identity', 'origin_identity', 'kind', 'registered_via', 'registered_at'],
@@ -58,26 +58,26 @@ function seedV2Baseline(dir) {
   d.close();
 }
 
-test('P1-M1 新数据库初始化：五表齐 + schema_version=3 + MCP 正常（验收 1）', async (t) => {
+test('P1-M1 新数据库初始化：六表齐 + schema_version=4（II-P3 版本链演进）+ MCP 正常（验收 1）', async (t) => {
   const dir = temp(t, 'iip1-m1-');
   const r = await spawnOnce(dir);
   assert.equal(r.code, 0);
   assert.equal(r.initialized, true, 'MCP initialize 正常响应');
   const st = schemaState(dir);
-  assert.equal(st.ver, '3', 'schema_version=3');
+  assert.equal(st.ver, '4', 'schema_version=4（v3→v4 链式一次收敛——II-P3 deps+protocol 列）');
   for (const tb of TABLES) assert.equal(st.tables[tb], true, `${tb} 在场`);
   assert.ok(auditLog(dir).includes('iip1_migration_verified'), '迁移完成审计在场');
   assert.ok(auditLog(dir).includes('iip1_migration_step4_no_backfill'), '零回填显式审计在场（历史 provenance 不生成 Evidence ID）');
 }, { timeout: 30_000 });
 
-test('P1-M2 冻结基线 v2 库升级：数据无损 + 五表齐 + 版本链终态 3（验收 2）', async (t) => {
+test('P1-M2 冻结基线 v2 库升级：数据无损 + 六表齐 + 版本链终态 4（验收 2）', async (t) => {
   const dir = temp(t, 'iip1-m2-');
   seedV2Baseline(dir);
   const before = (() => { const d = new DatabaseSync(dbPath(dir), { readOnly: true }); const r = d.prepare("SELECT session_id, status, owner, legacy_fenced FROM extract_jobs").all(); d.close(); return r; })();
   const r = await spawnOnce(dir);
   assert.equal(r.code, 0);
   const st = schemaState(dir);
-  assert.equal(st.ver, '3', '升级后 schema_version=3');
+  assert.equal(st.ver, '4', '升级后 schema_version=4（一次启动收敛）');
   for (const tb of TABLES) assert.equal(st.tables[tb], true, `${tb} 在场`);
   const d = new DatabaseSync(dbPath(dir), { readOnly: true });
   const after = d.prepare("SELECT session_id, status, owner, legacy_fenced FROM extract_jobs").all();
@@ -95,7 +95,7 @@ test('P1-M3 重复迁移幂等：连续三启状态一致（验收 3）', async 
   const s3 = schemaState(dir);
   assert.deepEqual(s2, s1, '第二启状态一致');
   assert.deepEqual(s3, s2, '第三启状态一致');
-  assert.equal(s3.ver, '3');
+  assert.equal(s3.ver, '4');
 }, { timeout: 45_000 });
 
 test('P1-M4 半迁移进程退出及重启幂等恢复：faultPoint iip1MigrationMidStep exit 9（进程中断，非 DDL 事务回滚）→ 重启恢复完成迁移（验收 4）', async (t) => {
@@ -110,7 +110,7 @@ test('P1-M4 半迁移进程退出及重启幂等恢复：faultPoint iip1Migratio
   const r2 = await spawnOnce(dir); // 无 fault 重启
   assert.equal(r2.code, 0);
   const st = schemaState(dir);
-  assert.equal(st.ver, '3', '重启恢复完成迁移');
+  assert.equal(st.ver, '4', '重启恢复完成迁移（v3→v4 链式完成）');
   for (const tb of TABLES) assert.equal(st.tables[tb], true, `${tb} 恢复在场`);
   const d = new DatabaseSync(dbPath(dir), { readOnly: true });
   const row = d.prepare("SELECT status, legacy_fenced FROM extract_jobs WHERE session_id='s-base'").get();
@@ -167,7 +167,7 @@ test('P1-M6b 合法结构正向对照：v3 完整约束库启动 exit 0（与 ma
   assert.equal(r1.code, 0);
   const r2 = await spawnOnce(dir); // v3 幂等快路径（含权威约束校验）仍通过
   assert.equal(r2.code, 0);
-  assert.equal(schemaState(dir).ver, '3');
+  assert.equal(schemaState(dir).ver, '4');
 }, { timeout: 45_000 });
 
 test('P1-M7 alias 多 origin 异常记录库 fail-closed：v3 标记 + 旧形态 alias 表两条同 alias origin → 启动 exit 1（P1-FIX-1④ 保守拒绝）', async (t) => {

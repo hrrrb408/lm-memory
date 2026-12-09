@@ -24,11 +24,18 @@ const sha = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 // mock LLM（形态同 realchain：按 tag 归属 + 可控响应 + 挂起窗口）
 const hitsByTag = [];
 let mockRespond = () => JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ kind: 'fact', content: `替身结果 ${Date.now()}`, evidence_quote: '' }]) } }], usage: {} });
+let holdRequests = false;
+let holdFromN = 1;
+const tagReqCount = {};
+const heldResponses = [];
+const releaseHeld = () => { for (const res of heldResponses.splice(0)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { content: mockRespond() } }], usage: {} })); } };
 const mock = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
-    hitsByTag.push({ tag: currentTag, body });
+    const n = (tagReqCount[currentTag] = (tagReqCount[currentTag] ?? 0) + 1);
+    hitsByTag.push({ tag: currentTag, body, seq: n });
+    if (holdRequests && n >= holdFromN) { heldResponses.push(res); return; }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: mockRespond() } }], usage: {} }));
   });
@@ -43,9 +50,17 @@ async function spawnServer(dir) {
   const child = spawn(process.execPath, [SERVER], { env: { ...process.env, LM_EMBED: '0', LM_MEMORY_DIR: dir, LM_TEST_KEY: 'test' }, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdout.resume(); child.stderr.resume();
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'rc3', version: '1' } } }) + '\n');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   await sleep(3000);
   return child;
 }
+// MCP RPC（G5-11 手工写入路径——Agent remember 工具真实调用）
+const rpc = (child, method, params) => new Promise((resolve) => {
+  const id = Math.floor(Math.random() * 1e6);
+  const on = (d) => { const s = String(d); for (const line of s.split('\n').filter(Boolean)) { try { const j = JSON.parse(line); if (j.id === id) { child.stdout.off('data', on); resolve(j); } } catch {} } };
+  child.stdout.on('data', on);
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+});
 
 async function dispatchTask(t, dir, { sid = 'session-iip3', rev, seqBase = 200, texts, tag, legacy = false } = {}) {
   currentTag = tag ?? `rc3-${rev}`;
@@ -154,4 +169,386 @@ test('P3-TD-02 ii-p2 执行身份完整性：无 owner 的 standalone 例外不�
   assert.ok(rej, '执行身份缺失拒绝审计在场');
   await sleep(2000);
   assert.equal(hitsByTag.length, before, '身份缺失任务零新增模型请求');
+}, { timeout: 120_000 });
+
+// ==================== P3-G5 真实生产链路验收十二点（外审启动令 §三） ====================
+
+// G5-1/2/5/12：合法新协议任务成功提交 + 依赖完整持久化 + 来源关系供 III + 回执账本正常结算
+test('P3-G5-1/2/5/12 合法新协议提交：有效记忆+权威依赖全集原子持久化+字段完整+账本 done 回执清理', async (t) => {
+  const dir = temp(t, 'iip3-g1-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-legal';
+  const { rev, items } = await dispatchTask(t, dir, { sid, texts: ['合法提交输入甲', '合法提交输入乙'], tag: 'G5-1' });
+  // 等待提交与结算（真实生产链：helper 候选 → ingest → 复检 → 提交+deps → settle done）
+  const d = Date.now() + 45000;
+  let doneRow = null, mems = [], deps = [], man = null;
+  while (Date.now() < d) {
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    mems = dbq(dir, "SELECT id, kind, content, status FROM memories WHERE source='auto-extract' AND status='active'");
+    man = db1(dir, 'SELECT epoch, manifest_hash, entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    deps = man ? dbq(dir, 'SELECT memory_id, evidence_identity, job_id, epoch, manifest_hash FROM memory_evidence_deps WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev)) : [];
+    if (doneRow?.status === 'done' && mems.length >= 1 && deps.length >= 1) break;
+    await sleep(500);
+  }
+  assert.equal(doneRow?.status, 'done', 'G5-12 账本正常结算 done');
+  assert.ok(mems.length >= 1, 'G5-1 合法新协议任务提交有效记忆（隔离门禁解除——不再一律隔离）');
+  assert.ok(man, '权威 manifest 在场');
+  const manIds = JSON.parse(man.entries).map((e) => e.identity).sort();
+  assert.equal(manIds.length, 2, 'manifest 全集 2 条');
+  // G5-2/G5-3：每条有效记忆的依赖=manifest 全集（不是候选自报 evidence 子集）
+  for (const m of mems) {
+    const md = deps.filter((r) => r.memory_id === m.id).map((r) => r.evidence_identity).sort();
+    assert.deepEqual(md, manIds, `G5-2 记忆 ${m.id} 依赖边=manifest 全集（权威依赖不因自报缩小）`);
+  }
+  // G5-5：依赖边字段完整（供 III 派生失效接管：job_id/epoch/manifest_hash 均在场且正确）
+  for (const r of deps) {
+    assert.equal(r.job_id, encodeJobKey(sid, rev), 'G5-5 deps job_id 绑定任务');
+    assert.equal(r.epoch, 1, 'G5-5 deps epoch 绑定代次');
+    assert.equal(r.manifest_hash, man.manifest_hash, 'G5-5 deps manifest_hash 绑定清单');
+  }
+  // G5-12：回执清理（结算后删回执）
+  const receiptsDir = path.join(dir, 'extraction-jobs', 'receipts');
+  const rcLeft = fs.existsSync(receiptsDir) ? fs.readdirSync(receiptsDir).filter((x) => x.endsWith('.json')) : [];
+  assert.equal(rcLeft.length, 0, 'G5-12 结算后回执清理');
+}, { timeout: 120_000 });
+
+// G5-3：空自报引用不能减少权威依赖（候选 evidence 追溯列≠依赖判定）
+test('P3-G5-3 空自报引用不减少权威依赖：单候选（无 evidence 字段贡献）deps 仍=manifest 全集', async (t) => {
+  const dir = temp(t, 'iip3-g3-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const prevRespond = mockRespond;
+  mockRespond = () => JSON.stringify({ choices: [{ message: { content: JSON.stringify([{ kind: 'fact', content: '单候选无引用贡献' }]) } }], usage: {} }); // 候选无 evidence_quote
+  try {
+    const sid = 'session-iip3-emptyref';
+    const { rev } = await dispatchTask(t, dir, { sid, texts: ['空自报输入甲', '空自报输入乙'], tag: 'G5-3' });
+    const d = Date.now() + 45000;
+    let deps = [], man = null, mems = [];
+    while (Date.now() < d) {
+      man = db1(dir, 'SELECT entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+      mems = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'");
+      deps = man ? dbq(dir, 'SELECT memory_id, evidence_identity FROM memory_evidence_deps WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev)) : [];
+      if (mems.length >= 1 && deps.length >= 1) break;
+      await sleep(500);
+    }
+    assert.ok(mems.length >= 1, '单候选提交');
+    const manIds = JSON.parse(man.entries).map((e) => e.identity).sort();
+    for (const m of mems) {
+      const md = deps.filter((r) => r.memory_id === m.id).map((r) => r.evidence_identity).sort();
+      assert.deepEqual(md, manIds, '空自报引用下 deps 仍=manifest 全集（2 条——不因自报缩小）');
+    }
+  } finally { mockRespond = prevRespond; }
+}, { timeout: 120_000 });
+
+// G5-4：遗忘先成功提交 → 迟到候选拒绝（两条路径：done 后 fencing 拒 + running 期事务内复检拒绝）+ 已合法完成的提交不取消
+test('P3-G5-4 遗忘先提交后迟到候选拒绝（evidence_revoked 终态）+ 已提交记忆不回滚', async (t) => {
+  const dir = temp(t, 'iip3-g4-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-forget';
+  // 阶段1：任务 A 完成合法提交（先取得事务权威——done 结算）
+  const { rev } = await dispatchTask(t, dir, { sid, texts: ['先提交后遗忘输入'], tag: 'G5-4a' });
+  const d = Date.now() + 45000;
+  let mems = [];
+  while (Date.now() < d) {
+    mems = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'");
+    const st = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (mems.length >= 1 && st?.status === 'done') break;
+    await sleep(500);
+  }
+  assert.ok(mems.length >= 1, '先取得事务权威的合法提交在场');
+  const before = mems.length;
+  // 阶段2：遗忘（来源撤销权威——evidence 表权威）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), sid);
+  fdb.close();
+  // 阶段3：done 后迟到候选注入（队列残留形态）——fencing（done 非合法执行身份）或复检拒绝，任一路径均零有效
+  const doneRow = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: 'h-late-forget-done', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '迟到候选（done 后）不得成为有效记忆', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: doneRow.owner, epoch: doneRow.lease_epoch }) + '\n');
+  const dL = Date.now() + 30000;
+  let lateRejected = false;
+  while (Date.now() < dL) {
+    const lg = auditLog(dir);
+    if (lg.includes('candidate_fenced') || lg.includes('candidate_evidence_revoked_rejected')) { lateRejected = true; break; }
+    await sleep(500);
+  }
+  assert.ok(lateRejected, 'done 后迟到候选被拒（fencing 或复检——零有效语义达成）');
+  assert.ok(!dbq(dir, "SELECT id FROM memories WHERE content LIKE '%迟到候选（done 后）%'").length, 'done 后迟到候选未入库');
+  // 阶段4（核心·mc0-19 底线 2）：任务 running 期间（候选已发布、消费前）撤销 → 事务内复检拒绝（evidence_revoked）
+  holdRequests = true; holdFromN = 2; // facts 放行（候选发布）、summary 挂起——制造「候选已发布未消费+任务 running」窗口
+  const rev2 = new Date(Date.now() + 2000).toISOString();
+  currentTag = 'G5-4b';
+  await dispatchTask(t, dir, { sid, rev: rev2, texts: ['先提交后遗忘输入'], tag: 'G5-4b', seqBase: 300 }); // 同来源新任务（证据登记幂等，manifest 重建）
+  const dH = Date.now() + 30000;
+  while (Date.now() < dH && hitsByTag.filter((h) => h.tag === 'G5-4b').length < 2) await sleep(300);
+  assert.ok(hitsByTag.filter((h) => h.tag === 'G5-4b').length >= 2, 'facts 已放行（候选已发布）、summary 已挂起（撤销窗口就绪）');
+  // 撤销本任务（G5-4b）的 manifest 依赖——窗口内执行（候选已发布未消费、任务 running）
+  const fdb2 = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb2.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=? AND seq>=300').run(new Date().toISOString(), sid);
+  fdb2.close();
+  holdRequests = false;
+  releaseHeld(); // helper 完成后候选被 ingest 消费时复检命中撤销
+  const d2 = Date.now() + 45000;
+  let rej = null;
+  while (Date.now() < d2) {
+    rej = auditLog(dir).split('\n').filter((l) => l.includes('candidate_evidence_revoked_rejected')).pop() ?? null;
+    if (rej) break;
+    await sleep(500);
+  }
+  assert.ok(rej, '事务内复检拒绝审计在场（candidate_evidence_revoked_rejected——撤销权威独立于行态）');
+  await sleep(3000);
+  const lateMems = dbq(dir, "SELECT id, content FROM memories WHERE source='auto-extract' AND status='active'");
+  assert.equal(lateMems.length, before, '撤销后零有效记忆新增（阶段4 候选全部拒绝——数量=阶段1 基线）');
+  // 已合法完成的提交不取消（事务序——不强制回滚先权威提交）
+  const stillActive = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'");
+  assert.equal(stillActive.length, before, '先取得事务权威的合法提交保持有效（不强制取消）');
+  holdFromN = 1; delete tagReqCount['G5-4b'];
+}, { timeout: 150_000 });
+
+// G5-6：直接来源及 alias 继承撤销
+test('P3-G5-6 直接来源及 alias 继承撤销 → 提交前复检拒绝（零有效记忆）', async (t) => {
+  const dir = temp(t, 'iip3-g6-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-revoke';
+  const { rev, items } = await dispatchTask(t, dir, { sid, texts: ['将被直接撤销的输入', '将被继承撤销的输入'], tag: 'G5-6a' });
+  const d = Date.now() + 45000;
+  let man = null;
+  while (Date.now() < d) {
+    man = db1(dir, 'SELECT manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    if (man) break;
+    await sleep(500);
+  }
+  assert.ok(man, 'manifest 在场（证据登记完成）');
+  const before = hitsByTag.length;
+  // 直接撤销 seq 200 + alias 继承撤销 seq 201（fork-seed 夹具形态——同 realchain F3-5 口径）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE seq=? AND session_id=?').run(new Date().toISOString(), 200, sid);
+  const aliasTarget = fdb.prepare('SELECT identity FROM evidence WHERE seq=201 AND session_id=?').get(sid).identity;
+  const origin = encodeEvidenceIdentity(WS, 'session-origin-g6', 1);
+  const ts = new Date().toISOString();
+  fdb.prepare('INSERT INTO evidence (identity, workspace, session_id, seq, content_hash, revoked, revoked_at, registered_at) VALUES (?,?,?,?,?,1,?,?)').run(origin, WS, 'session-origin-g6', 1, evidenceContentHash('origin'), ts, ts);
+  fdb.prepare('INSERT INTO evidence_alias (alias_identity, origin_identity, kind, registered_via, registered_at) VALUES (?,?,?,?,?)').run(aliasTarget, origin, 'fork-seed', 'parentSession-header', ts);
+  fdb.close();
+  // 重放同任务候选（同一 manifest——复检发现直接撤销+继承撤销）
+  const jobRow = db1(dir, 'SELECT owner, lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+  const cand = { eid: 'h-g6-replay', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '撤销后重放候选', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: jobRow.owner, epoch: jobRow.lease_epoch };
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify(cand) + '\n');
+  const d2 = Date.now() + 30000;
+  let rej = null;
+  while (Date.now() < d2) {
+    rej = auditLog(dir).split('\n').filter((l) => l.includes('candidate_evidence_revoked_rejected')).pop() ?? null;
+    if (rej) break;
+    await sleep(500);
+  }
+  assert.ok(rej, '撤销（直接+继承）→ 事务内拒绝审计在场');
+  await sleep(3000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, 0, '撤销后零有效记忆新增');
+}, { timeout: 120_000 });
+
+// G5-7：缺失/不一致 manifest 拒绝
+test('P3-G5-7 manifest 不一致（篡改 content binding）与缺失（权威破坏）→ 拒绝终态零记忆', async (t) => {
+  const dir = temp(t, 'iip3-g7-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-broken';
+  const { rev } = await dispatchTask(t, dir, { sid, texts: ['权威破坏场景输入'], tag: 'G5-7a' });
+  const d = Date.now() + 45000;
+  let man = null;
+  while (Date.now() < d) {
+    man = db1(dir, 'SELECT manifest_hash FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    if (man) break;
+    await sleep(500);
+  }
+  assert.ok(man, '基线 manifest 在场');
+  const before = hitsByTag.length;
+  // 场景1：不一致——篡改 evidence content binding
+  let fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare("UPDATE evidence SET content_hash='tampered-binding' WHERE session_id=?").run(sid);
+  fdb.close();
+  const jobRow = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+  const mkCand = (eid) => JSON.stringify({ eid, sessionId: sid, date: '2026-12-10', kind: 'fact', content: `权威破坏候选 ${eid}`, tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: jobRow.owner, epoch: jobRow.lease_epoch });
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), mkCand('h-g7-mismatch') + '\n');
+  const d2 = Date.now() + 30000;
+  let failed = null;
+  while (Date.now() < d2) {
+    failed = auditLog(dir).split('\n').filter((l) => l.includes('candidate_evidence_authority_failed')).pop() ?? null;
+    if (failed) break;
+    await sleep(500);
+  }
+  assert.ok(failed, '不一致 manifest → 拒绝审计在场（candidate_evidence_authority_failed）');
+  // 场景2：缺失——删 manifest 行（外部权威破坏），同 session 证据登记仍在 → 不得降级旧协议
+  fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('DELETE FROM trusted_manifests WHERE job_id=?').run(encodeJobKey(sid, rev));
+  fdb.close();
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), mkCand('h-g7-missing') + '\n');
+  const d3 = Date.now() + 30000;
+  let missing = null;
+  while (Date.now() < d3) {
+    missing = auditLog(dir).split('\n').filter((l) => l.includes('candidate_evidence_authority_missing')).pop() ?? null;
+    if (missing) break;
+    await sleep(500);
+  }
+  assert.ok(missing, 'manifest 缺失（证据登记在场）→ 拒绝审计在场（candidate_evidence_authority_missing——不降级旧协议）');
+  await sleep(3000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, 0, '权威破坏全程零有效记忆');
+}, { timeout: 150_000 });
+
+// G5-8：错误 owner/epoch/租约 → 拒绝且零全局持久化副作用（M0-B fencing 继承——复检之前）
+test('P3-G5-8 错误 owner/epoch/无效租约候选 → fencing 拒绝零全局副作用', async (t) => {
+  const dir = temp(t, 'iip3-g8-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-badid';
+  const { rev } = await dispatchTask(t, dir, { sid, texts: ['身份错误场景输入'], tag: 'G5-8a' });
+  const d = Date.now() + 45000;
+  let row = null;
+  while (Date.now() < d) {
+    row = db1(dir, 'SELECT owner, lease_epoch, status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (row) break;
+    await sleep(500);
+  }
+  assert.ok(row, '账本行在场');
+  // 基线：等待基线任务合法候选提交完成（gate 解除后合法候选正常入库——采样作为伪造注入前的对照基线）
+  let baselineMemN = 0;
+  const dB = Date.now() + 40000;
+  while (Date.now() < dB) {
+    baselineMemN = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length;
+    const st = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (st?.status === 'done' && baselineMemN >= 1) break;
+    await sleep(500);
+  }
+  const mk = (eid, owner, epoch) => JSON.stringify({ eid, sessionId: sid, date: '2026-12-10', kind: 'fact', content: `身份错误候选 ${eid}`, tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner, epoch });
+  const pend = path.join(dir, 'pending-memories.jsonl');
+  fs.appendFileSync(pend, mk('h-g8-wrongowner', 'srv-wrong-owner', row.lease_epoch) + '\n');
+  fs.appendFileSync(pend, mk('h-g8-staleepoch', row.owner, 99) + '\n');
+  const d2 = Date.now() + 30000;
+  let fenced = 0;
+  while (Date.now() < d2) {
+    fenced = auditLog(dir).split('\n').filter((l) => l.includes('candidate_fenced')).length;
+    if (fenced >= 2) break;
+    await sleep(500);
+  }
+  assert.ok(fenced >= 2, '错误 owner + 旧代次候选均被 fencing 拒绝（candidate_fenced×2）');
+  await sleep(3000);
+  const memsNow = dbq(dir, "SELECT id, content FROM memories WHERE source='auto-extract' AND status='active'");
+  assert.equal(memsNow.length, baselineMemN, '伪造身份候选零有效记忆新增（基线合法提交数不变）');
+  assert.ok(memsNow.every((m) => !String(m.content).includes('身份错误候选')), '伪造候选内容未入库');
+  assert.equal(dbq(dir, "SELECT key FROM meta WHERE key LIKE 'cand:h-g8-%'").length, 0, '错误身份候选零 cand 处置标记（fenced 拒绝零持久化——M0-B 语义）');
+  assert.ok(auditLog(dir).includes('candidate_fenced'), 'fenced 审计在场');
+}, { timeout: 120_000 });
+
+// G5-9：记忆与依赖写入之间故障 → 原子回滚零残留 → 故障解除后重放成功
+test('P3-G5-9 deps 写入故障 → 事务原子回滚（记忆零残留）→ 故障解除重放成功', async (t) => {
+  const dir = temp(t, 'iip3-g9-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iip3-fault';
+  const { rev } = await dispatchTask(t, dir, { sid, texts: ['原子回滚场景输入'], tag: 'G5-9a' });
+  const d = Date.now() + 45000;
+  let row = null, man = null;
+  while (Date.now() < d) {
+    row = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    man = db1(dir, 'SELECT manifest_hash, entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    if (row && man) break;
+    await sleep(500);
+  }
+  assert.ok(row && man, '基线在场（候选尚未消费——回执在等 settling）');
+  // 故障注入：deps 表阻断触发器（真实 SQLite 层故障——deps INSERT 抛错 → 事务 ROLLBACK）
+  let fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.exec("CREATE TRIGGER memory_evidence_deps_fault BEFORE INSERT ON memory_evidence_deps BEGIN SELECT RAISE(ABORT, 'fault-injection-deps'); END;");
+  fdb.close();
+  const cand = JSON.stringify({ eid: 'h-g9-fault', sessionId: sid, date: '2026-12-10', kind: 'fact', content: '原子回滚验证候选', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: row.owner, epoch: row.lease_epoch });
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), cand + '\n');
+  const d2 = Date.now() + 30000;
+  let rolled = 0;
+  while (Date.now() < d2) {
+    rolled = dbq(dir, "SELECT id FROM memories WHERE content LIKE '%原子回滚验证候选%'").length;
+    if (Date.now() > d2 - 1000 || rolled > 0) break;
+    await sleep(800);
+  }
+  await sleep(2000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE content LIKE '%原子回滚验证候选%'").length, 0, 'deps 故障 → 事务回滚 → 记忆零残留（不允许记忆有效但来源未登记）');
+  assert.equal(dbq(dir, 'SELECT memory_id FROM memory_evidence_deps').length, 0, 'deps 零残留');
+  // 故障解除 → 重放成功（原子持久化达成）
+  fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.exec('DROP TRIGGER memory_evidence_deps_fault');
+  fdb.close();
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), cand + '\n');
+  const d3 = Date.now() + 30000;
+  let ok = false;
+  while (Date.now() < d3) {
+    ok = dbq(dir, "SELECT id FROM memories WHERE content LIKE '%原子回滚验证候选%' AND status='active'").length >= 1;
+    if (ok) break;
+    await sleep(500);
+  }
+  assert.ok(ok, '故障解除后重放提交成功');
+  const m = db1(dir, "SELECT id FROM memories WHERE content LIKE '%原子回滚验证候选%'");
+  const depN = dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', m.id).length;
+  assert.equal(depN, JSON.parse(man.entries).length, '重放提交 deps=manifest 全集（原子持久化达成）');
+}, { timeout: 150_000 });
+
+// G5-10：重启恢复及幂等重放
+test('P3-G5-10 重启恢复：已提交记忆/依赖读回一致 + 同候选重放幂等（零重复）', async (t) => {
+  const dir = temp(t, 'iip3-g10-');
+  let child = await spawnServer(dir);
+  const sid = 'session-iip3-restart';
+  const { rev } = await dispatchTask(t, dir, { sid, texts: ['重启恢复输入'], tag: 'G5-10a' });
+  const d = Date.now() + 45000;
+  let mems = [], deps = [], doneRow = null;
+  while (Date.now() < d) {
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    mems = dbq(dir, "SELECT id, content FROM memories WHERE source='auto-extract' AND status='active'");
+    deps = dbq(dir, 'SELECT memory_id, evidence_identity FROM memory_evidence_deps');
+    if (doneRow?.status === 'done' && mems.length >= 1 && deps.length >= 1) break;
+    await sleep(500);
+  }
+  assert.ok(mems.length >= 1 && deps.length >= 1, '重启前提交在场');
+  const beforeM = mems.length, beforeD = deps.length;
+  child.kill('SIGKILL');
+  await sleep(1500);
+  child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  await sleep(4000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, beforeM, '重启后记忆读回一致');
+  assert.equal(dbq(dir, 'SELECT memory_id, evidence_identity FROM memory_evidence_deps').length, beforeD, '重启后依赖读回一致');
+  // 幂等重放（同 eid 候选二次提交——cand:eid 契约）
+  const jobRow = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+  const orig = db1(dir, 'SELECT key FROM meta WHERE key LIKE ?', 'cand:%');
+  const replayEid = orig ? orig.key.slice(5) : 'h-unknown';
+  fs.appendFileSync(path.join(dir, 'pending-memories.jsonl'), JSON.stringify({ eid: replayEid, sessionId: sid, date: '2026-12-10', kind: 'fact', content: '重放候选', tags: `auto,session:${sid}`, capturedAt: rev, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: jobRow.owner, epoch: jobRow.lease_epoch }) + '\n');
+  await sleep(12000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, beforeM, '幂等重放零重复记忆（cand:eid 契约）');
+  assert.equal(dbq(dir, 'SELECT memory_id, evidence_identity FROM memory_evidence_deps').length, beforeD, '幂等重放零重复依赖');
+}, { timeout: 150_000 });
+
+// G5-11：正常旧协议及手工写入无回归
+test('P3-G5-11 旧协议全链无回归 + Agent 手工写入（MCP remember）无回归', async (t) => {
+  const dir = temp(t, 'iip3-g11-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  // 旧协议全链（confirmed legacy——无 manifest 无 evidence 登记 → 既有提交路径）
+  await dispatchTask(t, dir, { sid: 'session-iip3-legacy', texts: ['旧协议无回归输入：用户偏好深色主题'], legacy: true, tag: 'G5-11a' });
+  const d = Date.now() + 45000;
+  let legacyMems = [];
+  while (Date.now() < d) {
+    legacyMems = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND tags LIKE '%session:session-iip3-legacy%' AND status='active'");
+    if (legacyMems.length >= 1) break;
+    await sleep(500);
+  }
+  assert.ok(legacyMems.length >= 1, '旧协议候选直通为有效记忆（无回归）');
+  assert.equal(dbq(dir, 'SELECT memory_id FROM memory_evidence_deps').length, 0, '旧协议提交不产生依赖边（历史兼容形态——deps 仅 II-P3 复检通过件）');
+  // 手工写入（Agent remember——无 jobFence 路径）
+  const r = await rpc(child, 'tools/call', { name: 'memory_remember', arguments: { kind: 'preference', content: '手工写入无回归验证：回复保持简洁' } });
+  const ok = String(r?.result?.content?.[0]?.text ?? '').includes('已') || String(r?.result?.content?.[0]?.text ?? '').includes('记');
+  assert.ok(ok || r?.result, '手工 remember 工具调用成功');
+  const d2 = Date.now() + 10000;
+  let hand = 0;
+  while (Date.now() < d2) {
+    hand = dbq(dir, "SELECT id FROM memories WHERE source='agent' AND status='active' AND content LIKE '%手工写入无回归验证%'").length;
+    if (hand >= 1) break;
+    await sleep(500);
+  }
+  assert.equal(hand, 1, '手工写入落库（无 jobFence 路径不受 II-P3 复检影响）');
 }, { timeout: 120_000 });

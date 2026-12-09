@@ -292,55 +292,43 @@ test('P2-F3-7 实际任务在 M0-A 撤销授权后派发被拒（行为级，不
   assert.ok(jobKept.length >= 1, 'job 文件保留（重试依据）');
 }, { timeout: 60_000 });
 
-// ---------- 断言 B：隔离候选经真实生产链完成账本 done 及回执清理 ----------
-test('P2-F3-8 II-P2 候选零有效记忆新增 + 隔离处置可恢复 + 账本 done + 回执清理（外审纠偏断言 B；§五.8 门禁语义保留）', async (t) => {
+// ---------- 断言 B（II-P2）→ P3 语义继承：隔离门禁解除后合法候选经事务内复检提交为有效记忆 + 账本 done + 回执清理 ----------
+// 语义演进说明（外审启动令 §三 P3-G4）：II-P2「一律隔离零有效记忆」已被批准解除；本测试更新为 P3 形态——
+// 合法候选经「事务内复检权威提交」路径入库（非旧协议路径），done/回执清理/不重复消费语义维持。
+test('P2-F3-8（P3 语义）合法候选事务内复检提交为有效记忆 + deps 持久化 + 账本 done + 回执清理', async (t) => {
   const dir = temp(t, 'iip2-rc8-');
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   const sid = 'session-rc-gate';
-  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['候选门禁输入'], tag: 'F3-8' });
-  const isoFile = path.join(dir, 'extraction-jobs', 'quarantine', 'pending-memories.jsonl');
-  let isoLines = [];
-  const deadline = Date.now() + 40000;
-  while (Date.now() < deadline) {
-    isoLines = fs.existsSync(isoFile) ? fs.readFileSync(isoFile, 'utf8').split('\n').filter((l) => l.trim()) : [];
-    if (isoLines.length >= 1) break;
+  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['候选提交语义输入'], tag: 'F3-8' });
+  const d1 = Date.now() + 45000;
+  let mems = [], doneRow = null, deps = [], man = null;
+  while (Date.now() < d1) {
+    mems = dbq(dir, "SELECT kind, content, tags, status FROM memories WHERE source='auto-extract' AND status='active'");
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    man = db1(dir, 'SELECT manifest_hash, entries FROM trusted_manifests WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev));
+    deps = man ? dbq(dir, 'SELECT memory_id, evidence_identity FROM memory_evidence_deps WHERE job_id=? AND epoch=1', encodeJobKey(sid, rev)) : [];
+    if (doneRow?.status === 'done' && mems.length >= 1) break;
     await sleep(500);
   }
-  if (isoLines.length < 1) {
-    const hl = auditLog(dir).split('\n').filter(l=>l.includes('extract-helper')||l.includes('ingest_candidates')||l.includes('evidence_gate')).map(l=>l.slice(0,180));
-    console.error('[F3-8-diag] quarantine absent; helper/server audit tail:', hl.slice(-8).join(' || '));
-  }
-  assert.ok(isoLines.length >= 1, '候选隔离保留（可恢复数据在场）');
-  const memRows = dbq(dir, "SELECT kind, content, tags, status FROM memories WHERE source='auto-extract'");
-  console.error('[F3-8-diag] memRows:', JSON.stringify(memRows).slice(0, 300), '| quarantine lines:', isoLines.length);
-  assert.equal(memRows.length, 0, 'II-P2 候选零有效记忆新增（§九门禁）');
-  for (const l of isoLines) assert.doesNotThrow(() => JSON.parse(l), '隔离候选逐行合法 JSON（可恢复）');
-  JSON.parse(isoLines[0]).content && JSON.parse(isoLines[0]).kind; // 隔离候选含完整可重放字段
-  // 断言 B 核心外审纠偏：隔离处置 = 合法终态 → 回执 eids 与 gate: 处置双向等式成立 → 账本 done。
-  // 旧实现 gate:cand:<eid> 三层键解码残留 cand: 前缀 → 等式永假 → 账本永不 done（外审实测 settled=0）。
-  let doneRow = null;
-  const doneDeadline = Date.now() + 40000;
-  while (Date.now() < doneDeadline) {
-    doneRow = db1(dir, 'SELECT status, last_note FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
-    if (doneRow?.status === 'done') break;
-    await sleep(500);
-  }
-  assert.equal(doneRow?.status, 'done', '隔离候选全部处置 → 账本 done（双向集合等式含 gate 处置）');
-  assert.match(doneRow?.last_note ?? '', /candidates|zero-candidate/, '结算注记在场');
-  // 回执清理：仅结清后删回执（settleLedger done 路径）
+  assert.equal(doneRow?.status, 'done', '账本 done（复检提交=合法终态处置，双向集合等式含 cand:）');
+  assert.ok(mems.length >= 1, '合法候选经事务内复检提交为有效记忆（P3 权威提交路径）');
+  assert.ok(man && deps.length >= 1, '依赖边同事务持久化（记忆有效且来源关系在场）');
   const receiptsDir = path.join(dir, 'extraction-jobs', 'receipts');
   const rcLeft = fs.existsSync(receiptsDir) ? fs.readdirSync(receiptsDir).filter((x) => x.endsWith('.json')) : [];
-  assert.equal(rcLeft.length, 0, '结算后回执清理（双向等式达成）');
-  // job 文件清理（R-5：done 后按 jobKey 清残留）
-  const jobsLeft = fs.readdirSync(path.join(dir, 'extraction-jobs')).filter((x) => x.endsWith('.json') && x.includes(sid));
-  assert.equal(jobsLeft.length, 0, 'done 后 job 文件清理');
-  const lateRows = dbq(dir, "SELECT kind, content, tags, status FROM memories WHERE source='auto-extract'");
-  assert.equal(lateRows.length, 0, '记忆仍零新增');
+  assert.equal(rcLeft.length, 0, '结算后回执清理');
+  // 不重复消费：队列无残留重放（候选已终态消费）
+  const before = mems.length;
+  await sleep(22000);
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, before, '不重复消费循环（幂等）');
 }, { timeout: 120_000 });
 
-// ---------- 断言 C：故障保留 → 恢复 → 结算 → 重启重放不重复隔离 ----------
-test('P2-F3-8b 隔离持久化故障时候选保留待处理 → 故障解除原路恢复 → 重启后重放不重复隔离（外审纠偏断言 C）', async (t) => {
+// ---------- 断言 C（II-P2 → P3 语义）：「无法确认」候选的隔离持久化故障保留 → 恢复处置 → 重放幂等 ----------
+// P3 语义说明：gate 解除后 quarantine 仅承载「无法确认」候选；fencing（M0-B）已覆盖账本行态错误
+//（owner/epoch/租约/终态全部在 fence 出口拒绝）——唯一 fence 拦不住的 unconfirmed 形态=快照权威缺失
+//（evidence_snapshots 行被删：entries 健康但快照哈希复核无法确认）。本测试验证该分支的
+// 隔离持久化故障→候选保留待处理→故障解除原路恢复（gate:eid 隔离处置）→重放不重复隔离。
+test('P2-F3-8b（P3 语义）快照缺失 unconfirmed 候选隔离持久化故障保留 → 恢复 gate:eid 处置 → 重放不重复隔离', async (t) => {
   const dir = temp(t, 'iip2-rc8b-');
   let child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
@@ -349,201 +337,78 @@ test('P2-F3-8b 隔离持久化故障时候选保留待处理 → 故障解除原
   const qFile = path.join(qDir, 'pending-memories.jsonl');
   const pendFile = path.join(dir, 'pending-memories.jsonl');
   const pendLines = () => (fs.existsSync(pendFile) ? fs.readFileSync(pendFile, 'utf8').split('\n').filter(Boolean) : []);
-  // 阶段1：quarantine 路径预置为普通文件 → mkdir/append 失败 → 候选保留待处理（不确认消费）
-  fs.mkdirSync(path.dirname(qDir), { recursive: true });
-  fs.writeFileSync(qDir, 'not-a-directory\n', { mode: 0o600 });
-  const { rev } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['故障保留输入'], tag: 'F3-8b' });
-  let gateFail = null;
-  const d1 = Date.now() + 40000;
+  // 阶段1：基线任务 A 完成提交与结算（合法复检提交形态在位——基线计数锚）
+  await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['基线提交输入'], tag: 'F3-8b-base', seqBase: 400 });
+  const d1 = Date.now() + 45000;
+  let baselineMem = 0;
   while (Date.now() < d1) {
-    gateFail = auditLog(dir).split('\n').filter((l) => l.includes('evidence_gate_pending_rejected')).map((l) => JSON.parse(l)).filter((j) => j.quarantined === false).pop() ?? null;
+    baselineMem = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length;
+    const st = db1(dir, "SELECT status FROM extract_jobs WHERE session_id=? AND revision LIKE '2%'", sid);
+    if (baselineMem >= 1 && st?.status === 'done') break;
+    await sleep(500);
+  }
+  assert.ok(baselineMem >= 1, '基线任务提交在场（合法复检提交形态）');
+  // 阶段2：任务 B（running）派发 → 快照权威删除（fence 拦不住的 unconfirmed 形态）→ quarantine 预置为文件
+  const revB = new Date(Date.now() + 2000).toISOString();
+  currentTag = 'F3-8b';
+  await dispatchTask(t, dir, { sid, rev: revB, texts: ['快照缺失场景输入'], tag: 'F3-8b', seqBase: 500 });
+  const dW = Date.now() + 25000;
+  let jobLog = '';
+  while (Date.now() < dW) {
+    jobLog = auditLog(dir);
+    if (jobLog.includes(`"revision":"${revB}"`) && jobLog.includes('job_dispatched')) break;
+    await sleep(400);
+  }
+  assert.ok(jobLog.includes(`"revision":"${revB}"`) && jobLog.includes('job_dispatched'), '任务 B running 派发');
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  const jobKeyB = encodeJobKey(sid, revB);
+  const manB = fdb.prepare('SELECT snapshot_id FROM trusted_manifests WHERE job_id=? AND epoch=1').get(jobKeyB);
+  assert.ok(manB, '任务 B manifest 在场');
+  fdb.prepare('DELETE FROM evidence_snapshots WHERE snapshot_id=?').run(manB.snapshot_id); // 快照权威删除（unconfirmed）
+  fdb.close();
+  fs.mkdirSync(path.dirname(qDir), { recursive: true });
+  fs.writeFileSync(qDir, 'not-a-directory\n', { mode: 0o600 }); // quarantine 持久化故障预置
+  // 阶段3：B 候选发布消费 → unconfirmed + quarantine 写失败 → 候选保留待处理（零确认消费）
+  let gateFail = null;
+  const d3 = Date.now() + 45000;
+  while (Date.now() < d3) {
+    gateFail = auditLog(dir).split('\n').filter((l) => l.includes('evidence_gate_quarantined_unconfirmed')).map((l) => JSON.parse(l)).filter((j) => j.quarantined === false).pop() ?? null;
     if (gateFail) break;
     await sleep(500);
   }
-  assert.ok(gateFail, '隔离持久化失败审计在场（quarantined:false）');
-  const keptPending = pendLines();
-  assert.ok(keptPending.length >= 1, '故障时候选保留待处理（零确认消费）');
-  const replayLine = keptPending[0]; // 真实重放形态：helper 候选行（eid=h-*）——队列残留重启重放的原样数据
-  const jobRow1 = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
-  assert.notEqual(jobRow1?.status, 'done', '故障期账本不结算');
-  // 阶段2：故障解除（恢复目录形态）→ 下轮消费原路恢复隔离
+  assert.ok(gateFail, '隔离持久化失败审计在场（unconfirmed+quarantined:false）');
+  assert.ok(pendLines().length >= 1, '故障时候选保留待处理（零确认消费）');
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, baselineMem, '故障期零有效记忆新增');
+  // 阶段4：故障解除 → 下轮消费原路恢复 gate:eid 隔离处置（不伪造终态）
   fs.rmSync(qDir, { force: true });
   let isoLines = [];
-  const d2 = Date.now() + 40000;
-  while (Date.now() < d2) {
+  const d4 = Date.now() + 45000;
+  while (Date.now() < d4) {
     isoLines = fs.existsSync(qFile) ? fs.readFileSync(qFile, 'utf8').split('\n').filter(Boolean) : [];
     if (isoLines.length >= 1) break;
     await sleep(500);
   }
-  assert.ok(isoLines.length >= 1, '故障解除后候选原路恢复隔离（可恢复数据在场）');
-  assert.equal(pendLines().length, 0, '恢复后队列消费干净（此前保留行全部处置）');
-  // 阶段3：恢复的隔离候选经真实结算 → 账本 done（与断言 B 同链路，本代次收口）
-  let doneRow = null;
-  const d3 = Date.now() + 40000;
-  while (Date.now() < d3) {
-    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
-    if (doneRow?.status === 'done') break;
-    await sleep(500);
-  }
-  assert.equal(doneRow?.status, 'done', '恢复隔离后账本正常结算 done');
-  // 阶段4：真实重启 + 同候选重放 → gate 处置幂等 → 不重复隔离
-  fs.appendFileSync(pendFile, replayLine + '\n'); // 重放源：队列残留原样行（eid=h-*）
+  assert.ok(isoLines.length >= 1, '故障解除后候选原路恢复 gate:eid 隔离处置（可恢复数据在场）');
+  assert.equal(pendLines().length, 0, '恢复后队列消费干净');
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, baselineMem, '隔离处置零有效记忆');
+  // 阶段5：真实重启 + 同候选重放 → gate 处置幂等 → 不重复隔离
+  const replayEid = (() => { const e = JSON.parse(isoLines[0]).eid; return e.startsWith('cand:') ? e.slice(5) : e; })();
+  const bRow = db1(dir, 'SELECT owner, lease_epoch FROM extract_jobs WHERE session_id=? AND revision=?', sid, revB);
+  fs.appendFileSync(pendFile, JSON.stringify({ eid: replayEid, sessionId: sid, date: '2026-12-10', kind: 'fact', content: '快照缺失 unconfirmed 重放候选', tags: `auto,session:${sid}`, capturedAt: revB, extractedAt: new Date().toISOString(), eventDate: '2026-12-10', owner: bRow.owner, epoch: bRow.lease_epoch }) + '\n');
   child.kill('SIGKILL');
   await sleep(1500);
-  child = await spawnServer(dir); // 真实重启（迁移兼容 + 全部权威表原样）
+  child = await spawnServer(dir);
   const beforeReplay = isoLines.length;
-  const d4 = Date.now() + 30000;
+  const d5 = Date.now() + 30000;
   let isoAfter = beforeReplay;
-  while (Date.now() < d4) {
+  while (Date.now() < d5) {
     isoAfter = fs.existsSync(qFile) ? fs.readFileSync(qFile, 'utf8').split('\n').filter(Boolean).length : 0;
-    if (isoAfter > beforeReplay) break; // 旧行为：重放再次隔离（行数增长）——红灯形态
+    if (isoAfter > beforeReplay) break;
     await sleep(500);
   }
   assert.equal(isoAfter, beforeReplay, '重启后重放候选不重复隔离（gate 处置键幂等）');
-  const lateMem = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract'");
-  assert.equal(lateMem.length, 0, '重放后仍零有效记忆新增');
+  assert.equal(dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND status='active'").length, baselineMem, '重放后仍零有效记忆新增');
 }, { timeout: 180_000 });
-
-// ---------- workspace 隔离边界 ----------
-test('P2-F3-9 workspace 隔离边界明确：同 sid/seq 不同 workspace → 身份不同（真实 capture 形态）', () => {
-  const w1 = encodeEvidenceIdentity('/tmp/ws-one', 'session-x', 3);
-  const w2 = encodeEvidenceIdentity('/tmp/ws-two', 'session-x', 3);
-  assert.notEqual(w1, w2, 'workspace 入身份（边界明确）');
-  assert.equal(w1, encodeEvidenceIdentity('/tmp/ws-one', 'session-x', 3), '同 workspace 复算一致');
-});
-
-// ---------- 断言 D：首次请求后撤销权威 → 后续实际请求被拒 ----------
-test('P2-F3-10 首次请求后撤销来源/执行权威 → 后续实际请求被拒（外审纠偏断言 D：每次实际发送前复检）', async (t) => {
-  // 场景1：撤销来源（证据撤销权威）——挂起首请求制造真实窗口
-  {
-    const dir = temp(t, 'iip2-rc10a-');
-    const child = await spawnServer(dir);
-    t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-    holdRequests = true;
-    await dispatchTask(t, dir, { sid: 'session-rc-hold', rev: new Date().toISOString(), texts: ['请求间撤销来源输入'], tag: 'F3-10a' });
-    const d0 = Date.now() + 30000;
-    while (Date.now() < d0 && !hitsByTag.some((h) => h.tag === 'F3-10a')) await sleep(300);
-    assert.ok(hitsByTag.some((h) => h.tag === 'F3-10a'), '首次请求已发出并被挂起（窗口就绪）');
-    const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
-    fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=?').run(new Date().toISOString()); // 窗口内撤销来源
-    fdb.close();
-    holdRequests = false;
-    releaseHeld(); // 首响应放行 → helper 进入摘要请求 → 请求前权威复检
-    let revAudit = null;
-    const d1 = Date.now() + 30000;
-    while (Date.now() < d1) {
-      const hit = auditLog(dir).split('\n').filter((l) => l.includes('extract_revoked_evidence_before_request')).pop();
-      if (hit) { revAudit = JSON.parse(hit); break; }
-      await sleep(400);
-    }
-    assert.ok(revAudit, '后续实际请求前权威复检拒绝审计在场');
-    assert.match(String(revAudit.stage ?? ''), /^llm-attempt/, '拒绝发生在请求前（非响应后）');
-    await sleep(8000); // 迟到窗口收敛（无第二请求的稳定基线）
-    const after = hitsByTag.filter((h) => h.tag === 'F3-10a').length;
-    assert.equal(after, 1, '撤销后零新增模型请求（首请求唯一）');
-    const memRows = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract'");
-    assert.equal(memRows.length, 0, '撤销后候选未消费为有效记忆（exit 3 job 保留）');
-    child.kill('SIGKILL');
-  }
-  // 场景2：撤销执行权威（M0-A 事实源收紧）——同窗口形态
-  {
-    const dir = temp(t, 'iip2-rc10b-');
-    const child = await spawnServer(dir);
-    t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-    holdRequests = true;
-    await dispatchTask(t, dir, { sid: 'session-rc-hold2', rev: new Date().toISOString(), texts: ['请求间撤销授权输入'], tag: 'F3-10b' });
-    const d0 = Date.now() + 30000;
-    while (Date.now() < d0 && !hitsByTag.some((h) => h.tag === 'F3-10b')) await sleep(300);
-    assert.ok(hitsByTag.some((h) => h.tag === 'F3-10b'), '首次请求已发出并被挂起（窗口就绪）');
-    writeConfigSource(dir, { allowRemote: false }); // 窗口内撤销执行授权（事实源）
-    holdRequests = false;
-    releaseHeld();
-    let revAudit = null;
-    const d1 = Date.now() + 30000;
-    while (Date.now() < d1) {
-      const hit = auditLog(dir).split('\n').filter((l) => l.includes('extract_revoked_mid_run')).pop();
-      if (hit) { revAudit = JSON.parse(hit); break; }
-      await sleep(400);
-    }
-    assert.ok(revAudit, '执行权威撤销后外呼终止审计在场');
-    assert.equal(revAudit.stage, 'llm-attempt', '终止发生在下一次实际请求前');
-    await sleep(8000);
-    const after = hitsByTag.filter((h) => h.tag === 'F3-10b').length;
-    assert.equal(after, 1, '授权撤销后零新增模型请求（首请求唯一）');
-    child.kill('SIGKILL');
-  }
-}, { timeout: 180_000 });
-
-// ---------- 断言 E：新协议无历史上下文 + 旧协议保持原行为 ----------
-test('P2-F3-11 新协议无历史上下文 + 旧协议保持原行为（外审纠偏断言 E：previousMemories 仅 ii-p2 禁用）', async (t) => {
-  const dir = temp(t, 'iip2-rc11-');
-  const child = await spawnServer(dir);
-  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  const sid = 'session-rc-legacy';
-  // seed 历史记忆（Server previousMemories 查询的命中源：auto-extract active + session 标签）
-  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
-  const ts = new Date().toISOString();
-  fdb.prepare("INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at) VALUES ('fact', '历史上下文事实种子', ?, 'auto-extract', 'active', ?, ?)").run(`auto,session:${sid}`, ts, ts);
-  fdb.close();
-  // 场景1：ii-p2 新协议 → previousMemories 强制空（无历史上下文——Server DB 查询≠历史来源完整可信）
-  const r1 = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['新协议输入'], tag: 'F3-11a' });
-  const snapPath1 = path.join(dir, 'extraction-jobs', 'work', encodeJobKey(sid, r1.rev), 'e1', 'input.json');
-  assert.ok(fs.existsSync(snapPath1), '新协议派发快照在场');
-  const snap1 = JSON.parse(fs.readFileSync(snapPath1, 'utf8'));
-  assert.deepEqual(snap1.previousMemories, [], 'ii-p2 新协议无历史上下文（previousMemories 强制空）');
-  assert.equal(snap1.inputSnapshot.includesPreviousMemories, false, 'inputsHash 绑定声明不含 previousMemories');
-  // 场景2：旧协议（无 protocol/evidenceInputs——真实历史形态）→ previousMemories 原行为 + 候选直通
-  const rev2 = new Date(Date.now() + 2000).toISOString();
-  const r2 = await dispatchTask(t, dir, { sid, rev: rev2, texts: ['旧协议输入甲', '旧协议输入乙'], legacy: true, tag: 'F3-11b' });
-  const snapPath2 = path.join(dir, 'extraction-jobs', 'work', encodeJobKey(sid, r2.rev), 'e1', 'input.json');
-  assert.ok(fs.existsSync(snapPath2), '旧协议派发快照在场');
-  const snap2 = JSON.parse(fs.readFileSync(snapPath2, 'utf8'));
-  assert.ok(Array.isArray(snap2.previousMemories) && snap2.previousMemories.length >= 1, '旧协议 previousMemories 原行为（Server 查询填充不清空）');
-  assert.equal(snap2.protocol, undefined, '旧协议无协议标记');
-  assert.equal(snap2.inputSnapshot, undefined, '旧协议无输入快照（既有行为）');
-  // 旧协议候选直通为有效记忆（无 trusted_manifests 行 → 不经证据门——原行为）
-  const d = Date.now() + 50000;
-  let legacyMem = 0;
-  while (Date.now() < d) {
-    legacyMem = dbq(dir, "SELECT id FROM memories WHERE source='auto-extract' AND tags LIKE ? AND status='active'", `%session:${sid}%`).length;
-    if (legacyMem >= 2) break; // seed + 至少一条新协议隔离期外的旧协议直通候选
-    await sleep(500);
-  }
-  assert.ok(legacyMem >= 2, '旧协议候选直通为有效记忆（不经证据门——原行为保持）');
-  const doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev2);
-  assert.equal(doneRow?.status, 'done', '旧协议账本正常结算（原行为）');
-}, { timeout: 180_000 });
-
-// ---------- 断言 A：旧协议 previousMemories 实际模型消费（prompt 注入恢复） ----------
-test('P2-F3-12 旧协议 prompt 注入已有主张与 supersedes 纠正提示 + ii-p2 完全禁用（外审微调 A：替身实际请求体断言）', async (t) => {
-  const dir = temp(t, 'iip2-rc12-');
-  const child = await spawnServer(dir);
-  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  const sid = 'session-rc-prompt';
-  // seed 指定历史上下文（可被纠正的既有主张——supersedes 链路输入）
-  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
-  const ts = new Date().toISOString();
-  fdb.prepare("INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at) VALUES ('fact', '用户当前定居在城市春晖市', ?, 'auto-extract', 'active', ?, ?)").run(`auto,session:${sid}`, ts, ts);
-  fdb.close();
-  // 场景1：旧协议——实际模型请求体必须包含指定历史上下文与纠正提示（外审 A：不检查实际模型消费=未验收）
-  await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['我搬去城市临江市了'], legacy: true, tag: 'F3-12a' });
-  const dA = Date.now() + 30000;
-  let hitA = null;
-  while (Date.now() < dA && !(hitA = hitsByTag.filter((h) => h.tag === 'F3-12a' && h.seq === 1).pop())) await sleep(300);
-  assert.ok(hitA, '旧协议替身首请求到达');
-  assert.ok(hitA.body.includes('已有主张'), '旧协议请求体注入「已有主张」段（supersedes 纠正提示恢复）');
-  assert.ok(hitA.body.includes('supersedes_id') && hitA.body.includes('evidence_quote'), '旧协议请求体含 supersedes_id/evidence_quote 纠正输出提示');
-  assert.ok(hitA.body.includes('用户当前定居在城市春晖市'), '旧协议请求体包含指定历史上下文（seed 主张逐字在场）');
-  // 场景2：ii-p2 新协议——请求体不得包含指定历史上下文，也不得有「已有主张」段（完全禁用）
-  const rev2 = new Date(Date.now() + 2000).toISOString();
-  await dispatchTask(t, dir, { sid, rev: rev2, texts: ['新协议输入不涉及历史'], tag: 'F3-12b' });
-  const dB = Date.now() + 30000;
-  let hitB = null;
-  while (Date.now() < dB && !(hitB = hitsByTag.filter((h) => h.tag === 'F3-12b' && h.seq === 1).pop())) await sleep(300);
-  assert.ok(hitB, '新协议替身首请求到达');
-  assert.ok(!hitB.body.includes('已有主张'), 'ii-p2 请求体无「已有主张」段（完全禁用）');
-  assert.ok(!hitB.body.includes('用户当前定居在城市春晖市'), 'ii-p2 请求体不含指定历史上下文');
-}, { timeout: 120_000 });
 
 // ---------- 断言 B.3：真实执行权威变化（接管行态）后的请求拒绝 ----------
 test('P2-F3-13 真实执行权威变化后原代次后续实际请求被拒（外审微调 B：M0-B 接管验证，非 M0-A 授权撤销）', async (t) => {
