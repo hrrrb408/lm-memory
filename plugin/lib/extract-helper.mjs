@@ -82,6 +82,14 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
       process.exit(3);
     }
     try {
+      // 外审 TD-P2-02：ii-p2 必须具备完整可信执行身份——assertLease 的 standalone 无 owner 例外
+      //（历史已冻结 job-lease.mjs，不重开 M0-B）不适用于新协议：owner/epoch 缺失即拒绝（fail-closed）。
+      // 旧协议不经过本块（消费校验仅在 inputSnapshot 配对在场时执行）——恢复行为不变。
+      if (!process.env.LM_JOB_OWNER || !Number.isInteger(JOB_EPOCH)) {
+        audit("helper_input_rejected", { sessionId: job.sessionId, reason: "ii_p2_execution_identity_missing", owner: String(process.env.LM_JOB_OWNER ?? "").slice(0, 12), epoch: Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : null });
+        console.error(`[extract] ${job.sessionId}: ii-p2 执行身份不完整（owner/epoch 缺失），拒绝提炼（job 保留）`);
+        process.exit(3);
+      }
       assertLease(path.join(MEM_DIR, "memory.db"), String(job.sessionId), String(job.rev), process.env.LM_JOB_OWNER ?? null, Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : undefined);
     } catch (leaseErr) {
       audit("helper_input_rejected", { sessionId: job.sessionId, reason: "lease_invalid_at_consume", owner: String(process.env.LM_JOB_OWNER ?? "").slice(0, 12), epoch: Number.isInteger(JOB_EPOCH) ? JOB_EPOCH : null, error: String(leaseErr.message || leaseErr).slice(0, 80) });
@@ -142,9 +150,10 @@ if (job.inputSnapshot && typeof job.inputSnapshot === "object") {
   }
 } // 模型替身/真实链路共用的接收字节记录（inputsHash=冻结任务输入绑定，非最终 prompt 字节哈希）
 
-// 外审微调 B.4：缺新协议必要字段不得降级为历史旧协议——任务无 protocol/inputSnapshot，但权威登记
-//（trusted_manifests）在该任务键在场 = 实为 ii-p2 协议任务（必要字段缺失/被剥离）→ fail-closed 拒绝，
-// 绝不按历史旧协议直通。复用现有权威表查询（不新建任务管理系统）。
+// 外审 TD-P2-01：协议登记三态收口——confirmed legacy（查询成功且无登记：旧协议兼容放行）/
+// confirmed ii-p2（登记或快照在场：权威路径）/ unknown（查询异常：权威状态无法确认——不得获得
+// 旧协议自动放行资格，fail-closed 拒绝；故障解除后 job 保留可重跑）。真实合法历史旧任务兼容保留
+//（正常生产环境权威表存在且无登记行）。
 if (!job.inputSnapshot) {
   let rdbDg = null;
   try {
@@ -156,8 +165,13 @@ if (!job.inputSnapshot) {
       console.error(`[extract] ${job.sessionId}: 权威登记在场但协议字段缺失——不得降级为历史旧协议，拒绝提炼（job 保留）`);
       process.exit(3);
     }
-  } catch (e) { audit("protocol_downgrade_check_error", { sessionId: job.sessionId, error: String(e.message || e).slice(0, 80) }); } // 查询异常：无法证明降级，保持旧协议既有行为（审计留痕）
-  finally { try { rdbDg?.close(); } catch {} }
+    // 查询成功且无登记 = confirmed legacy（既有放行路径继续）
+  } catch (e) {
+    // TD-P2-01：查询异常（库/表缺失或损坏）= unknown——权威状态无法确认，拒绝放行（job 保留重试）。
+    audit("helper_input_rejected", { sessionId: job.sessionId, reason: "protocol_authority_unknown", error: String(e.message || e).slice(0, 80) });
+    console.error(`[extract] ${job.sessionId}: 协议权威状态无法确认（unknown），拒绝按旧协议放行（job 保留）`);
+    process.exit(3);
+  } finally { try { rdbDg?.close(); } catch {} }
 }
 
 // LLM 选择优先级：llm 块显式 model（用户接管） > 会话真实模型（provider 可映射时整体跟随） > env > 默认 glm-5.3-flash
