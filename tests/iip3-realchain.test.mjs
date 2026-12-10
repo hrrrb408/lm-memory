@@ -793,17 +793,18 @@ test('III-A-T1 correct 接棒继承依赖边：原来源撤销后派生（纠正
   fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE identity=?').run(new Date().toISOString(), items[0].identity);
   fdb.close();
   const dR = Date.now() + 15000;
-  let pendingHit = null;
-  while (Date.now() < dR) {
-    pendingHit = db1(dir, "SELECT ref FROM pending_invalidations WHERE kind='manifest-entry' AND ref LIKE 'memory:%' ORDER BY id DESC LIMIT 1");
-    if (pendingHit) break;
+  let anchorNewExact = null, anchorOldExact = null;
+  while (Date.now() < dR && !(anchorNewExact && anchorOldExact)) {
+    anchorNewExact = db1(dir, 'SELECT ref FROM pending_invalidations WHERE kind=? AND ref=?', 'manifest-entry', `memory:${newMem.id}`);
+    anchorOldExact = db1(dir, 'SELECT ref FROM pending_invalidations WHERE kind=? AND ref=?', 'manifest-entry', `memory:${mem.id}`);
     await sleep(400);
   }
-  assert.ok(pendingHit, 'T1 红灯形态：来源撤销后派生记忆失效锚登记（pending_invalidations ref=memory:<id>）');
+  assert.ok(anchorNewExact, 'T1 精确锚：新派生记忆（correct 接棒行）的 memory:id 失效锚在场（ref=memory:<newMem.id>——不只查任意锚）');
+  assert.ok(anchorOldExact, '原记忆行（superseded）失效锚在场');
 }, { timeout: 150_000 });
 
 // III-A-T2（佐证语义）：独立佐证不授予新学习资格、不改变原记忆依赖；佐证来源撤销不影响原记忆
-test('III-A-T2 独立佐证语义固定：corroboration 不改依赖边 + 佐证来源撤销零波及原记忆（外审 §五：不靠集合增删推定事实仍成立）', async (t) => {
+test('III-A-T2 跨会话佐证不改变原必要依赖：corroboration 在场+依赖边不变+佐证来源撤销零波及（外审 §五；不宣称仅凭不同 session 证明来源独立）', async (t) => {
   const dir = temp(t, 'iip3-3a2-');
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
@@ -846,7 +847,7 @@ test('III-A-T2 独立佐证语义固定：corroboration 不改依赖边 + 佐证
 }, { timeout: 150_000 });
 
 // III-A-T3（supersede 独立性）：候选接棒（新任务新证据）=独立权威提交，不继承旧 deps；旧来源撤销不解除新行
-test('III-A-T3 supersedes 后继独立性：新任务新 manifest 为唯一权威依赖 + 旧来源撤销零波及新行（外审 §四：保留可信新用户证据与自动派生区别）', async (t) => {
+test('III-A-T3 相同来源跨 revision 接棒：后继 deps=当前 manifest 全集且 deps 含被撤来源同登记失效锚（外审 §五；同 session 同 seq 同原文形态）', async (t) => {
   const dir = temp(t, 'iip3-3a3-');
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
@@ -911,7 +912,22 @@ test('III-A-T3 supersedes 后继独立性：新任务新 manifest 为唯一权�
   assert.ok(anchorNew, 'T3 语义：后继 deps 含被撤来源 → 失效锚在场（内容接棒不得解除原来源撤销约束——外审 §五）');
   assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', oldMem.id).status, 'superseded', '旧行保持 superseded（接棒链不变）');
   assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', newMem.id).status, 'active', 'III-A 只登记不清理（行态不变——读侧失效归 III-B）');
-}, { timeout: 150_000 });
+  // 正向对照（真正不同 Evidence identity 的独立新来源）：独立 session/seq/原文新任务提交记忆 N → 撤旧来源零波及
+  const { rev: revInd } = await dispatchTask(t, dir, { sid: 'session-iii-a3-ind', rev: new Date(Date.now() + 4000).toISOString(), texts: ['独立新来源输入（不同 identity）'], tag: '3A3-ind', seqBase: 900 });
+  const dI = Date.now() + 45000;
+  let memN = null;
+  while (Date.now() < dI) {
+    memN = db1(dir, "SELECT id FROM memories WHERE source='auto-extract' AND kind='fact' AND status='active' AND content LIKE '%替身结果%' AND tags LIKE '%session-iii-a3-ind%'");
+    if (memN) break;
+    await sleep(500);
+  }
+  assert.ok(memN, '独立新来源记忆 N 提交（deps=独立 identity 全集）');
+  const depsN = dbq(dir, 'SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?', memN.id);
+  assert.ok(depsN.length >= 1 && depsN.every((r) => !oldDeps.some((o) => o.evidence_identity === r.evidence_identity)), '独立新来源 deps 与旧来源 identity 无交集');
+  const anchorN = db1(dir, 'SELECT ref FROM pending_invalidations WHERE kind=? AND ref=?', 'manifest-entry', `memory:${memN.id}`);
+  assert.equal(anchorN, undefined, '独立新来源不被旧来源撤销误伤（零失效锚）');
+  assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', memN.id).status, 'active', '独立新来源记忆保持 active');
+}, { timeout: 180_000 });
 
 // III-A-T4（历史无完整来源/手工写入）：手工 remember 无 deps；legacy 记忆零回填；撤销任意来源不波及
 test('III-A-T4 手工写入与历史记忆：无依赖边（来源未知不获证据级身份）+ legacy 零回填语义固定', async (t) => {
@@ -931,3 +947,106 @@ test('III-A-T4 手工写入与历史记忆：无依赖边（来源未知不获�
   assert.equal(hand.source, 'agent', '手工记忆 source=agent（非证据级来源——不自动获得 VERIFIED 身份）');
   assert.equal(dbq(dir, 'SELECT memory_id FROM memory_evidence_deps WHERE memory_id=?', hand.id).length, 0, '手工写入零依赖边（历史 provenance 不猜测生成 Evidence ID——零回填语义固定）');
 }, { timeout: 60_000 });
+
+// ==================== III-A-FIX-1/2 独立外审最小收口（先红灯后实现） ====================
+
+// FIX-1 验收：已有 v4 库（历史形态——触发器创建前落成的库）升级启动 → 触发器幂等安装 + 撤销登记生效 + 再启动幂等
+test('III-A-FIX-1 已有 v4 库失效登记升级：无触发器 v4 库启动幂等安装 + 撤销登记 memory 锚 + 再启动保持（外审 §二）', async (t) => {
+  const dir = temp(t, 'iip3-fix1-');
+  // 手工构造「已有 II-P3 v4 库」历史形态：全表在场 + schema_version=4 + **无触发器**（外审模拟形态）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.exec(`CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, version INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'agent', status TEXT NOT NULL DEFAULT 'active', supersedes INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+  fdb.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
+  fdb.exec(`CREATE TABLE extract_jobs (session_id TEXT NOT NULL, revision TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')), attempts INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, last_note TEXT, lease_until TEXT, hb_seq INTEGER, legacy_fenced INTEGER NOT NULL DEFAULT 0, protocol TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, revision))`); // 带 CHECK=真实 v4 形态（无 CHECK 会被 bc3 判为 v0.16 旧表重建——外审模拟对象是已过 bc3 的 v4 库）
+  fdb.exec(`CREATE TABLE evidence (identity TEXT PRIMARY KEY, workspace TEXT NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL, content_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, revoked_at TEXT, registered_at TEXT NOT NULL, UNIQUE(workspace, session_id, seq))`);
+  fdb.exec(`CREATE TABLE evidence_alias (alias_identity TEXT NOT NULL PRIMARY KEY, origin_identity TEXT NOT NULL, kind TEXT NOT NULL, registered_via TEXT NOT NULL, registered_at TEXT NOT NULL)`);
+  fdb.exec(`CREATE TABLE evidence_snapshots (snapshot_id TEXT PRIMARY KEY, scope TEXT NOT NULL, entries TEXT NOT NULL, snapshot_hash TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  fdb.exec(`CREATE TABLE trusted_manifests (job_id TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot_id TEXT NOT NULL, scope TEXT NOT NULL, entries TEXT NOT NULL, manifest_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(job_id, epoch))`);
+  fdb.exec(`CREATE TABLE pending_invalidations (id INTEGER PRIMARY KEY AUTOINCREMENT, revoked_identity TEXT NOT NULL, derived_identity TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  fdb.exec(`CREATE TABLE memory_evidence_deps (memory_id INTEGER NOT NULL, evidence_identity TEXT NOT NULL, job_id TEXT NOT NULL, epoch INTEGER NOT NULL, manifest_hash TEXT NOT NULL, registered_at TEXT NOT NULL, PRIMARY KEY(memory_id, evidence_identity))`);
+  fdb.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', '4')").run(); // 已有 v4（快路径形态——旧实现提前 return 触发器不装）
+  // 种子：一条有效记忆 + 其原始证据依赖
+  fdb.prepare("INSERT INTO memories (id, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'fact', 'FIX-1 历史记忆（v4 旧库形态）', 'auto,session:s-fix1', 'auto-extract', 'active', ?, ?)").run(new Date().toISOString(), new Date().toISOString());
+  fdb.prepare("INSERT INTO evidence (identity, workspace, session_id, seq, content_hash, revoked, registered_at) VALUES (?, 'ws-fix1', 's-fix1', 1, 'hash-fix1', 0, ?)").run('ev-fix1-src', new Date().toISOString());
+  fdb.prepare("INSERT INTO memory_evidence_deps (memory_id, evidence_identity, job_id, epoch, manifest_hash, registered_at) VALUES (1, 'ev-fix1-src', 'job-fix1', 1, 'mh-fix1', ?)").run(new Date().toISOString());
+  fdb.close();
+  // 升级启动 #1：触发器幂等安装
+  let child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const dT = Date.now() + 20000;
+  let trig = false;
+  while (Date.now() < dT && !trig) {
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      trig = d.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get() ? true : false;
+      d.close();
+    } catch {}
+    await sleep(300);
+  }
+  assert.ok(trig, '已有 v4 库启动 → 触发器幂等安装（旧实现快路径提前 return 不装——红灯形态）');
+  // 撤销 → memory 锚实际登记
+  const fdb2 = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb2.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE identity=?').run(new Date().toISOString(), 'ev-fix1-src');
+  fdb2.close();
+  const dP = Date.now() + 15000;
+  let anchor = null;
+  while (Date.now() < dP && !anchor) {
+    try { anchor = db1(dir, "SELECT ref FROM pending_invalidations WHERE kind='manifest-entry' AND ref='memory:1'"); } catch {}
+    await sleep(300);
+  }
+  assert.ok(anchor, '撤销后指定 memory_id 实际登记（ref=memory:1）');
+  child.kill('SIGKILL');
+  await sleep(1200);
+  // 再启动 #2：幂等（触发器保持 + 不重复登记/不异常）
+  child = await spawnServer(dir);
+  const dT2 = Date.now() + 15000;
+  let trig2 = false;
+  while (Date.now() < dT2 && !trig2) {
+    try {
+      const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+      trig2 = d.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get() ? true : false;
+      const cnt = d.prepare("SELECT count(*) n FROM pending_invalidations WHERE ref='memory:1'").get().n;
+      if (trig2 && cnt === 1) break; // 幂等：无重复锚
+    } catch {}
+    await sleep(300);
+  }
+  assert.ok(trig2, '再启动触发器保持');
+  assert.equal(db1(dir, "SELECT count(*) n FROM pending_invalidations WHERE ref='memory:1'").n, 1, '再启动幂等（锚不重复登记）');
+}, { timeout: 90_000 });
+
+// FIX-2 验收：先撤销后 Correct——拒绝以已失效必要来源创建新的有效派生记忆（外审 §三 场景 B）
+test('III-A-FIX-2 先撤销后 Correct 拒绝：目标记忆依赖已撤销来源 → 不得创建 active 且无失效锚的派生（外审 §三 B）', async (t) => {
+  const dir = temp(t, 'iip3-fix2-');
+  const child = await spawnServer(dir);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  const sid = 'session-iii-fix2';
+  const { rev, items } = await dispatchTask(t, dir, { sid, rev: new Date().toISOString(), texts: ['FIX-2 场景输入甲', 'FIX-2 场景输入乙'], tag: 'FIX2-a' });
+  const dW = Date.now() + 45000;
+  let mem1 = null, doneRow = null;
+  while (Date.now() < dW) {
+    mem1 = db1(dir, "SELECT id, version FROM memories WHERE source='auto-extract' AND kind='fact' AND status='active' AND content LIKE '%替身结果%'");
+    doneRow = db1(dir, 'SELECT status FROM extract_jobs WHERE session_id=? AND revision=?', sid, rev);
+    if (doneRow?.status === 'done' && mem1) break;
+    await sleep(500);
+  }
+  assert.ok(mem1, 'M1 基线在场（deps=manifest 全集）');
+  // 先撤销（M1 的必要来源失效——含 alias 继承语义由 effectiveRevoked 承载）
+  const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
+  fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), sid);
+  fdb.close();
+  // 后 Correct（派生）——旧实现：成功创建 M2 active 继承已撤销来源且无失效锚（外审场景 B 反例）
+  const r = await rpc(child, 'tools/call', { name: 'memory_correct', arguments: { id: mem1.id, expected_version: mem1.version, content: 'FIX-2 撤销后派生（不得成为有效记忆）', reason: 'III-A-FIX-2 场景 B' } });
+  const rText = String(r?.result?.content?.[0]?.text ?? '');
+  assert.match(rText, /SOURCE_INVALIDATED|已撤销|失效/, 'Correct 拒绝以已失效必要来源创建新派生（SOURCE_INVALIDATED）');
+  const d = Date.now() + 10000;
+  let mem2 = null;
+  while (Date.now() < d) {
+    mem2 = db1(dir, "SELECT id, status FROM memories WHERE content LIKE '%FIX-2 撤销后派生%'");
+    if (mem2) break;
+    await sleep(300);
+  }
+  assert.equal(mem2, undefined, '撤销后派生零新记忆（不形成普通 active 且无失效锚的结果）');
+  assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', mem1.id).status, 'active', 'M1 保持 active（III-A 只登记不清理语义不变）');
+  const anchorM1 = db1(dir, 'SELECT ref FROM pending_invalidations WHERE ref=?', `memory:${mem1.id}`);
+  assert.ok(anchorM1, 'M1 依赖撤销锚在场（撤销 UPDATE 触发登记——触发器语义）');
+}, { timeout: 120_000 });

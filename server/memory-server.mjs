@@ -563,10 +563,28 @@ try {
       const nullCols = db.prepare("PRAGMA table_info(memory_evidence_deps)").all().filter((c) => c.notnull !== 1).map((c) => c.name);
       if (nullCols.length > 0) throw new Error(`iip3 schema verify failed: memory_evidence_deps NOT NULL missing on ${nullCols.join(",")}`);
     };
+    // III-A-FIX-1（外审最小收口 §二）：失效登记触发器幂等安装+验证——**全新库与已有 v4 库共同经过的
+    // 初始化路径**（v3→v4 迁移段与 v4 幂等快路径都调用；旧实现仅在迁移分支创建、已有 v4 库快路径
+    // 提前 return 不装——外审三态实验实锤 trigger=false）。不静默跳过：安装后验证在场，缺失即 fail-closed。
+    const installDepAnchorTrigger = () => {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS evidence_revoked_dep_anchor
+        AFTER UPDATE OF revoked ON evidence
+        WHEN NEW.revoked = 1 AND OLD.revoked = 0
+        BEGIN
+          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
+          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          FROM memory_evidence_deps d
+          WHERE d.evidence_identity = NEW.identity
+            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
+        END;`);
+      const trig = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get();
+      if (!trig) throw new Error("iip3 schema verify failed: evidence_revoked_dep_anchor trigger missing");
+    };
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
     if (schemaVersion === "4") { // 幂等快路径：II-P3 v4 仍验证必要 schema（FIX-2 外审：覆盖新增 protocol 必要字段）
       verifyTables();
       verifyDepsTable();
+      installDepAnchorTrigger(); // III-A-FIX-1：已有 v4 库共同路径幂等安装+验证（不静默跳过）
       { // P3-FIX-2：v4 重启验证覆盖 extract_jobs.protocol 必要字段（B.1 权威锚在 v4 库必须持续在场）
         const infoEjV4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
         if (!infoEjV4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
@@ -657,16 +675,7 @@ try {
       // （ref=memory:<id>，kind 复用 manifest-entry 不改 CHECK 约束）。只登记不清理——读侧失效
       // 与消费归 III-B；历史 provenance 零回填（trigger 仅对新撤销动作生效）。历史来源不丢失、
       // 内容变化不得解除原来源撤销约束（外审 §五）。
-      db.exec(`CREATE TRIGGER IF NOT EXISTS evidence_revoked_dep_anchor
-        AFTER UPDATE OF revoked ON evidence
-        WHEN NEW.revoked = 1 AND OLD.revoked = 0
-        BEGIN
-          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
-          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
-          FROM memory_evidence_deps d
-          WHERE d.evidence_identity = NEW.identity
-            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
-        END;`);
+      installDepAnchorTrigger(); // III-A-FIX-1：公共幂等安装+验证（与 v4 快路径同源）
       audit("iip3_migration_dep_anchor_trigger", {});
       { // protocol 列验证（补列成功性——B.1 权威锚在 v4 库必须在场）
         const infoEj4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
@@ -1547,6 +1556,7 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
         "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
       ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId ?? null).lastInsertRowid);
     }
+
     if (validFrom) db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(id, validFrom);
     if (Array.isArray(evidence) && evidence.length) db.prepare("INSERT INTO provenance (memory_id,session_id,revision,evidence) VALUES (?,?,?,?)").run(id, sessionId ?? null, revision ?? null, JSON.stringify(evidence));
     // P3-G3：记忆与完整权威证据依赖原子持久化（同一 BEGIN IMMEDIATE 事务——不允许记忆有效但来源关系未登记；
@@ -2176,14 +2186,28 @@ server.registerTool("memory_correct", {
     // provenance 追溯列**：原来源撤销后派生结果不再具备自动提供资格（内容变化不得解除原来源撤销约束）；
     // 不覆盖/不改动原行依赖边（历史来源不丢失——旧行 superseded 保留可查）。派生继承 ≠ 新学习资格
     //（MC-1B.2 可信重学授权继续关闭）。
+
+    outboxInsert("correct", { old_id: id, new_id: newIdNum, version: row.version + 1, kind: row.kind, content: clip200(content), reason: reason.slice(0, 80) });
     const oldDepsIIIa = db.prepare("SELECT evidence_identity, job_id, epoch, manifest_hash FROM memory_evidence_deps WHERE memory_id=?").all(id);
+    // III-A-FIX-2（外审最小收口 §三 场景 B）：派生事务内复检已撤销来源（复用 effectiveRevoked 含 alias
+    // 继承撤销）——**拒绝以已经失效的必要来源创建新的有效派生记忆**（旧实现：Correct 成功创建 M2 active
+    // 继承已撤销来源且无失效锚——外审场景 B 反例）。MC-1B.2 可信重学授权继续关闭（fail-closed）。
+    let invalidatedViaIIIa = null;
+    for (const d of oldDepsIIIa) {
+      const effIIIa = evidenceFoundation.effectiveRevoked(d.evidence_identity);
+      if (effIIIa.revoked) { invalidatedViaIIIa = String(effIIIa.via ?? "") || "self"; break; }
+    }
+    if (invalidatedViaIIIa) {
+      db.exec('ROLLBACK');
+      return ok(`SOURCE_INVALIDATED: 原记忆的必要来源已撤销（via=${invalidatedViaIIIa.slice(0, 40)}），不可创建新的有效派生记忆。可信重学授权未开放（MC-1B.2 fail-closed）。`);
+    }
     for (const d of oldDepsIIIa) {
       db.prepare("INSERT OR REPLACE INTO memory_evidence_deps (memory_id, evidence_identity, job_id, epoch, manifest_hash, registered_at) VALUES (?,?,?,?,?,?)")
         .run(newIdNum, d.evidence_identity, d.job_id, d.epoch, d.manifest_hash, now());
     }
     const oldProvIIIa = db.prepare("SELECT session_id, revision, evidence FROM provenance WHERE memory_id=?").get(id);
     if (oldProvIIIa) db.prepare("INSERT OR IGNORE INTO provenance (memory_id, session_id, revision, evidence) VALUES (?,?,?,?)").run(newIdNum, oldProvIIIa.session_id, oldProvIIIa.revision, oldProvIIIa.evidence);
-    outboxInsert("correct", { old_id: id, new_id: newIdNum, version: row.version + 1, kind: row.kind, content: clip200(content), reason: reason.slice(0, 80) });
+
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
