@@ -766,7 +766,17 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && u.pathname.startsWith("/api/history/")) {
       const id = Number(u.pathname.split("/").pop());
       const db = ro();
-      const rows = db.prepare("SELECT id, version, status, content, updated_at FROM memories WHERE id = ? OR supersedes = ? OR (supersedes IS NOT NULL AND supersedes IN (SELECT id FROM memories WHERE id = ?)) ORDER BY version").all(id, id, id);
+      // III-B：Viewer 版本链视图同权威判定（正常读取安全不延期——失效版本不提供）
+      const rows = db.prepare(`SELECT id, version, status, content, updated_at FROM memories WHERE (id = ? OR supersedes = ? OR (supersedes IS NOT NULL AND supersedes IN (SELECT id FROM memories WHERE id = ?)))
+        AND NOT EXISTS (
+          WITH RECURSIVE src_guard(i) AS (
+            SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
+            UNION
+            SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
+          )
+          SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
+          WHERE e.revoked = 1 OR e.identity IS NULL
+        ) AND invalidated = 0 ORDER BY version`).all(id, id, id);
       return json(rows);
     }
     if (req.method === "POST") {

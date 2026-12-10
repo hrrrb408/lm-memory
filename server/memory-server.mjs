@@ -2392,7 +2392,16 @@ server.registerTool("memory_list", {
   description: "按种类列出最近的有效记忆。",
   inputSchema: { kind: z.enum(KINDS).optional(), limit: z.number().int().min(1).max(1000).default(20) },
 }, async ({ kind, limit }) => {
-  const rows = db.prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='active' ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`)
+  const rows = db.prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='active'
+    AND NOT EXISTS (
+      WITH RECURSIVE src_guard(i) AS (
+        SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
+        UNION
+        SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
+      )
+      SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
+      WHERE e.revoked = 1 OR e.identity IS NULL
+    ) AND invalidated = 0 ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`) // III-B：memory_list/Profile 视图同权威判定
     .all(...(kind ? [kind, limit] : [limit]));
   return ok(rows.length ? JSON.stringify(rows, null, 1) : "[]");
 });
