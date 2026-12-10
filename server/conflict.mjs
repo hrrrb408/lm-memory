@@ -9,6 +9,9 @@
 //   调用方负责 audit/announce 与人工复核后的 memory_correct。
 // 嵌入约定：与 dream.mjs 相同——写侧已 normalize，cos 即点积；只用 emb 列（中文语义层）。
 
+import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Viewer/Dream 同源）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")";
+
 const blobToF32 = (b) => {
   if (!b) return null;
   const ab = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
@@ -65,7 +68,7 @@ const isReleaseNote = (row) => {
  */
 export function findConflictPairs(db, { simMin = 0.85, refWindow = 40, maxPairs = 100 } = {}) {
   const rows = db
-    .prepare("SELECT id, version, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL")
+    .prepare(`SELECT id, version, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL AND ${READ_GUARD}`) // III-B FIX-3：Sleep 冲突消解扫描不消费失效记忆（统一权威判定）
     .all();
   const entries = rows.map((r) => ({ row: r, v: blobToF32(r.emb) })).filter((e) => e.v && e.v.length);
   const byId = new Map(entries.map((e) => [e.row.id, e.row]));
@@ -152,7 +155,7 @@ export function findConflictPairs(db, { simMin = 0.85, refWindow = 40, maxPairs 
  */
 export function isConflictPair(db, oldId, newId, { simMin = 0.85, refWindow = 40 } = {}) {
   const rows = db
-    .prepare("SELECT id, kind, updated_at, content, emb FROM memories WHERE id IN (?, ?) AND status='active'")
+    .prepare(`SELECT id, kind, updated_at, content, emb FROM memories WHERE id IN (?, ?) AND status='active' AND ${READ_GUARD}`) // III-B FIX-3：失效记忆不进冲突对判定（任一方失效→行取不到→not related）
     .all(oldId, newId);
   if (rows.length !== 2) return { related: false, signal: null, old: rows[0] ?? null, new: null }; // 准入：双方 active
   const e0 = { row: rows[0], v: blobToF32(rows[0].emb) };

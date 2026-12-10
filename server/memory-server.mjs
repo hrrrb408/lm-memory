@@ -10,6 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DatabaseSync } from "node:sqlite";
+import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
 // 语义层依赖动态加载：缺失/损坏时降级为纯词法，绝不阻断服务器（fail-open）
 let hfPipeline = null;
 let hfEnv = null;
@@ -89,7 +90,7 @@ const factKey = value => String(value).normalize('NFKC').toLowerCase().replace(/
   .replace(/[\s.。!！?？,，;；:：]+$/u, '');
 function sameFact(kind, content) {
   const key = factKey(content);
-  for (const row of db.prepare("SELECT id,content FROM memories WHERE status='active' AND kind=?").all(kind))
+  for (const row of db.prepare(`SELECT id,content FROM memories WHERE status='active' AND kind=? AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).all(kind)) // III-B §五-4：佐证目标同样排除失效记忆（与 dup 精确匹配同 guard）
     if (factKey(row.content) === key) return { id: row.id };
   return undefined;
 }
@@ -172,9 +173,16 @@ try {
     INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags); END`);
   db.exec(`CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON memories BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES ('delete', old.id, old.content, old.tags); END`);
-  db.exec(`CREATE TRIGGER IF NOT EXISTS mem_au AFTER UPDATE ON memories BEGIN
+  db.exec(`DROP TRIGGER IF EXISTS mem_au`); // III-B FIX-2（外审收口令）：WHEN 守卫重建——旧体无守卫会因 IF NOT EXISTS 无法替换
+  db.exec(`CREATE TRIGGER mem_au AFTER UPDATE ON memories
+    WHEN old.content <> new.content OR old.tags <> new.tags
+    BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES ('delete', old.id, old.content, old.tags);
     INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags); END`);
+  // 守卫语义：FTS 只索引 content/tags——invalidated 位（III-B 撤销物化）/updated_at/hit_count 等列的 UPDATE
+  // 不再触发 FTS 维护（无谓 delete+insert 消除；且 fts5 external-content 表对「索引缺失行」发 delete 命令
+  // 会报 database disk image is malformed——III-A-FIX-1 legacy v4 夹具实锤：撤销物化 UPDATE 触发旧 mem_au
+  // 对未入索引的存量行做 FTS delete → corrupt。守卫后非 content/tags 更新不触碰 FTS 索引）。
 } catch (e) {
   console.error("[memory] FTS5 unavailable, LIKE-only fallback:", e.message);
 }
@@ -581,11 +589,57 @@ try {
       if (!trig) throw new Error("iip3 schema verify failed: evidence_revoked_dep_anchor trigger missing");
     };
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
+    // 外审收口令 FIX-2（定义前置：v5 快路径与迁移段同源共用——const 无提升，快路径先行不可后置定义）
+    const installDepAnchorTriggerV5 = () => { // DROP+CREATE 强制替换——同名 CREATE IF NOT EXISTS 无法替换 III-A 已装旧版
+      // 触发器（旧体只登记 pending 无物化 UPDATE——外审真实 SQLite 执行旧新 DDL 实锤：旧触发器仍在、
+      // 直接撤销后 invalidated=0）。幂等优化：体已是物化版则零写跳过（快路径重复启动不做无谓 DDL——
+      // 避免与只读并发读者产生不必要写窗口）；旧版/缺失才替换。装后验证体含物化语句，缺失即 fail-closed。
+      const cur = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get();
+      if (cur && String(cur.sql || '').includes('UPDATE memories SET invalidated')) return;
+      db.exec('DROP TRIGGER IF EXISTS evidence_revoked_dep_anchor');
+      db.exec(`CREATE TRIGGER evidence_revoked_dep_anchor
+        AFTER UPDATE OF revoked ON evidence
+        WHEN NEW.revoked = 1 AND OLD.revoked = 0
+        BEGIN
+          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
+          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          FROM memory_evidence_deps d
+          WHERE d.evidence_identity = NEW.identity
+            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
+          UPDATE memories SET invalidated = 1 WHERE id IN (SELECT memory_id FROM memory_evidence_deps WHERE evidence_identity = NEW.identity); -- III-B：撤销事务同步物化（不依赖异步消费者）
+        END`);
+      const trig = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get();
+      if (!trig || !String(trig.sql || '').includes('UPDATE memories SET invalidated')) throw new Error("iiib schema verify failed: evidence_revoked_dep_anchor trigger missing materialization");
+    };
+    const backfillInvalidatedClosure = () => { // 存量补登（外审收口令 FIX-2）：从已撤销 identity 沿 alias **反向传播**（origin→alias）
+      // 收集「上溯闭包含撤销」的全部 identity（down 集）——deps identity ∈ down 即物化。旧实现正向种子
+      // （只取 deps identity 自身 revoked）对「deps=未撤销 alias、origin 已撤销」漏物化（外审实锤）；
+      // 正向闭包 JOIN 形态同样错误（闭包成员无 deps 行不产生命中）。独立来源不误伤（不在 down 集）；
+      // 悬空 origin 的 alias 同步反向收集（与读侧 fail-closed 同向）；环安全（UNION 去重；环内无撤销不命中——环由读侧 fail-closed 把关）。
+      const DOWN_CTE = `WITH RECURSIVE down(i) AS (
+        SELECT identity FROM evidence WHERE revoked = 1
+        UNION SELECT ea.alias_identity FROM evidence_alias ea JOIN down ON ea.origin_identity = down.i
+      ),
+      dangling(i) AS (
+        SELECT ea.alias_identity FROM evidence_alias ea LEFT JOIN evidence oe ON oe.identity = ea.origin_identity WHERE oe.identity IS NULL
+        UNION SELECT ea2.alias_identity FROM evidence_alias ea2 JOIN dangling ON ea2.origin_identity = dangling.i
+      )`;
+      const staleHits = () => db.prepare(`${DOWN_CTE} SELECT COUNT(*) AS n FROM memory_evidence_deps d
+        WHERE (d.evidence_identity IN (SELECT i FROM down UNION SELECT i FROM dangling) OR d.evidence_identity NOT IN (SELECT identity FROM evidence))
+        AND EXISTS (SELECT 1 FROM memories m WHERE m.id = d.memory_id AND m.invalidated = 0)`).get().n;
+      if (!staleHits()) return; // 无待物化 → 零写跳过（快路径重复启动不做无谓写事务）
+      db.exec(`${DOWN_CTE}
+      UPDATE memories SET invalidated = 1 WHERE id IN (
+        SELECT d.memory_id FROM memory_evidence_deps d
+        WHERE d.evidence_identity IN (SELECT i FROM down UNION SELECT i FROM dangling)
+        OR d.evidence_identity NOT IN (SELECT identity FROM evidence) -- deps 悬空（指向不存在 Evidence）同样物化
+      )`);
+    };
 
     if (schemaVersion === "5") { // III-B v5 幂等快路径：全部必要 schema+触发器+列验证
       verifyTables();
       verifyDepsTable();
-      installDepAnchorTrigger();
+      installDepAnchorTriggerV5(); // 外审收口令 FIX-2：快路径同版强制替换（旧实现调用旧版 installDepAnchorTrigger——外审实锤 v5 重启仍调旧安装）
       { // P3-FIX-2：protocol（B.1 权威锚持续在场）
         const infoEj5 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
         if (!infoEj5.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
@@ -594,6 +648,8 @@ try {
         const infoMem5 = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
         if (!infoMem5.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
       }
+      backfillInvalidatedClosure(); // 外审收口令 FIX-2：快路径 reconcile——触发器安装前/外部直写撤销的存量闭包补登（幂等）
+      audit("iiib_reconcile_done", {});
       return true;
     }
     if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4") {
@@ -694,21 +750,7 @@ try {
     }
     // III-B v4 → v5：统一读侧权威——memories.invalidated 物化位 + 存量撤销补登 + 读侧 CTE 判定（外审 §三/§五）
     // 入口 '4' 与 '3'/v2 链式升上来的库都经过本段（一次启动收敛到 5，v0.16.2 教训同款）。
-    const installDepAnchorTriggerV5 = () => { // III-A-FIX-1 公共安装（v5 段与 v4 段同源）
-      db.exec(`CREATE TRIGGER IF NOT EXISTS evidence_revoked_dep_anchor
-        AFTER UPDATE OF revoked ON evidence
-        WHEN NEW.revoked = 1 AND OLD.revoked = 0
-        BEGIN
-          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
-          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
-          FROM memory_evidence_deps d
-          WHERE d.evidence_identity = NEW.identity
-            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
-          UPDATE memories SET invalidated = 1 WHERE id IN (SELECT memory_id FROM memory_evidence_deps WHERE evidence_identity = NEW.identity); -- III-B：撤销事务同步物化（不依赖异步消费者）
-        END;`);
-      const trig = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get();
-      if (!trig) throw new Error("iip3 schema verify failed: evidence_revoked_dep_anchor trigger missing");
-    };
+    // installDepAnchorTriggerV5 / backfillInvalidatedClosure 定义见上方前置区（快路径与迁移段同源）。
     { // v4 → v5（III-B）：入口 "4" 或 v4 段刚升上来的库都到达（一次启动收敛到 5）
       audit("iiib_migration_start", { from: String(schemaVersion) });
       verifyTables();
@@ -717,15 +759,10 @@ try {
         const infoEjV4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
         if (!infoEjV4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
       }
-      installDepAnchorTriggerV5();
       try { db.exec("ALTER TABLE memories ADD COLUMN invalidated INTEGER NOT NULL DEFAULT 0"); audit("iiib_migration_invalidated_column_added", {}); }
       catch (e) { if (!/duplicate column|already exists/i.test(String(e.message))) throw e; }
-      // 存量补登（触发器安装前已撤销来源对应的真实依赖——外审 §四；只按真实 deps，不猜测历史 Evidence ID）
-      db.exec(`WITH RECURSIVE up(i) AS (
-        SELECT d.evidence_identity FROM memory_evidence_deps d JOIN evidence e ON e.identity = d.evidence_identity WHERE e.revoked = 1
-        UNION
-        SELECT ea.origin_identity FROM evidence_alias ea JOIN up ON ea.alias_identity = up.i JOIN evidence oe ON oe.identity = ea.origin_identity WHERE oe.revoked = 1
-      ) UPDATE memories SET invalidated = 1 WHERE id IN (SELECT d.memory_id FROM memory_evidence_deps d JOIN up ON d.evidence_identity = up.i)`);
+      installDepAnchorTriggerV5(); // 列先在、触发器后装（体引用 invalidated 列）——FIX-2 强制替换旧版
+      backfillInvalidatedClosure(); // 存量补登（闭包方向）
       audit("iiib_migration_backfill_done", {});
       const infoMem = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
       if (!infoMem.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
@@ -1309,6 +1346,21 @@ function idxLine(r) {
   return `- #${r.id} [${dateOf(r)}] ${short}`;
 }
 function regenerateCurrentMd() { return withFileLock(CURRENT_MD, regenerateCurrentMdLocked); }
+const VIEW_FRESHNESS_KEY = 'view_freshness_fp';
+const viewFreshnessFp = () => { // 失效事实指纹：物化失效位数 + 失效锚数（撤销单调不减——计数变化即存在新失效事实）
+  const r = db.prepare("SELECT (SELECT COUNT(*) FROM memories WHERE invalidated=1) AS i, (SELECT COUNT(*) FROM pending_invalidations) AS p").get();
+  return `${r.i}:${r.p}`;
+};
+function ensureViewsFresh() { // III-B FIX-1A（外审红绿灯1）：撤销后不发生新写入时，正常读取入口亦驱动派生视图收敛——
+  // 「不依赖下一次无关写入驱动重建」：撤销物化事实一经变化，下一次读入口调用即重建 current.md（外部直写 SQL
+  // 撤销 server 无进程内回调点——DB 层触发器登记/物化即指纹变化，读入口检测到差异立即重建，不提供旧内容）。
+  try {
+    const saved = db.prepare("SELECT value FROM meta WHERE key=?").get(VIEW_FRESHNESS_KEY)?.value;
+    if (saved === undefined) return; // 首次无基准（首启后首次生成时建立）
+    const fp = viewFreshnessFp();
+    if (saved !== fp) { audit("views_stale_rebuild", { from: String(saved).slice(0, 32), to: String(fp).slice(0, 32) }); safeRefreshViews(); }
+  } catch (e) { console.error('[memory] ensureViewsFresh:', e.message); } // 指纹校验失败不阻断读取本体
+}
 function regenerateCurrentMdLocked() {
   const rows = db.prepare("SELECT * FROM memories WHERE status='active' ORDER BY kind, updated_at DESC").all().filter((r) => !isReadBlocked(r.id)); // III-B：Current.md 不提供失效记忆
   const byKind = {};
@@ -1328,6 +1380,7 @@ function regenerateCurrentMdLocked() {
   const tmp = `${CURRENT_MD}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, boundedIndex(out));
   fs.renameSync(tmp, CURRENT_MD);
+  try { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(VIEW_FRESHNESS_KEY, viewFreshnessFp()); } catch {} // FIX-1A：新鲜度基准与重建同点落库
 }
 
 // ---------- v0.15 统一提交入口 ----------
@@ -1578,7 +1631,9 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // Exact text first (indexed), then the same atomic claim in other punctuation or
     // width. Both lookups are kind-scoped: the same sentence stored as a fact and as
     // a procedure are two different memories (v0.19.4 复审实锤：跨类型被误判 EXISTS).
-    const dup = db.prepare("SELECT id FROM memories WHERE status='active' AND kind=? AND content = ?").get(kind, c) ?? sameFact(kind, c);
+    // III-B §五-4（外审收口令）：dup 佐证目标查找排除失效记忆（invalidated 位 + 统一阻断集）——
+    // 撤销后同内容提交不得佐证命中已失效记忆（佐证消费路径权威安全）。
+    const dup = db.prepare(`SELECT id FROM memories WHERE status='active' AND kind=? AND content = ? AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).get(kind, c) ?? sameFact(kind, c);
     if (dup) {
       const corroborated = recordCorroboration(dup.id, evidence, sessionId, revision);
       if (dedupeKey) markDedupe(dedupeKey, jobFence); // COMMIT 路径：标记与 corroboration 同原子区（B-B 值=jobKey）
@@ -1968,14 +2023,17 @@ function isReadBlocked(memoryId) {
   if (memoryId === undefined || memoryId === null) { console.error('[iiib-diag] isReadBlocked(null) called from:', new Error().stack?.split('\n').slice(2, 4).join(' | ').slice(0, 200)); return true; } // fail-closed：无效引用按阻断（不提供）
   const mrow = db.prepare("SELECT invalidated FROM memories WHERE id=?").get(memoryId);
   if (!mrow || mrow.invalidated === 1) return true;
-  const hit = db.prepare(`WITH RECURSIVE src_guard(i) AS (
-      SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = ?
-      UNION
-      SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
-    )
-    SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
-    WHERE e.revoked = 1 OR e.identity IS NULL LIMIT 1`).get(memoryId);
-  return !!hit;
+  // III-B FIX-3（外审最小收口令）：统一权威阻断集（read-guard.mjs 单一事实源——Server/Viewer/Dream 同 SQL）。
+  // 撤销/悬空/环/multi-origin/自环一律阻断——异常 alias 环夹具下 effectiveRevoked=revoked(true, alias_cycle)
+  // 而 isReadBlocked 旧实现返回 false 的不一致形态闭合（外审真实 SQLite 实验实锤）。
+  const hit = db.prepare(`SELECT 1 FROM (SELECT ? AS mid) t WHERE t.mid IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).get(memoryId);
+  if (hit) return true;
+  // foundation 单一判定源复核（deps 逐 identity——含通向环的链等 fail-closed 各形态；零 deps 记忆零开销）
+  const depIds = db.prepare("SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?").all(memoryId);
+  for (const { evidence_identity } of depIds) {
+    if (evidenceFoundation.effectiveRevoked(evidence_identity).revoked) return true;
+  }
+  return false;
 }
 
 server.registerTool("memory_recall", {
@@ -1994,6 +2052,7 @@ server.registerTool("memory_recall", {
 }, async ({ query, id, limit, kind, expand, scope, max_bytes, as_of }) => {
   if ((query === undefined) === (id === undefined)) return ok("ERROR: query 与 id 必须且只能提供一个。");
   const exactId = id ?? (/^#([1-9]\d*)$/.exec(query.trim())?.[1] ? Number(query.trim().slice(1)) : undefined);
+  ensureViewsFresh(); // III-B FIX-1A：读入口新鲜度校验（撤销事实变化→派生视图立即收敛，不依赖无关写入）
   ingestAll(); // 先消化自动采集卡与提炼候选队列（统一提交入口），保证刚结束的会话可被检索
   const words = (query ?? "").replace(/["'^*]/g, " ").trim().split(/\s+/).filter(Boolean);
   const kindParams = kind ? [kind] : [];
@@ -2069,7 +2128,9 @@ server.registerTool("memory_recall", {
     return [...new Set(out)];
   };
   if (exactId !== undefined) {
-    rows = db.prepare(`SELECT * FROM memories WHERE id=? AND ${statusFilter} ${kind ? "AND kind=?" : ""}`).all(exactId, ...kindParams).filter((r) => !isReadBlocked(r.id)); // III-B：撤销即时失效
+    const rawRow = db.prepare(`SELECT * FROM memories WHERE id=? AND ${statusFilter} ${kind ? "AND kind=?" : ""}`).get(exactId, ...kindParams);
+    if (rawRow && isReadBlocked(rawRow.id)) return ok(`[]（id=${exactId} 的必要来源已撤销或来源异常（含来源缺失/异常 alias 形态 fail-closed），内容不再提供。）`); // III-B：显式拒绝语义（RPC 成功确认——拒绝非空结果冒充；外审收口令 §五-5）
+    rows = rawRow ? [rawRow] : []; // III-B：撤销即时失效
   } else {
   // 1) 单词查询：FTS trigram 短语精确匹配（≥3 字符才可用 trigram 索引）
   try {
@@ -2201,6 +2262,7 @@ server.registerTool("memory_source", {
   title: "来源回查", description: "读取 active/dormant 记忆的提炼输入窗口（已脱敏，长消息可能有中段省略），用于核验摘要。来源存在不代表主张已被验证。",
   inputSchema: { id: z.number().int().positive() },
 }, async ({id}) => {
+  ensureViewsFresh(); // III-B FIX-1A：读入口新鲜度校验
   const row = db.prepare("SELECT p.* FROM provenance p JOIN memories m ON m.id=p.memory_id WHERE m.id=? AND m.status IN ('active','dormant')").get(id);
   if (isReadBlocked(id)) return ok('[]（该记忆的必要来源已撤销，来源信息不再提供。）'); // III-B：失效记忆来源信息不提供
   if (!row) return ok("NOT_PROVEN: 此条没有可回查的原文证据。");
@@ -2297,7 +2359,7 @@ server.registerTool("memory_correct", {
 
 server.registerTool("memory_forget", {
   title: "忘记",
-  description: "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。",
+  description: "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。与 Evidence 撤销权威的衔接（外审收口令 §五-1）：本工具只删除指定记忆行并做 MC-1A 任务级来源撤销登记（该记忆自身提炼任务的账本终态），不会把遗忘扩大为撤销该记忆全部共同输入的 Evidence——Evidence 级撤销属内部机制（无外部 MCP 工具），由证据 foundation 统一治理。",
   inputSchema: { id: z.number().int().positive(), reason: z.string().max(500).default(""), hard: z.boolean().default(false).describe("物理删除该行（含已休眠/已接棒的行），用于隐私擦除；默认 false 为可逆逻辑删除"),
     expected_version: z.number().int().positive().optional().describe("乐观并发：提供时与当前 version 不符则拒绝（0.19.5）") },
 }, async ({ id, reason, hard, expected_version }) => {
@@ -2359,7 +2421,7 @@ server.registerTool("memory_forget", {
   safeAudit(() => audit("forget", { id, reason: reason.slice(0, 80) }));
   safeAudit(() => audit("forget_source_revoked", { registered: mc1a.registered, sessionId: mc1a.sessionId ?? null, revision: mc1a.revision ?? null, sourceOp: mc1a.sourceOp ?? null, confidence: mc1a.confidence ?? "unknown", invalidatedSummaries: mc1a.invalidatedSummaries ?? 0, taskFailed: mc1a.taskFailed ?? false })); // MC-1A+FIX-2：来源撤销审计含分级（registered=false = 歧义/未知边界——任务级撤销不登记，内容哈希仍拦）；不带原文、不含 reason 自由文本；sourceOp/confidence 命名防 audit op 键覆盖事件名
   safeRefreshViews();
-  return ok(`OK: id=${id} 已删除（逻辑），不再出现在召回与 current.md；需彻底擦除可再次 forget 并 hard=true。`);
+  return ok(`OK: id=${id} 已删除（逻辑），不再出现在召回与 current.md；需彻底擦除可再次 forget 并 hard=true。注：本操作不撤销该记忆共同输入的 Evidence 级来源（无外部 Evidence 管理工具，撤销由证据 foundation 内部治理；任务级来源撤销登记见 forget_source_revoked 审计）。`);
 });
 
 server.registerTool("memory_resolve_conflict", {
@@ -2392,16 +2454,9 @@ server.registerTool("memory_list", {
   description: "按种类列出最近的有效记忆。",
   inputSchema: { kind: z.enum(KINDS).optional(), limit: z.number().int().min(1).max(1000).default(20) },
 }, async ({ kind, limit }) => {
+  ensureViewsFresh(); // III-B FIX-1A：读入口新鲜度校验（Viewer Profile 实时分类经此入口）
   const rows = db.prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='active'
-    AND NOT EXISTS (
-      WITH RECURSIVE src_guard(i) AS (
-        SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
-        UNION
-        SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
-      )
-      SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
-      WHERE e.revoked = 1 OR e.identity IS NULL
-    ) AND invalidated = 0 ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`) // III-B：memory_list/Profile 视图同权威判定
+    AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL}) ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`) // III-B FIX-3：与 Server/Viewer/Dream 统一阻断集（read-guard.mjs 单一事实源）
     .all(...(kind ? [kind, limit] : [limit]));
   return ok(rows.length ? JSON.stringify(rows, null, 1) : "[]");
 });

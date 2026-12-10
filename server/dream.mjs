@@ -26,18 +26,12 @@ const clip = (r) => ({
 
 // 扫描 active 且有嵌入的条目，返回相似度 ≥ threshold 的条目对（按相似度降序）。
 // 只读：SELECT 之外不发任何写语句。跨 kind 也参与比对（重复常跨 fact/episode 发生）。
+import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Viewer 同源）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")";
 export function findDuplicatePairs(db, { threshold = 0.88, maxPairs = 100 } = {}) {
   const rows = db
     .prepare(`SELECT id, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL
-      AND NOT EXISTS (
-        WITH RECURSIVE src_guard(i) AS (
-          SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
-          UNION
-          SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
-        )
-        SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
-        WHERE e.revoked = 1 OR e.identity IS NULL
-      ) AND invalidated = 0`) // III-B：Dream 整理上下文不消费失效记忆（内部消费权威安全）
+      AND ${READ_GUARD}`) // III-B FIX-3：Dream 整理上下文统一权威判定（环/multi-origin/悬空 fail-closed 同 Server/Viewer）
     .all();
   const vecs = rows.map((r) => ({ row: r, v: blobToF32(r.emb) })).filter((e) => e.v && e.v.length);
   const pairs = [];

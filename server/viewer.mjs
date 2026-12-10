@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { resolveRuntimePolicy } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件（实时）
+import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Dream 同源）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")"; // 外审收口令 FIX-1B/3：dormant/graph/history 统一接入（含环/multi-origin/悬空 fail-closed）
 
 const PORT = Number(process.argv[2] || 7640);
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
@@ -628,8 +630,9 @@ window.loadProfile = async () => {
       + (rest.length ? '<details class="group-more"><summary>展开其余 ' + rest.length + ' 条</summary><div class="plist">' + rest.map(chip).join("") + '</div></details>' : '') + '</section>';
   };
   const c = d.cached;
+  const withheldNote = d.cached_withheld ? '<p class="section-note">历史画像缓存因库内存在已失效来源暂不可展示（来源有效性无法确认，fail-closed）；重新生成将仅基于当前有效记忆。</p>' : "";
   const notice = '<p class="section-note">画像是生成时的快照，可能过期或不准确，请以原始条目为准。生成或重新生成时，最多 1000 条有效记忆的类别与内容（截取前 30000 字符）会发送至智谱开放平台外部模型，请确认隐私风险。</p>';
-  const llmBlock = '<section class="pcard"><div class="genbar"><button onclick="regenProfile(this)">' + (c && c.summary ? '重新生成' : '生成 LLM 画像') + '</button><span class="meta">' + (c && c.summary ? '生成于 ' + esc((c.generated_at || "").slice(0, 16).replace("T", " ")) : '尚未生成') + '</span></div>' + notice + (c && c.summary ? '<div class="psummary">' + fmt(c.summary) + '</div>' : '') + '</section>';
+  const llmBlock = '<section class="pcard"><div class="genbar"><button onclick="regenProfile(this)">' + (c && c.summary ? '重新生成' : '生成 LLM 画像') + '</button><span class="meta">' + (c && c.summary ? '生成于 ' + esc((c.generated_at || "").slice(0, 16).replace("T", " ")) : '尚未生成') + '</span></div>' + withheldNote + notice + (c && c.summary ? '<div class="psummary">' + fmt(c.summary) + '</div>' : '') + '</section>';
   el.innerHTML = '<h2 class="section-title">画像概览</h2>' + llmBlock
     + '<h2 class="section-title">原始记忆条目</h2><p class="section-note">按记忆类别分组；每组默认显示 5 条，可展开查看更多。</p>'
     + '<div class="two">' + card("偏好", d.preferences) + card("待办", d.todos) + '</div>'
@@ -720,25 +723,16 @@ http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && u.pathname === "/api/graph") { // v0.12 图谱页数据：active 节点 + edges 边
       const d = ro();
-      // III-B（启动令 §五/§六）Viewer 读侧权威过滤：deps 指向已撤销 Evidence 或 deps 指向缺失（fail-closed）的记忆不提供
-      const nodes = d.prepare(`SELECT id, kind, content, pinned FROM memories WHERE status='active'
-        AND NOT EXISTS (
-          WITH RECURSIVE src_guard(i) AS (
-            SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
-            UNION
-            SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
-          )
-          SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
-          WHERE e.revoked = 1 OR e.identity IS NULL
-        ) AND invalidated = 0`).all()
+      // III-B（启动令 §五/§六）Viewer 读侧权威过滤 + FIX-3 统一阻断集（read-guard.mjs 同源——环/multi-origin/悬空 fail-closed）
+      const nodes = d.prepare(`SELECT id, kind, content, pinned FROM memories WHERE status='active' AND ${READ_GUARD}`).all()
         .map((m) => ({ id: m.id, kind: m.kind, pinned: !!m.pinned, label: String(m.content).replace(/\s+/g, " ").trim().slice(0, 18), tip: String(m.content).replace(/\s+/g, " ").trim().slice(0, 90) }));
       const links = d.prepare("SELECT src AS source, dst AS target, rel, weight FROM edges").all();
       const byRel = {};
       for (const l of links) byRel[l.rel] = (byRel[l.rel] ?? 0) + 1;
       return json({ nodes, links, byRel });
     }
-    if (req.method === "GET" && u.pathname === "/api/dormant") {
-      const rows = ro().prepare("SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' ORDER BY updated_at DESC LIMIT 200").all();
+    if (req.method === "GET" && u.pathname === "/api/dormant") { // III-B FIX-1B（外审红绿灯2）：dormant 视图同权威判定——失效休眠记忆不提供（旧实现裸 SELECT 外审实锤返回）
+      const rows = ro().prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' AND ${READ_GUARD} ORDER BY updated_at DESC LIMIT 200`).all();
       return json({ items: rows, total: rows.length });
     }
     // M0-A-R3（需求6，加固 R1-2/E4）：GET /api/conflicts 永不触发远程复核 —— 只回规则候选 + 已缓存结论
@@ -754,8 +748,13 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && u.pathname === "/api/profile") {
       const all = Array.isArray(await call("memory_list", { limit: 1000 })) ? await call("memory_list", { limit: 1000 }) : [];
       const by = (k) => all.filter((m) => m.kind === k);
+      // III-B FIX-1C（外审红绿灯2）：库内存在失效事实（物化失效位>0 或失效锚>0）时，历史画像缓存的新鲜度
+      // 无法确认（缓存生成于撤销前、无逐条来源可验证性）→ 不提供旧缓存（fail-closed）；实时分类列表保持正常。
+      const failFacts = ro().prepare("SELECT (SELECT COUNT(*) FROM memories WHERE invalidated=1) + (SELECT COUNT(*) FROM pending_invalidations) AS n").get().n;
+      const cachedRaw = cachedProfile();
+      const cached = failFacts > 0 ? null : cachedRaw;
       return json({
-        cached: cachedProfile(),
+        cached, cached_withheld: failFacts > 0 && !!cachedRaw,
         identity: by("fact"), preferences: by("preference"), todos: by("todo"),
         procedures: by("procedure"), episodes: by("episode").sort((a, b) => String(b.updated_at || b.date || "").localeCompare(String(a.updated_at || a.date || "")) || b.id - a.id).slice(0, 5),
       });
@@ -766,17 +765,9 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && u.pathname.startsWith("/api/history/")) {
       const id = Number(u.pathname.split("/").pop());
       const db = ro();
-      // III-B：Viewer 版本链视图同权威判定（正常读取安全不延期——失效版本不提供）
+      // III-B：Viewer 版本链视图同权威判定（正常读取安全不延期——失效版本不提供）+ FIX-3 统一阻断集
       const rows = db.prepare(`SELECT id, version, status, content, updated_at FROM memories WHERE (id = ? OR supersedes = ? OR (supersedes IS NOT NULL AND supersedes IN (SELECT id FROM memories WHERE id = ?)))
-        AND NOT EXISTS (
-          WITH RECURSIVE src_guard(i) AS (
-            SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
-            UNION
-            SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
-          )
-          SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
-          WHERE e.revoked = 1 OR e.identity IS NULL
-        ) AND invalidated = 0 ORDER BY version`).all(id, id, id);
+        AND ${READ_GUARD} ORDER BY version`).all(id, id, id);
       return json(rows);
     }
     if (req.method === "POST") {

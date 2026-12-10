@@ -242,7 +242,7 @@
   },
   {
     "name": "memory_forget",
-    "description": "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。",
+    "description": "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。与 Evidence 撤销权威的衔接（外审收口令 §五-1）：本工具只删除指定记忆行并做 MC-1A 任务级来源撤销登记（该记忆自身提炼任务的账本终态），不会把遗忘扩大为撤销该记忆全部共同输入的 Evidence——Evidence 级撤销属内部机制（无外部 MCP 工具），由证据 foundation 统一治理。",
     "inputSchema": {
       "type": "object",
       "properties": {
