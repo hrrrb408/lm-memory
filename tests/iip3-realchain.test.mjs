@@ -743,14 +743,14 @@ test('P3-FIX-2H Helper 协议权威统一：账本登记 ii-p2 但 manifest 缺�
 test('P3-FIX-2V v4 重启验证覆盖 protocol 必要字段：v4 快路径含 protocol 列断言（源码+行为双验证）', async (t) => {
   const fs2 = await import('node:fs');
   const src = fs2.readFileSync(SERVER, 'utf8');
-  // v4 快路径必须验证 protocol 列（外审 §三：v4 重启验证应覆盖新增 protocol 必要字段）
-  assert.ok(/schemaVersion === "4"[\s\S]{0,400}protocol/.test(src), 'v4 快路径验证含 protocol 列断言（源码形态）');
-  // 行为验证：v4 库正常重启通过（迁移段行为已在 iip1-migration 覆盖——此处验证 v4 快路径不因新断言误伤）
+  // v5 快路径必须验证 protocol 列（外审 §三：重启验证应覆盖新增 protocol 必要字段——III-B v5 重排后断言随链式演进更新）
+  assert.ok(/schemaVersion === "5"[\s\S]{0,400}protocol/.test(src) && /installDepAnchorTrigger\(\)/.test(src), 'v5 快路径验证含 protocol 列断言+触发器安装（源码形态）');
+  // 行为验证：v5 库正常重启通过（迁移段行为已在 iip1-migration 覆盖——此处验证 v5 快路径不因新断言误伤）
   const dir = temp(t, 'iip3-fix2v-');
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   const ver = db1(dir, "SELECT value FROM meta WHERE key='schema_version'").value;
-  assert.equal(ver, '4', 'v4 库正常启动（快路径验证通过）');
+  assert.equal(ver, '5', 'v5 库正常启动（快路径验证通过）');
   const protoOk = db1(dir, "SELECT count(*) n FROM pragma_table_info('extract_jobs') WHERE name='protocol'").n;
   assert.equal(protoOk, 1, 'protocol 列在场');
 }, { timeout: 60_000 });

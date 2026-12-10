@@ -720,7 +720,17 @@ http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && u.pathname === "/api/graph") { // v0.12 图谱页数据：active 节点 + edges 边
       const d = ro();
-      const nodes = d.prepare("SELECT id, kind, content, pinned FROM memories WHERE status='active'").all()
+      // III-B（启动令 §五/§六）Viewer 读侧权威过滤：deps 指向已撤销 Evidence 或 deps 指向缺失（fail-closed）的记忆不提供
+      const nodes = d.prepare(`SELECT id, kind, content, pinned FROM memories WHERE status='active'
+        AND NOT EXISTS (
+          WITH RECURSIVE src_guard(i) AS (
+            SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = memories.id
+            UNION
+            SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
+          )
+          SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
+          WHERE e.revoked = 1 OR e.identity IS NULL
+        ) AND invalidated = 0`).all()
         .map((m) => ({ id: m.id, kind: m.kind, pinned: !!m.pinned, label: String(m.content).replace(/\s+/g, " ").trim().slice(0, 18), tip: String(m.content).replace(/\s+/g, " ").trim().slice(0, 90) }));
       const links = d.prepare("SELECT src AS source, dst AS target, rel, weight FROM edges").all();
       const byRel = {};

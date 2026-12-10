@@ -581,18 +581,23 @@ try {
       if (!trig) throw new Error("iip3 schema verify failed: evidence_revoked_dep_anchor trigger missing");
     };
     const schemaVersion = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
-    if (schemaVersion === "4") { // 幂等快路径：II-P3 v4 仍验证必要 schema（FIX-2 外审：覆盖新增 protocol 必要字段）
+
+    if (schemaVersion === "5") { // III-B v5 幂等快路径：全部必要 schema+触发器+列验证
       verifyTables();
       verifyDepsTable();
-      installDepAnchorTrigger(); // III-A-FIX-1：已有 v4 库共同路径幂等安装+验证（不静默跳过）
-      { // P3-FIX-2：v4 重启验证覆盖 extract_jobs.protocol 必要字段（B.1 权威锚在 v4 库必须持续在场）
-        const infoEjV4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
-        if (!infoEjV4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
+      installDepAnchorTrigger();
+      { // P3-FIX-2：protocol（B.1 权威锚持续在场）
+        const infoEj5 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
+        if (!infoEj5.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
+      }
+      { // III-B：invalidated 列（读侧失效物化位）持续在场
+        const infoMem5 = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
+        if (!infoMem5.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
       }
       return true;
     }
-    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3") {
-      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4" 分别由下方链式段处理）
+    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4") {
+      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5" 分别由下方链式段处理）
       throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
     }
     if (schemaVersion !== "3") { // v3 迁移块跳过条件：已 v3（链式继续 v4）——null/1/2 执行
@@ -685,9 +690,49 @@ try {
       audit("iip3_migration_verified", {});
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')").run();
       audit("iip3_migration_complete", {});
-      return true;
+      // 不 return——链式继续 v4 → v5（III-B）
     }
-  })();
+    // III-B v4 → v5：统一读侧权威——memories.invalidated 物化位 + 存量撤销补登 + 读侧 CTE 判定（外审 §三/§五）
+    // 入口 '4' 与 '3'/v2 链式升上来的库都经过本段（一次启动收敛到 5，v0.16.2 教训同款）。
+    const installDepAnchorTriggerV5 = () => { // III-A-FIX-1 公共安装（v5 段与 v4 段同源）
+      db.exec(`CREATE TRIGGER IF NOT EXISTS evidence_revoked_dep_anchor
+        AFTER UPDATE OF revoked ON evidence
+        WHEN NEW.revoked = 1 AND OLD.revoked = 0
+        BEGIN
+          INSERT INTO pending_invalidations (revoked_identity, derived_identity, kind, ref, created_at)
+          SELECT NEW.identity, NEW.identity, 'manifest-entry', 'memory:' || d.memory_id, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          FROM memory_evidence_deps d
+          WHERE d.evidence_identity = NEW.identity
+            AND NOT EXISTS (SELECT 1 FROM pending_invalidations p WHERE p.kind='manifest-entry' AND p.ref='memory:' || d.memory_id AND p.revoked_identity = NEW.identity);
+          UPDATE memories SET invalidated = 1 WHERE id IN (SELECT memory_id FROM memory_evidence_deps WHERE evidence_identity = NEW.identity); -- III-B：撤销事务同步物化（不依赖异步消费者）
+        END;`);
+      const trig = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='evidence_revoked_dep_anchor'").get();
+      if (!trig) throw new Error("iip3 schema verify failed: evidence_revoked_dep_anchor trigger missing");
+    };
+    { // v4 → v5（III-B）：入口 "4" 或 v4 段刚升上来的库都到达（一次启动收敛到 5）
+      audit("iiib_migration_start", { from: String(schemaVersion) });
+      verifyTables();
+      verifyDepsTable();
+      { // P3-FIX-2：v4 验证 protocol（快路径语义保留）
+        const infoEjV4 = db.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
+        if (!infoEjV4.includes("protocol")) throw new Error("iip3 schema verify failed: extract_jobs.protocol missing");
+      }
+      installDepAnchorTriggerV5();
+      try { db.exec("ALTER TABLE memories ADD COLUMN invalidated INTEGER NOT NULL DEFAULT 0"); audit("iiib_migration_invalidated_column_added", {}); }
+      catch (e) { if (!/duplicate column|already exists/i.test(String(e.message))) throw e; }
+      // 存量补登（触发器安装前已撤销来源对应的真实依赖——外审 §四；只按真实 deps，不猜测历史 Evidence ID）
+      db.exec(`WITH RECURSIVE up(i) AS (
+        SELECT d.evidence_identity FROM memory_evidence_deps d JOIN evidence e ON e.identity = d.evidence_identity WHERE e.revoked = 1
+        UNION
+        SELECT ea.origin_identity FROM evidence_alias ea JOIN up ON ea.alias_identity = up.i JOIN evidence oe ON oe.identity = ea.origin_identity WHERE oe.revoked = 1
+      ) UPDATE memories SET invalidated = 1 WHERE id IN (SELECT d.memory_id FROM memory_evidence_deps d JOIN up ON d.evidence_identity = up.i)`);
+      audit("iiib_migration_backfill_done", {});
+      const infoMem = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
+      if (!infoMem.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')").run();
+      audit("iiib_migration_complete", {});
+      return true;
+    }  })();
   evidenceFoundation = createEvidenceFoundation(db); // 仅内部使用：不挂任何 MCP 工具（裁决 §四）
 } catch (e) {
   console.error("[memory] evidence foundation init FAILED, refusing normal startup:", e.message);
@@ -1004,6 +1049,7 @@ function dispatchJob(jobFile, sid, rev) {
     }
   }
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
+  job.previousMemories = job.previousMemories.filter((m) => !isReadBlocked(m.id)); // III-B：提炼上下文不消费失效记忆（内部消费权威安全）
   if (job.protocol === 'ii-p2') job.previousMemories = []; // P2-FIX-1.7 最终裁决：仅 ii-p2 禁用（Server DB 查询≠历史来源完整可信；III 完成派生来源继承后恢复）——旧协议保持原行为（查询填充）
   ledgerRegister(sid, job.rev, typeof job.protocol === 'string' ? job.protocol : null); // 登记以 job.rev 为准（与候选 capturedAt/回执 revision 全链一致）；B.1 协议绑定（ii-p2 显式登记，无协议=null=legacy）
   const prior = db.prepare("SELECT status FROM extract_jobs WHERE session_id=? AND revision=?").get(sid, job.rev);
@@ -1264,7 +1310,7 @@ function idxLine(r) {
 }
 function regenerateCurrentMd() { return withFileLock(CURRENT_MD, regenerateCurrentMdLocked); }
 function regenerateCurrentMdLocked() {
-  const rows = db.prepare("SELECT * FROM memories WHERE status='active' ORDER BY kind, updated_at DESC").all();
+  const rows = db.prepare("SELECT * FROM memories WHERE status='active' ORDER BY kind, updated_at DESC").all().filter((r) => !isReadBlocked(r.id)); // III-B：Current.md 不提供失效记忆
   const byKind = {};
   for (const r of rows) (byKind[r.kind] ??= []).push(r);
   let out = `# 用户记忆 · current\n\n> 由 lm-memory MCP server 自动生成（${now()}）。索引形态：置顶条目全文，其余每条一行指针（#id 批注）；细节用 memory_recall id（或 query="#id"）读取，修正走 memory_correct，手工修改会被下次写入覆盖。\n`;
@@ -1913,6 +1959,25 @@ server.registerTool("memory_batch_remember", {
  return ok(JSON.stringify(results));
 });
 
+// III-B（启动令 §三/§五）统一读侧权威判定——单一事实源（所有读入口共用，不得各自造规则）：
+// 记忆可提供 ⇔ 无物化失效位（invalidated=撤销事务同步物化）AND deps 全集（沿 alias 上溯闭包）
+// 中不存在已撤销来源——fail-closed：deps 指向缺失/异常 Evidence 一律拒绝（B-G5.11）；
+// 零 deps 历史记忆保持兼容（类 6——不解释为 VERIFIED 也不误删）。撤销 COMMIT 后此判定实时生效，
+// 不依赖 pending_invalidations 异步消费者（暂停/关闭消费者读侧仍拒绝——RB-1 验证）。
+function isReadBlocked(memoryId) {
+  if (memoryId === undefined || memoryId === null) { console.error('[iiib-diag] isReadBlocked(null) called from:', new Error().stack?.split('\n').slice(2, 4).join(' | ').slice(0, 200)); return true; } // fail-closed：无效引用按阻断（不提供）
+  const mrow = db.prepare("SELECT invalidated FROM memories WHERE id=?").get(memoryId);
+  if (!mrow || mrow.invalidated === 1) return true;
+  const hit = db.prepare(`WITH RECURSIVE src_guard(i) AS (
+      SELECT d.evidence_identity FROM memory_evidence_deps d WHERE d.memory_id = ?
+      UNION
+      SELECT ea.origin_identity FROM evidence_alias ea JOIN src_guard sg ON ea.alias_identity = sg.i
+    )
+    SELECT 1 FROM src_guard sg LEFT JOIN evidence e ON e.identity = sg.i
+    WHERE e.revoked = 1 OR e.identity IS NULL LIMIT 1`).get(memoryId);
+  return !!hit;
+}
+
 server.registerTool("memory_recall", {
   title: "回忆",
   description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。",
@@ -2004,7 +2069,7 @@ server.registerTool("memory_recall", {
     return [...new Set(out)];
   };
   if (exactId !== undefined) {
-    rows = db.prepare(`SELECT * FROM memories WHERE id=? AND ${statusFilter} ${kind ? "AND kind=?" : ""}`).all(exactId, ...kindParams);
+    rows = db.prepare(`SELECT * FROM memories WHERE id=? AND ${statusFilter} ${kind ? "AND kind=?" : ""}`).all(exactId, ...kindParams).filter((r) => !isReadBlocked(r.id)); // III-B：撤销即时失效
   } else {
   // 1) 单词查询：FTS trigram 短语精确匹配（≥3 字符才可用 trigram 索引）
   try {
@@ -2094,13 +2159,15 @@ server.registerTool("memory_recall", {
     }
   }
   } // 非 ID 搜索
+  rows = rows.filter((r) => !isReadBlocked(r.id)); // III-B：统一读侧权威过滤（全部检索路径汇聚点——撤销即时失效）
   let related = [];
   const hits = rows.map((r) => ({ id: r.id, v: r.version, kind: r.kind, date: dateOf(r), content: r.content, tags: r.tags, status: r.status, evidence_available: !!db.prepare("SELECT 1 FROM provenance WHERE memory_id=?").get(r.id) }));
   if (expand && scope !== "dormant") { // v0.12 图谱一跳扩展：related 独立于 hits，带建边依据（rel/权重/锚点）
     const rel = neighbors(db, rows.map((r) => r.id), { limit: 6, exclude: new Set(rows.map((r) => r.id)) });
     related = rel.map((n) => {
       const m = db.prepare("SELECT id, version, kind, updated_at, event_date, content, tags FROM memories WHERE id=? AND status='active' AND (? IS NULL OR kind=?)").get(n.id, kind ?? null, kind ?? null);
-      return m ? { id: m.id, v: m.version, kind: m.kind, date: dateOf(m), content: m.content, tags: m.tags, status: "active", graph: `${n.rel}(w=${n.weight}) via #${n.via}` } : null;
+      if (!m || isReadBlocked(m.id)) return null; // III-B：图谱扩展不提供失效关联（含 null/失效安全）
+      return { id: m.id, v: m.version, kind: m.kind, date: dateOf(m), content: m.content, tags: m.tags, status: "active", graph: `${n.rel}(w=${n.weight}) via #${n.via}` };
     }).filter(Boolean);
   }
   const result = exactId !== undefined ? (expand ? { hits, related } : hits) : boundedRecall(hits, related, max_bytes, expand);
@@ -2135,6 +2202,7 @@ server.registerTool("memory_source", {
   inputSchema: { id: z.number().int().positive() },
 }, async ({id}) => {
   const row = db.prepare("SELECT p.* FROM provenance p JOIN memories m ON m.id=p.memory_id WHERE m.id=? AND m.status IN ('active','dormant')").get(id);
+  if (isReadBlocked(id)) return ok('[]（该记忆的必要来源已撤销，来源信息不再提供。）'); // III-B：失效记忆来源信息不提供
   if (!row) return ok("NOT_PROVEN: 此条没有可回查的原文证据。");
   // corroborations are other sessions' independent observations of the same claim.
   const corroborations = db.prepare("SELECT session_id,revision,evidence,ts FROM corroboration WHERE memory_id=? ORDER BY ts").all(id)

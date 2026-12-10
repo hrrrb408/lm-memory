@@ -218,6 +218,14 @@ export function createEvidenceFoundation(db) {
           .run(identity, member, kind, "-", now());
         invalidationRequired.push({ identity: member, kind });
       }
+      // III-B（启动令 §三）：撤销事务内**同步物化**记忆级失效位——闭包成员的 deps 派生记忆逐个置
+      // invalidated=1（撤销 COMMIT 后读侧立即不可提供，不依赖异步消费者；物理清理仍归 pending 队列异步）。
+      const closureParams = closure.map(() => "?").join(",");
+      // 纯模块兼容：invalidated 列由 server v5 迁移提供——无列形态（foundation 单测/嵌入）跳过物化（读侧过滤由 server 层负责）
+      const hasInvCol = db.prepare("PRAGMA table_info(memories)").all().some((c) => c.name === "invalidated");
+      if (hasInvCol) db.prepare(`UPDATE memories SET invalidated = 1 WHERE id IN (
+        SELECT DISTINCT d.memory_id FROM memory_evidence_deps d WHERE d.evidence_identity IN (${closureParams})
+      ) AND invalidated = 0`).run(...closure);
       // manifest 关联登记：entries 含闭包成员的权威清单（derived kind=manifest-entry）
       const manifests = db.prepare("SELECT job_id, epoch, entries FROM trusted_manifests").all();
       const entryIdentities = new Set(closure);
