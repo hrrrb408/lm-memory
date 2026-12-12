@@ -808,7 +808,7 @@ server.registerTool("memory_batch_remember", {
 });
 
 server.registerTool("memory_recall", {
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "回忆",
   description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用）、累计使用计数并追加审计日志。",
   inputSchema: {
@@ -1014,7 +1014,7 @@ server.registerTool("memory_recall", {
 });
 
 server.registerTool("memory_feedback", {
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "记忆使用反馈", description: "仅在记忆被实际使用且有帮助时续租；返回/曝光不再续租。错误或无关不续租。",
   inputSchema: {id:z.number().int().positive(), useful:z.boolean()},
 }, async ({id,useful}) => {
@@ -1037,7 +1037,7 @@ server.registerTool("memory_source", {
 });
 
 server.registerTool("memory_correct", {
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "修正",
   description: "修正一条记忆：生成新版本并取代旧版。必须带当前 expected_version（乐观并发）。",
   inputSchema: {

@@ -14,8 +14,12 @@ import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mj
 
 const PORT = Number(process.argv[2] || 7640);
 // S2（SEC-PATCH-01）：会话凭证——启动时 crypto 随机生成（独立、不可猜测），不落 env、不进 URL 持久形态；
-// 经凭证文件（0600）交付给插件面板链接（?s= 一次性引导）→ Set-Cookie 建立浏览器会话。
+// 经凭证文件（0600）交付给插件面板链接（?s= 引导）→ Set-Cookie 建立浏览器会话。
+// SEC-FIX-1：宿主通道独立凭证——Origin 可被非浏览器进程任意伪造，不能单独作为免鉴权权威；
+// dsh-app://app 的请求必须再携带 X-Viewer-Host: <hostToken>（经 DSH bridge 下发给宿主面板），
+// 双要素（Origin 形态 + 宿主持有凭证）才走宿主通道。两凭证独立用途独立值。
 const VIEWER_SESSION_TOKEN = crypto.randomBytes(32).toString("base64url");
+const VIEWER_HOST_TOKEN = crypto.randomBytes(32).toString("base64url");
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
 const SESSION_FILE = path.join(MEM_DIR, ".viewer-session");
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), "memory-server.mjs");
@@ -669,13 +673,14 @@ http.createServer(async (req, res) => {
     // （仅 /api/version 回显、零消费的启动识别标记——v0.19.9 起移除回显）。
     const isApi = u.pathname.startsWith("/api/");
     const isPage = req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic");
-    if (isApi && u.pathname !== "/api/version") { // 版本探测免鉴权（插件升级链依赖；不再回显任何凭证）
-      // 宿主 App（dsh-app://app）沿用 v0.17.3「第一方可信来源」语义免会话——DSH 面板的记忆预览
-      // 经宿主 origin 跨端口 fetch，会话 cookie 不适用于宿主页面；浏览器侧恶意页面无法伪造该 Origin。
+    if (isApi && u.pathname !== "/api/version") { // 版本探测免鉴权（插件升级链依赖；startupKey=实例指纹非凭证，见下）
+      // 宿主通道双要素：Origin=dsh-app://app（形态）+ X-Viewer-Host 持有宿主凭证（实际可信访问权威）——
+      // SEC-FIX-1：仅凭 Origin 免鉴权被外审 HTTP 实验证伪（Origin 可被进程伪造）。
       const cookieHeader = String(req.headers.cookie || "");
       const sessionMatch = /(?:^|;\s*)viewer_session=([A-Za-z0-9_-]+)/.exec(cookieHeader);
       const sessionOk = sessionMatch && sessionMatch[1] === VIEWER_SESSION_TOKEN;
-      if (!sessionOk && !TRUSTED_APP) {
+      const hostOk = TRUSTED_APP && String(req.headers["x-viewer-host"] ?? "") === VIEWER_HOST_TOKEN;
+      if (!sessionOk && !hostOk) {
         res.removeHeader("Access-Control-Allow-Origin"); // S2：401 不回显 ACAO（无凭证请求不获得任何 CORS 放行信号）
         return json({ error: "unauthorized: 请从 DSH 插件面板重新打开管理页以建立会话。" }, 401); // 凭证不出现在响应（不含 token 值）
       }
@@ -855,9 +860,12 @@ http.createServer(async (req, res) => {
   // PORT=0 时由 OS 分配实际端口（外审 P2-2：测试用动态端口，不再先占再放）
   const actual = this.address().port;
   console.log(`lm-memory viewer → http://127.0.0.1:${actual}  (dir: ${MEM_DIR})`);
-  // S2：会话凭证文件（0600）——插件面板 bridge 读取拼带凭证链接；EADDRINUSE 时旧实例凭证保留。
+  // S2：会话凭证文件（写后 chmod 0600——SEC-FIX-1：已有 0644 文件重写不会自动收权，显式 chmod 保证）。
+  // SEC-FIX-1 生命周期如实：?s= 引导凭证在 viewer 实例生命周期内可重复建立会话（非一次性）；
+  // 会话 cookie Max-Age 12h 过期后需经面板链接重新引导。
   try {
     fs.mkdirSync(MEM_DIR, { recursive: true });
-    fs.writeFileSync(SESSION_FILE, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }), { mode: 0o600 });
+    fs.writeFileSync(SESSION_FILE, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, hostToken: VIEWER_HOST_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }));
+    fs.chmodSync(SESSION_FILE, 0o600);
   } catch (e) { console.error(`[viewer] session file write failed: ${e.message}（面板链接将无法携带会话凭证）`); }
 });

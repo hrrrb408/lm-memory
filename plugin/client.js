@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
 					if (data?.restartRequired) setNotice({ kind: "warn", text: "设置已保存，重启 DSH 后生效。" });
 					else if (data?.error) setNotice({ kind: "warn", text: data.error });
 				}).catch(() => { if (!controller.signal.aborted) setNotice({ kind: "warn", text: "无法读取功能开关" }); });
-				readJSON("./api/lm-memory-viewer", signal).then(async ({ port, status, session }) => {
+				readJSON("./api/lm-memory-viewer", signal).then(async ({ port, status, session, hostToken }) => {
 					if (status === "disabled" && port === null) { update({ status, address, items: [] }); return; }
 					if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid viewer port");
 					const configuredAddress = "http://127.0.0.1:" + port;
@@ -82,7 +82,8 @@ window.__ModuleLoader__.load({
 					// S2：管理页链接携带一次性会话引导凭证（?s= → viewer 校验后 Set-Cookie 并 302 到干净 URL）。
 					// 面板自身的数据预览经宿主 origin（dsh-app://app）访问，走 v0.17.3 第一方可信通道，无需会话。
 					address = typeof session === "string" && session ? configuredAddress + "/?s=" + encodeURIComponent(session) : configuredAddress;
-					const data = await readJSON(configuredAddress + "/api/memories", signal);
+					const viewerHeaders = { ...(typeof hostToken === "string" && hostToken ? { "X-Viewer-Host": hostToken } : {}) };
+					const data = await fetch(configuredAddress + "/api/memories", { cache: "no-store", headers: viewerHeaders, signal }).then((r) => r.json());
 					if (!Array.isArray(data?.items) || !Number.isFinite(data?.total)) throw new Error("invalid viewer response");
 					update({ status: "ok", address, total: data.total, items: data.items.slice(0, 6) });
 				}).catch(() => update({ status: address ? "offline" : "unavailable", address, items: [] }));

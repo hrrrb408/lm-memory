@@ -27,9 +27,11 @@ lm-memory · dsh-lm-memory — 本地优先的 Agent 长期记忆（MCP server +
 ## 本地服务访问边界（Viewer）
 
 - viewer 仅监听 `127.0.0.1`（回环），不提供对外服务。
-- 防护分层（v0.19.9）：① Host 校验（防 DNS rebinding）② Origin 分级校验（写严格同源；读限本机域名族；DSH 宿主 `dsh-app://app` 为第一方可信来源）③ **会话凭证**（v0.19.9 新增）：启动时 crypto 随机生成，经 0600 凭证文件 → 插件面板链接 `?s=` 一次性引导 → `Set-Cookie`（HttpOnly + SameSite=Strict）建立会话；全部 `/api/*` 数据与写路由要求会话（`/api/version` 版本探测除外，且不再回显任何凭证）。
+- 防护分层（v0.19.9）：① Host 校验（防 DNS rebinding）② Origin 分级校验（写严格同源；读限本机域名族）③ **会话凭证**（v0.19.9 新增）：启动时 crypto 随机生成，经 0600 凭证文件 → 插件面板链接 `?s=` 引导 → `Set-Cookie`（HttpOnly + SameSite=Strict）建立会话；全部 `/api/*` 数据与写路由要求会话（`/api/version` 版本探测除外）。
+  - **生命周期如实声明**：`?s=` 引导凭证在 viewer 实例生命周期内有效，**可重复建立会话**（非一次性）；会话 cookie Max-Age 12h，过期后经面板链接重新引导。
+  - **宿主通道（SEC-FIX-1）**：DSH 面板经宿主 origin（`dsh-app://app`）访问时，必须同时携带 `X-Viewer-Host: <hostToken>` 头（宿主凭证，随 bridge 下发给宿主面板——bridge 本身经 DSH 鉴权 owner-only）。Origin 仅是浏览器行为形态、进程可伪造，**不单独构成免鉴权依据**；宿主通道=「Origin 形态 + 宿主持有凭证」双要素。
 - 已知取舍（如实声明）：同机**同操作系统用户**的其他进程，在操作系统权限层面本就可直接读取记忆库文件——viewer 鉴权层不（也无法）针对同用户进程提供隔离；它针对的是跨用户进程、浏览器跨站/跨域面与 DNS rebinding。
-- 旧版说明：v0.19.8 及更早版本 `LM_VIEWER_STARTUP_KEY` 仅作为实例指纹用于升级探测（`/api/version` 曾回显该值但无任何消费方）——**它不是访问凭证**；v0.19.9 起 /api/version 不再回显任何凭证值。
+- **`LM_VIEWER_STARTUP_KEY` 如实说明**：它是实例指纹（version + memoryDir + remoteDisabled 的 SHA256），由插件与 viewer 侧 `matchesViewer` 用于**升级探测时的实例匹配**（判断现有 listener 是否本版本实例），并经 `GET /api/version` **回显**——该回显有真实消费方（插件的探测比对逻辑），但它**不是访问凭证**：知道指纹不能访问任何数据端点（会话/宿主凭证独立）。旧版（≤v0.19.8）该值同样回显且同样不是鉴权依据。
 
 ## 凭证及远程模型使用说明
 

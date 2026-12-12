@@ -23,8 +23,12 @@ async function startViewer(t, { memoryDir }) {
   const sessionFile = path.join(memoryDir, '.viewer-session');
   let session = null;
   while (Date.now() < d && !session) { try { session = JSON.parse(fs.readFileSync(sessionFile, 'utf8')); } catch {} await sleep(150); }
-  assert.ok(session?.token, '会话凭证文件在场（0600）');
+  assert.ok(session?.token, '会话凭证文件在场');
   assert.equal(fs.statSync(sessionFile).mode & 0o777, 0o600, '凭证文件权限 0600');
+  assert.ok(typeof session.hostToken === 'string' && session.hostToken.length >= 40, '宿主凭证独立在场（hostToken）');
+  assert.notEqual(session.hostToken, session.token, '会话/宿主凭证独立（不同值）');
+  // SEC-FIX-1：已有 0644 凭证文件 → viewer 重写后必须收权 0600（writeFileSync 不改已有权限，实现以 chmodSync 保证）
+  fs.chmodSync(sessionFile, 0o644);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   return { child, base, session, sessionFile };
 }
@@ -101,9 +105,21 @@ test('S2-无凭证/错凭证/写操作全拒；version 不回显；宿主第一�
     });
   });
   assert.equal(evilOrigin.status, 403, '非法 Origin 被拒');
-  // 宿主第一方（dsh-app://app）无 cookie 仍通（DSH 面板预览零回归）
-  const appOrigin = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app' } });
-  assert.equal(appOrigin.status, 200, '宿主第一方通道保留（面板零回归）');
+  // SEC-FIX-1 对照（外审 HTTP 实验）：伪造宿主 Origin 且无凭证 → 必须 401（Origin 不是进程访问凭证）
+  const forgedHostOrigin = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app' } });
+  assert.equal(forgedHostOrigin.status, 401, '伪造宿主 Origin 且无凭证被拒（TRUSTED_APP 不再单凭 Origin 免鉴权）');
+  // 合法宿主通道：Origin=dsh-app://app + X-Viewer-Host=宿主凭证（bridge 下发）→ 200
+  const legitHost = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app', 'x-viewer-host': session.hostToken } });
+  assert.equal(legitHost.status, 200, '合法宿主（Origin+hostToken 双要素）通过');
+  // 错误 hostToken → 401
+  const badHostToken = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app', 'x-viewer-host': 'wrong' } });
+  assert.equal(badHostToken.status, 401, '错误宿主凭证被拒');
+  // 引导凭证生命周期如实：实例生命周期内可重复建立会话（非一次性）
+  const boot2 = await req(base, `/?s=${encodeURIComponent(session.token)}`);
+  assert.equal(boot2.status, 302, '引导凭证可重复建立会话（生命周期=viewer 实例）');
+  const boot3 = await req(base, `/?s=${encodeURIComponent(session.token)}`);
+  assert.equal(boot3.status, 302, '第三次引导仍可用（不虚假声明一次性）');
+  assert.ok((await req(base, "/")).status === 200, "管理页壳保持可访问");
   // console 壳的 401 引导文案在场（正常浏览器使用：无凭证打开壳可见提示，不白屏）
   const shell = await req(base, '/');
   const html = await shell.text();

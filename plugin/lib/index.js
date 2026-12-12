@@ -239,16 +239,19 @@ function initializeStartup(ctx, config) {
       fetch: async () => {
         const remote = port ? await probeViewer(port) : null;
         const status = !port ? "disabled" : !remote ? "offline" : matchesViewer(remote, want) ? "ready" : "stale";
-        // S2（SEC-PATCH-01）：会话凭证随 bridge 下发——面板链接 ?s= 一次性引导建立会话。
-        // 凭证文件由 viewer 启动时写入（0600）；读取失败（viewer 旧版/文件缺失）→ session:null，链接不带凭证（旧版 viewer 无鉴权不受影响）。
-        let session = null;
+        // S2（SEC-PATCH-01）：会话凭证随 bridge 下发——面板链接 ?s= 引导建立浏览器会话。
+        // SEC-FIX-1：hostToken 随 bridge 下发给宿主面板（bridge 本身经 DSH 鉴权 owner-only），
+        // 面板 fetch viewer 时以 X-Viewer-Host 头携带——宿主通道由「Origin 形态 + 宿主持有凭证」双要素构成。
+        // 凭证文件由 viewer 启动时写入（chmod 0600）；读取失败 → session/hostToken:null（旧版 viewer 无鉴权不受影响）。
+        let session = null, hostToken = null;
         if (status === "ready" && port) {
           try {
             const raw = JSON.parse(fs.readFileSync(path.join(memoryDir, ".viewer-session"), "utf8"));
             if (raw?.port === port && typeof raw.token === "string") session = raw.token;
+            if (raw?.port === port && typeof raw.hostToken === "string") hostToken = raw.hostToken;
           } catch {}
         }
-        return Response.json({ port, status, session }, { headers: { "Cache-Control": "no-store" } });
+        return Response.json({ port, status, session, hostToken }, { headers: { "Cache-Control": "no-store" } });
       },
     }));
   } catch (error) { log(`viewer address bridge unavailable: ${error?.message ?? error}`); }
@@ -292,7 +295,7 @@ function dispatchExtraction(session, texts, config, dir) {
       texts,
       llm: typeof config?.llm === "object" ? config.llm : {}, // {model, baseURL, apiKeyEnv} 显式配置优先
       sessionModel: extractSessionModel(session) || undefined, // 会话真实模型（request/header），未显式配置时跟随
-    })); // 写 job 文件（rev 入名，见上）
+    }), { mode: 0o600 }); // SEC-FIX-2：job 文件含会话原文，首次落盘即 0600（umask 022 下默认 0644 不可接受；每次派发独立 rev 文件=均为新建，无已有文件重写形态；server 侧 staged/rename 已 0600）
     // v0.16.2 任务协议（第九轮复核实锤：插件直接 spawn 绕过登记/领取，双 worker 出现在首次执行）：
     // 插件只写「待派发通知」，server 消费通知后执行「登记→原子领取→spawn」，与恢复器完全同一入口。
     appendQueue(path.join(dir, 'pending-jobs.jsonl'), { sessionId: session.id, rev, jobFile: path.basename(jobFile) });
