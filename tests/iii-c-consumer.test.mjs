@@ -140,3 +140,40 @@ test('III-C-5 全链综合验收：提交→撤销→读侧拒→消费清理→
   // 审计完整：撤销/消费两段审计在场
   assert.ok(s.audits.some((a) => a.op === 'invalidations_consumed'), '消费审计在场');
 }, { timeout: 60_000 });
+
+test('III-C-6 物化中断：清理中途失败 → 事务回滚锚保留（清理半态不外泄）→ 恢复轮完成', async () => {
+  const s = await buildScene();
+  s.seedEvidenceAndManifest('j6', 1, 'ev-i6');
+  s.seedMemory(51, 'ev-i6', '物化中断场景记忆');
+  s.foundation.revokeEvidence('ev-i6', '物化中断撤销');
+  const before = s.db.prepare('SELECT count(*) n FROM pending_invalidations').get().n;
+  const embBefore = s.db.prepare('SELECT emb FROM memories WHERE id=51').get().emb;
+  assert.ok(embBefore, '清理前嵌入在场');
+  assert.throws(() => consumeInvalidations(s.db, { fault: 'mid-cleanup' }), /mid-cleanup/, '物化中断注入抛出');
+  // 回滚零半态：锚保留 + 残迹未清理（半清理状态不可见）
+  assert.equal(s.db.prepare('SELECT count(*) n FROM pending_invalidations').get().n, before, '锚保留');
+  assert.ok(s.db.prepare('SELECT emb FROM memories WHERE id=51').get().emb, '嵌入未被半清理（回滚完整）');
+  // 恢复轮
+  const rec = consumeInvalidations(s.db, { audit: s.audit });
+  assert.ok(rec.processed >= 1, '恢复轮消费成功');
+  assert.equal(s.db.prepare('SELECT emb FROM memories WHERE id=51').get().emb, null, '恢复后嵌入清理完成');
+}, { timeout: 60_000 });
+
+test('III-C-7 版本关系与审计边界：supersede 链失效传播 + 审计零原文泄漏', async () => {
+  const s = await buildScene();
+  s.seedEvidenceAndManifest('j7', 1, 'ev-i7');
+  s.seedMemory(61, 'ev-i7', '版本链场景原始内容 SECRET-TOKEN-LIKE');
+  // supersede 链：61 → 62（correct 形态的手工构造——新版本指向旧版本）
+  s.db.prepare("INSERT INTO memories (id, content, invalidated) VALUES (62, '版本链场景修正内容（继承 deps）', 0)").run();
+  s.db.prepare("INSERT INTO memory_evidence_deps (memory_id, evidence_identity) VALUES (62, 'ev-i7')").run();
+  s.foundation.revokeEvidence('ev-i7', '版本链撤销');
+  consumeInvalidations(s.db, { audit: s.audit });
+  // 版本关系传播：链上两个版本全部失效（deps 同源继承——III-A 语义的 III-C 物化验证）
+  assert.equal(s.db.prepare('SELECT invalidated FROM memories WHERE id=61').get().invalidated, 1, '版本链旧版失效');
+  assert.equal(s.db.prepare('SELECT invalidated FROM memories WHERE id=62').get().invalidated, 1, '版本链新版失效（deps 同源传播）');
+  // 审计边界：invalidations_consumed 审计不含记忆原文（只含锚计数）
+  const consumedAudit = s.audits.find((a) => a.op === 'invalidations_consumed');
+  assert.ok(consumedAudit, '消费审计在场');
+  assert.ok(!JSON.stringify(consumedAudit).includes('SECRET-TOKEN-LIKE'), '审计零原文泄漏');
+  assert.ok(!JSON.stringify(consumedAudit).includes('版本链场景'), '审计不含内容片段');
+}, { timeout: 60_000 });

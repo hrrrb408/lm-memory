@@ -59,6 +59,7 @@ export function consumeInvalidations(db, { audit, fault } = {}) {
     const rows = db.prepare("SELECT * FROM pending_invalidations ORDER BY id").all();
     for (const row of rows) {
       const targets = resolveTargets(db, row);
+      if (fault === 'mid-cleanup' && targets.size && stats.anchors === 0) throw new Error('injected fault mid-cleanup'); // 崩溃恢复矩阵：物化中断注入点
       for (const mid of targets) materializeCleanup(db, mid);
       db.prepare("DELETE FROM pending_invalidations WHERE id=?").run(row.id);
       stats.anchors++;
