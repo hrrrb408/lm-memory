@@ -829,6 +829,16 @@ http.createServer(async (req, res) => {
         const msg = String(r).slice(0, 80);
         return json({ ok: msg.includes("OK"), msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 200);
       }
+      // SEC-MC-1B.2：重学授权——用户显式操作（宿主 UI 面）解除该内容的防复活约束（一次性）。
+      // 只写 relearn_grants（Agent 工具面无任何写入通道——模型不可自代授权）。hash 从库行派生，不采信请求原文。
+      if (u.pathname === "/api/relearn-grant") {
+        const dbw = rw();
+        if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
+        const row = dbw.prepare("SELECT content FROM memories WHERE id=?").get(Number(body.id));
+        const h = crypto.createHash("sha256").update(String(row.content).normalize("NFKC").replace(/\s+/g, " ").trim()).digest("hex"); // 对齐 server contentHash 规范化
+        dbw.prepare("INSERT INTO relearn_grants (hash, granted_at, granted_via) VALUES (?, ?, 'viewer-user') ON CONFLICT(hash) DO UPDATE SET granted_at=excluded.granted_at, consumed_at=NULL").run(h, new Date().toISOString());
+        return json({ ok: true, msg: "已授权重新学习（一次性，下次提交生效）" });
+      }
       if (u.pathname === "/api/lifecycle") {
         // M0-B B-A（B8/D-17）：同上——pin/wake/unpin 全部经 expected_version 乐观并发（server 侧 IB-1 事务内 CAS）
         const ev = Number(body.expected_version);

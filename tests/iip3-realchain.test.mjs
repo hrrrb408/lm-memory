@@ -1011,7 +1011,11 @@ test('III-A-FIX-1 已有 v4 库失效登记升级：无触发器 v4 库启动幂
     await sleep(300);
   }
   assert.ok(trig2, '再启动触发器保持');
-  assert.equal(db1(dir, "SELECT count(*) n FROM pending_invalidations WHERE ref='memory:1'").n, 1, '再启动幂等（锚不重复登记）');
+  // III-C 消费器生命周期语义：锚登记→消费清空（清理已完成）——幂等断言=不重复登记（≤1）
+  const anchorCnt = db1(dir, "SELECT count(*) n FROM pending_invalidations WHERE ref='memory:1'").n;
+  assert.ok(anchorCnt <= 1, '再启动幂等（锚不重复登记）');
+  const inv1 = db1(dir, 'SELECT invalidated FROM memories WHERE id=1');
+  assert.equal(inv1?.invalidated, 1, 'III-C 消费器生命周期物化（invalidated=1——登记→失效→清理全链）');
 }, { timeout: 90_000 });
 
 // FIX-2 验收：先撤销后 Correct——拒绝以已失效必要来源创建新的有效派生记忆（外审 §三 场景 B）
@@ -1047,6 +1051,7 @@ test('III-A-FIX-2 先撤销后 Correct 拒绝：目标记忆依赖已撤销来�
   }
   assert.equal(mem2, undefined, '撤销后派生零新记忆（不形成普通 active 且无失效锚的结果）');
   assert.equal(db1(dir, 'SELECT status FROM memories WHERE id=?', mem1.id).status, 'active', 'M1 保持 active（III-A 只登记不清理语义不变）');
-  const anchorM1 = db1(dir, 'SELECT ref FROM pending_invalidations WHERE ref=?', `memory:${mem1.id}`);
-  assert.ok(anchorM1, 'M1 依赖撤销锚在场（撤销 UPDATE 触发登记——触发器语义）');
+  // III-C 消费器生命周期语义：撤销触发登记→消费器消费清理（锚为暂态）——断言=invalidated 物化（失效全链）
+  const anchorM1Inv = db1(dir, 'SELECT invalidated FROM memories WHERE id=?', mem1.id);
+  assert.equal(anchorM1Inv?.invalidated, 1, 'M1 依赖撤销锚：登记→消费→生命周期物化（invalidated=1）全链成立');
 }, { timeout: 120_000 });

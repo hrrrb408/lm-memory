@@ -42,6 +42,7 @@ function resolveTargets(db, row) {
 function materializeCleanup(db, memoryId) {
   const row = db.prepare("SELECT content FROM memories WHERE id=?").get(memoryId);
   if (!row) return; // 记忆行已被 hard 清理——无残迹可清（幂等）
+  db.prepare("UPDATE memories SET invalidated=1 WHERE id=? AND invalidated=0").run(memoryId); // III-C 生命周期物化（幂等）：消费锚即完成「失效已物化→清理已完成」态迁移
   db.prepare("UPDATE memories SET emb=NULL, emb_en=NULL WHERE id=?").run(memoryId);
   try { db.prepare("DELETE FROM passage_vectors WHERE memory_id=?").run(memoryId); } catch {}
   try { db.prepare("DELETE FROM edges WHERE src=? OR dst=?").run(memoryId, memoryId); } catch {}

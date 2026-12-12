@@ -1,0 +1,21 @@
+import { test } from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const VIEWER = fileURLToPath(new URL('../server/viewer.mjs', import.meta.url));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+test('MC-1B.2 viewer relearn-grant 端点冒烟', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc12-'));
+  const vch = spawn(process.execPath, [VIEWER, '0'], { env: { ...process.env, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: ['ignore', 'pipe', 'ignore'] });
+  let base = null, buf = '';
+  vch.stdout.on('data', (c) => { buf += String(c); const m = buf.match(/http:\/\/127\.0\.0\.1:(\d+)/); if (m && !base) base = `http://127.0.0.1:${m[1]}`; });
+  while (!base) await sleep(150);
+  const db = new DatabaseSync(path.join(dir, 'memory.db'));
+  const r = await fetch(`${base}/api/relearn-grant`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 999 }) });
+  console.error('[dbg] grant 404 形态:', r.status, (await r.text()).slice(0, 80));
+  vch.kill('SIGKILL');
+  fs.rmSync(dir, { recursive: true, force: true });
+  process.exit(0);
+});
