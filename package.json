@@ -1,6 +1,6 @@
 {
   "name": "dsh-lm-memory",
-  "version": "0.19.8",
+  "version": "0.19.9",
   "description": "本地优先的 Agent 长期记忆：MCP server（SQLite+FTS5+双语语义+遗忘曲线+统一提交入口）+ DSH 采集插件（外发前脱敏/事件时间锚/会话指纹二采）",
   "type": "module",
   "license": "MIT",
@@ -22,7 +22,8 @@
     "server",
     "scripts/migrate-to-personal.mjs",
     "cordis.patch.yml",
-    "docs"
+    "docs",
+    "SECURITY.md"
   ],
   "engines": {
     "node": ">=22.16",
@@ -30,7 +31,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "zod": "^3.23.0",
+    "zod": "^4.6.7",
     "@huggingface/transformers": "^3.0.0"
   },
   "keywords": [
@@ -60,5 +61,9 @@
   "scripts": {
     "test": "node scripts/test.mjs",
     "test:recall": "node scripts/eval/recall-regression.mjs"
+  },
+  "overrides": {
+    "sharp": "^0.35.5",
+    "tar": "^8.0.2"
   }
 }

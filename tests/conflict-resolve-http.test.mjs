@@ -7,7 +7,7 @@
 // scratch memory dir with a fixed port and talk real HTTP.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -24,8 +24,9 @@ const PORT = await new Promise((resolve, reject) => {
   probe.listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
 });
 let base = `http://127.0.0.1:${PORT}`; // 测试内会改写为 viewer 的实际端口（PORT=0）
+let sessionCookie = ''; // S2：会话凭证（viewer 启动后从凭证文件经 ?s= 建立）
 const post = (p, body, timeoutMs) => fetch(base + p, {
-  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  method: 'POST', headers: { 'Content-Type': 'application/json', ...(sessionCookie ? { Cookie: sessionCookie } : {}) },
   body: JSON.stringify(body),
   signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
 }).then(
@@ -100,7 +101,17 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   }
   assert.ok(up, `viewer must start (base=${base}, stderr=${stderrText.join('').slice(0, 200)})`);
 
-  const list = await (await fetch(base + '/api/conflicts')).json();
+  // S2：建立会话（真实用户链路——凭证文件 → ?s= → Set-Cookie）
+  {
+    const sess = JSON.parse(readFileSync(path.join(dir, '.viewer-session'), 'utf8'));
+    assert.ok(sess?.token, 'viewer session token file present');
+    const boot = await fetch(`${base}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' });
+    assert.equal(boot.status, 302, 'session boot 302');
+    sessionCookie = (boot.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.match(sessionCookie, /viewer_session=/, 'session cookie established');
+  }
+
+  const list = await (await fetch(base + '/api/conflicts', { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   const pair = list.pairs.find(p => (p.old.id === oldId && p.new.id === newId) || (p.old.id === newId && p.new.id === oldId));
   assert.ok(pair, `pair must be a current candidate: ${JSON.stringify(list.pairs.map(p => [p.old.id, p.new.id]))}`);
   const [lo, hi] = pair.old.id === oldId ? [pair.old, pair.new] : [pair.new, pair.old];
@@ -133,7 +144,7 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   bump.close();
   const concurrent = await post('/api/conflict/resolve', { old: lo.id, new: hi.id, verdict: 'adopt', expected_old_version: lo.version, expected_new_version: hi.version });
   assert.equal(concurrent.status, 409, '并发修改新条后裁决必须 409');
-  const refreshed = await (await fetch(base + '/api/conflicts')).json();
+  const refreshed = await (await fetch(base + '/api/conflicts', { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   const freshPair = refreshed.pairs.find(p => [p.old.id, p.new.id].includes(lo.id) && [p.old.id, p.new.id].includes(hi.id));
   assert.ok(freshPair, '409 后候选仍在，可刷新重试');
   assert.equal(freshPair.new.version, hi.version + 1, 'clip 携带最新 version');
@@ -159,7 +170,7 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   assert.equal(oldRow.status, 'deleted', 'adopt 后旧条应为逻辑删除');
   assert.equal(newRow.status, 'active', '新条保持 active');
   assert.equal(newRow.version, hi.version + 1, '新条版本未被裁决改动');
-  const audit = await (await fetch(base + '/api/audit')).json();
+  const audit = await (await fetch(base + '/api/audit', { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   const resolved = audit.rows.filter(r => r.op === 'conflict_resolve');
   assert.equal(resolved.length, 2, 'keep 与 adopt 各审计一条');
   const forgetRows = audit.rows.filter(r => r.op === 'forget' && r.detail === 'conflict-adopt');
@@ -178,11 +189,11 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   assert.match(conflict, /VERSION_CONFLICT/);
   assert.match(await mcpText('memory_forget', { id: hi.id, hard: true, expected_version: hi.version + 1 }), /OK/);
   await c2.close();
-  const audit2 = await (await fetch(base + '/api/audit')).json();
+  const audit2 = await (await fetch(base + '/api/audit', { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   const hardRow = audit2.rows.find(r => r.op === 'forget' && r.hard === true);
   assert.ok(hardRow, 'hard forget 审计含 hard 标记');
   assert.equal(hardRow.was, 'active', 'hard forget 审计还原删除前状态');
-  const dormant = await (await fetch(`${base}/api/dormant`)).json();
+  const dormant = await (await fetch(`${base}/api/dormant`, { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   assert.equal(dormant.total, 0);
   } catch (error) {
     console.error('TEST FAILURE:', error.message);

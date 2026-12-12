@@ -423,7 +423,9 @@ function dispatchJob(jobFile, sid, rev) {
   const job = JSON.parse(fs.readFileSync(jobFile,"utf8"));
   job.previousMemories = db.prepare("SELECT id,version,kind,content FROM memories WHERE source='auto-extract' AND status='active' AND instr(','||tags||',',?)>0 ORDER BY id DESC LIMIT 40").all(`,session:${sid},`);
   const staged = `${jobFile}.${process.pid}.tmp`;
-  fs.writeFileSync(staged,JSON.stringify(job)); fs.renameSync(staged,jobFile);
+  // S3（SEC-PATCH-01）：job 文件含会话原文（texts/evidenceInputs）与任务元数据——0600 限定 owner 可读
+  // （此前默认 0644，多用户主机上同机其他用户可读会话原文；rename 保留 staged 权限，一次落盘生效）。
+  fs.writeFileSync(staged, JSON.stringify(job), { mode: 0o600 }); fs.renameSync(staged, jobFile);
   if (!spawnHelperJob(jobFile, claimOwner)) { // helper 缺失：归还领取待下次
     db.prepare("UPDATE extract_jobs SET status='pending', attempts=MAX(0, attempts-1), updated_at=? WHERE session_id=? AND revision=?").run(now(), sid, rev);
     return "no-helper";
@@ -765,6 +767,7 @@ const server = new McpServer(
 const ok = (text) => ({ content: [{ type: "text", text }] });
 
 server.registerTool("memory_remember", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "记住",
   description: "写入一条持久记忆。kind: preference(偏好)/fact(事实)/procedure(经验)/episode(事件)。",
   inputSchema: {
@@ -792,6 +795,7 @@ server.registerTool("memory_remember", {
 });
 
 server.registerTool("memory_batch_remember", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title:"批量写入",description:"最多50条；逐条使用相同写入防线与事务，逐条返回结果；批次不是全有或全无，索引/图谱批末刷新一次。",
   inputSchema:{items:z.array(z.object({content:z.string().min(3).max(2000),kind:z.enum(KINDS).default("fact"),tags:z.string().max(200).default(""),event_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()})).min(1).max(50)},
 },async({items})=>{
@@ -804,8 +808,9 @@ server.registerTool("memory_batch_remember", {
 });
 
 server.registerTool("memory_recall", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "回忆",
-  description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。",
+  description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用）、累计使用计数并追加审计日志。",
   inputSchema: {
     query: z.string().min(1).max(500).optional().describe("自然语言查询或 #id；与 id 二选一"),
     id: z.number().int().positive().optional().describe("精确读取索引指针全文；与 query 二选一"),
@@ -1009,6 +1014,7 @@ server.registerTool("memory_recall", {
 });
 
 server.registerTool("memory_feedback", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "记忆使用反馈", description: "仅在记忆被实际使用且有帮助时续租；返回/曝光不再续租。错误或无关不续租。",
   inputSchema: {id:z.number().int().positive(), useful:z.boolean()},
 }, async ({id,useful}) => {
@@ -1018,6 +1024,7 @@ server.registerTool("memory_feedback", {
 });
 
 server.registerTool("memory_source", {
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "来源回查", description: "读取 active/dormant 记忆的提炼输入窗口（已脱敏，长消息可能有中段省略），用于核验摘要。来源存在不代表主张已被验证。",
   inputSchema: { id: z.number().int().positive() },
 }, async ({id}) => {
@@ -1030,6 +1037,7 @@ server.registerTool("memory_source", {
 });
 
 server.registerTool("memory_correct", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "修正",
   description: "修正一条记忆：生成新版本并取代旧版。必须带当前 expected_version（乐观并发）。",
   inputSchema: {
@@ -1088,8 +1096,9 @@ server.registerTool("memory_correct", {
 });
 
 server.registerTool("memory_forget", {
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "忘记",
-  description: "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。",
+  description: "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。本工具只删除指定记忆行，不扩大为撤销该记忆共同输入的证据级来源。",
   inputSchema: { id: z.number().int().positive(), reason: z.string().max(500).default(""), hard: z.boolean().default(false).describe("物理删除该行（含已休眠/已接棒的行），用于隐私擦除；默认 false 为可逆逻辑删除"),
     expected_version: z.number().int().positive().optional().describe("乐观并发：提供时与当前 version 不符则拒绝（0.19.5）") },
 }, async ({ id, reason, hard, expected_version }) => {
@@ -1149,6 +1158,7 @@ server.registerTool("memory_forget", {
 });
 
 server.registerTool("memory_list", {
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "列出",
   description: "按种类列出最近的有效记忆。",
   inputSchema: { kind: z.enum(KINDS).optional(), limit: z.number().int().min(1).max(1000).default(20) },
@@ -1159,6 +1169,7 @@ server.registerTool("memory_list", {
 });
 
 server.registerTool("memory_pin", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "生命周期",
   description: "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。",
   inputSchema: {
@@ -1200,8 +1211,9 @@ server.registerTool("memory_pin", {
 });
 
 server.registerTool("memory_sleep", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }, // S4：按实际处理路径声明（不为评级改善虚假声明只读）
   title: "整理",
-  description: "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。",
+  description: "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。存在冲突候选时会在后台触发远程模型复核（外呼）。",
   inputSchema: {},
 }, async () => {
   const r = sleepPassAnnounced();

@@ -301,6 +301,8 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   const viewerPath = fileURLToPath(new URL("./viewer.mjs", import.meta.url));
   const port = 18999 + (process.pid % 500);
   const vch = spawn(process.execPath, [viewerPath, String(port)], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR }, detached: true, stdio: "ignore" });
+  await new Promise((r) => setTimeout(r, 400));
+  const viewerSession = (() => { try { return JSON.parse(fs.readFileSync(path.join(MEM_DIR, ".viewer-session"), "utf8")).token; } catch { return null; } })();
   vch.unref();
   await new Promise((r) => setTimeout(r, 1200));
   try {
@@ -309,16 +311,21 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
     const evilWrite = await fetch(`http://127.0.0.1:${port}/api/forget`, { method: "POST", headers: { Origin: "http://evil.example.com", "Content-Type": "text/plain" }, body: '{"id":1}' });
     t("恶意 Origin 写操作被拒（CSRF 防护）", evilWrite.status === 403, `status=${evilWrite.status}`);
     const crossPortRead = await fetch(`http://127.0.0.1:${port}/api/memories`, { headers: { Origin: `http://localhost:1` } });
-    t("跨端口本机只读放行（DSH 面板跨端口探测恢复）", crossPortRead.status === 200, `status=${crossPortRead.status}`);
-    t("跨端口本机读回显 ACAO（浏览器 JS 可读 body）", crossPortRead.headers.get("access-control-allow-origin") === "http://localhost:1", `acao=${crossPortRead.headers.get("access-control-allow-origin")}`);
+    t("跨端口本机只读无会话被拒（S2 会话层收紧——数据不泄给无凭证跨端口页面）", crossPortRead.status === 401, `status=${crossPortRead.status}`);
+    t("跨端口本机读 401 无 ACAO（无凭证请求不获得 CORS 放行信号）", crossPortRead.status === 401 && !crossPortRead.headers.get("access-control-allow-origin"), `status=${crossPortRead.status} acao=${crossPortRead.headers.get("access-control-allow-origin")}`);
     const crossPortWrite = await fetch(`http://127.0.0.1:${port}/api/forget`, { method: "POST", headers: { Origin: `http://localhost:1`, "Content-Type": "text/plain" }, body: '{"id":1}' });
     t("跨端口本机写操作仍被拒（v0.16.1 语义保留）", crossPortWrite.status === 403, `status=${crossPortWrite.status}`);
-    const dshRead = await fetch(`http://127.0.0.1:${port}/api/memories`, { headers: { Origin: `http://127.0.0.1:60712` } }); // DSH 面板真实场景（宿主 GUI 端口，端口会话间会变）
-    t("DSH 设置面板跨端口探测放行", dshRead.status === 200 && dshRead.headers.get("access-control-allow-origin") === "http://127.0.0.1:60712", `status=${dshRead.status} acao=${dshRead.headers.get("access-control-allow-origin")}`);
+    const dshRead = await fetch(`http://127.0.0.1:${port}/api/version`, { headers: { Origin: `http://127.0.0.1:60712` } }); // S2 精确化：DSH 设置面板探测真实走 /api/version（免鉴权——产品链路不破坏；数据端点需会话）
+    const dshBody = await dshRead.json();
+    t("DSH 设置面板跨端口探测放行（/api/version 免鉴权；实例指纹在场、会话凭证不在场）", dshRead.status === 200 && !JSON.stringify(dshBody).includes(viewerSession), `status=${dshRead.status}`);
     const evilReadBody = await fetch(`http://127.0.0.1:${port}/api/memories`, { headers: { Origin: "http://evil.example.com" } });
     t("远程域只读仍被拒且无 ACAO（不泄给远程页）", evilReadBody.status === 403 && !evilReadBody.headers.get("access-control-allow-origin"));
     const good = await fetch(`http://127.0.0.1:${port}/api/memories`, { headers: { Origin: `http://127.0.0.1:${port}` } });
-    t("同源 Origin（host:port 全等）放行", good.status === 200, `status=${good.status}`);
+    t("同源 Origin 无会话被拒（S2——同源管理页经 Set-Cookie 建立会话后放行）", good.status === 401, `status=${good.status}`);
+    const sessionBoot = await fetch(`http://127.0.0.1:${port}/?s=${viewerSession}`, { redirect: "manual" });
+    const sessionCookie = (sessionBoot.headers.get("set-cookie") ?? "").split(";")[0];
+    const goodWithSession = await fetch(`http://127.0.0.1:${port}/api/memories`, { headers: { Origin: `http://127.0.0.1:${port}`, Cookie: sessionCookie } });
+    t("同源 Origin 带有效会话放行（管理页真实形态）", goodWithSession.status === 200, `status=${goodWithSession.status}`);
     const noOrigin = await fetch(`http://127.0.0.1:${port}/api/version`);
     t("无 Origin（curl/同源）放行", noOrigin.status === 200, `status=${noOrigin.status}`);
     // Host 头测试：fetch 不允许覆盖 Host，用原生 http.request 发原始请求

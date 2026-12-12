@@ -239,7 +239,16 @@ function initializeStartup(ctx, config) {
       fetch: async () => {
         const remote = port ? await probeViewer(port) : null;
         const status = !port ? "disabled" : !remote ? "offline" : matchesViewer(remote, want) ? "ready" : "stale";
-        return Response.json({ port, status }, { headers: { "Cache-Control": "no-store" } });
+        // S2（SEC-PATCH-01）：会话凭证随 bridge 下发——面板链接 ?s= 一次性引导建立会话。
+        // 凭证文件由 viewer 启动时写入（0600）；读取失败（viewer 旧版/文件缺失）→ session:null，链接不带凭证（旧版 viewer 无鉴权不受影响）。
+        let session = null;
+        if (status === "ready" && port) {
+          try {
+            const raw = JSON.parse(fs.readFileSync(path.join(memoryDir, ".viewer-session"), "utf8"));
+            if (raw?.port === port && typeof raw.token === "string") session = raw.token;
+          } catch {}
+        }
+        return Response.json({ port, status, session }, { headers: { "Cache-Control": "no-store" } });
       },
     }));
   } catch (error) { log(`viewer address bridge unavailable: ${error?.message ?? error}`); }

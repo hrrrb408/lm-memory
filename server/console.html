@@ -943,6 +943,7 @@ async function api(path, body) {
   const response = await fetch(path, body === undefined ? { cache: 'no-store' }
     : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const data = await response.json().catch(() => ({}));
+  if (response.status === 401) throw new Error('会话未建立或已失效：请从 DSH 插件面板重新打开管理页（凭证经面板链接自动携带）。');
   if (!response.ok) throw new Error(data?.error ?? data?.msg ?? 'HTTP ' + response.status);
   return data;
 }

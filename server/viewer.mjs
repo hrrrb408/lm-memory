@@ -2,6 +2,7 @@
 // lm-memory viewer —— 本地记忆管理页（薄壳：业务逻辑全部经 MCP 走 memory-server）
 // 用法: node viewer.mjs [端口=7640]   只绑 127.0.0.1，本机个人工具
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -12,7 +13,11 @@ import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
 
 const PORT = Number(process.argv[2] || 7640);
+// S2（SEC-PATCH-01）：会话凭证——启动时 crypto 随机生成（独立、不可猜测），不落 env、不进 URL 持久形态；
+// 经凭证文件（0600）交付给插件面板链接（?s= 一次性引导）→ Set-Cookie 建立浏览器会话。
+const VIEWER_SESSION_TOKEN = crypto.randomBytes(32).toString("base64url");
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
+const SESSION_FILE = path.join(MEM_DIR, ".viewer-session");
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), "memory-server.mjs");
 const DB_PATH = path.join(MEM_DIR, "memory.db");
 // v0.10：包版本（读包根 package.json），/api/version 端点暴露——插件据此自动升级旧 viewer
@@ -656,12 +661,42 @@ http.createServer(async (req, res) => {
       }
     }
     if (!["127.0.0.1", "localhost", "[::1]", ""].includes(hostName)) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden host"); }
+    // ===== S2（SEC-PATCH-01）：会话凭证层——补「无 Origin 头的本机进程直连」缺口 =====
+    // v0.16-0.17.3 的 Origin/Host 校验只约束浏览器行为（跨站/跨域/rebinding）；无 Origin 头的请求
+    // （curl/脚本直连）不受 Origin 层约束。会话凭证 = 启动时 crypto 随机生成（不可猜测），
+    // 经凭证文件（0600，仅本机同用户可读）→ 插件面板链接 ?s= 参数交付 → 首访 Set-Cookie
+    // （HttpOnly + SameSite=Strict，跨站请求不带）建立会话。区分于旧 LM_VIEWER_STARTUP_KEY
+    // （仅 /api/version 回显、零消费的启动识别标记——v0.19.9 起移除回显）。
+    const isApi = u.pathname.startsWith("/api/");
+    const isPage = req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic");
+    if (isApi && u.pathname !== "/api/version") { // 版本探测免鉴权（插件升级链依赖；不再回显任何凭证）
+      // 宿主 App（dsh-app://app）沿用 v0.17.3「第一方可信来源」语义免会话——DSH 面板的记忆预览
+      // 经宿主 origin 跨端口 fetch，会话 cookie 不适用于宿主页面；浏览器侧恶意页面无法伪造该 Origin。
+      const cookieHeader = String(req.headers.cookie || "");
+      const sessionMatch = /(?:^|;\s*)viewer_session=([A-Za-z0-9_-]+)/.exec(cookieHeader);
+      const sessionOk = sessionMatch && sessionMatch[1] === VIEWER_SESSION_TOKEN;
+      if (!sessionOk && !TRUSTED_APP) {
+        res.removeHeader("Access-Control-Allow-Origin"); // S2：401 不回显 ACAO（无凭证请求不获得任何 CORS 放行信号）
+        return json({ error: "unauthorized: 请从 DSH 插件面板重新打开管理页以建立会话。" }, 401); // 凭证不出现在响应（不含 token 值）
+      }
+    }
+    if (isPage) { // 会话建立：仅接受 ?s= 凭证参数（不回显 token；302 到干净 URL 防历史/引用泄漏）
+      const sParam = u.searchParams.get("s");
+      if (sParam !== null) {
+        if (sParam !== VIEWER_SESSION_TOKEN) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden session"); }
+        res.writeHead(302, { "Location": "/", "Set-Cookie": `viewer_session=${VIEWER_SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+        return res.end();
+      }
+    }
     if (req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic")) {
       const body = u.pathname === "/classic" || !CONSOLE_PAGE ? PAGE : CONSOLE_PAGE;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return res.end(body);
     }
     // v0.10 版本端点：供插件探测旧版 viewer 并自动升级重启（detached 进程 app 重启杀不掉）
+    // S2 澄清：startupKey = 实例指纹（version+memoryDir+remoteDisabled 的 sha256，matchesViewer 升级探测必需）
+    // ——属「启动识别标记」非访问鉴权凭证，可回显；真正的鉴权=上方会话层（cookie 校验）。
+    // 本端点不含会话凭证值（token 只存在于 Set-Cookie 通道与 0600 凭证文件）。
     if (req.method === "GET" && u.pathname === "/api/version") {
       return json({ version: PKG_VERSION, pid: process.pid, startupKey: process.env.LM_VIEWER_STARTUP_KEY ?? null });
     }
@@ -820,4 +855,9 @@ http.createServer(async (req, res) => {
   // PORT=0 时由 OS 分配实际端口（外审 P2-2：测试用动态端口，不再先占再放）
   const actual = this.address().port;
   console.log(`lm-memory viewer → http://127.0.0.1:${actual}  (dir: ${MEM_DIR})`);
+  // S2：会话凭证文件（0600）——插件面板 bridge 读取拼带凭证链接；EADDRINUSE 时旧实例凭证保留。
+  try {
+    fs.mkdirSync(MEM_DIR, { recursive: true });
+    fs.writeFileSync(SESSION_FILE, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }), { mode: 0o600 });
+  } catch (e) { console.error(`[viewer] session file write failed: ${e.message}（面板链接将无法携带会话凭证）`); }
 });

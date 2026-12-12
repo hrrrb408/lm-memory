@@ -633,22 +633,35 @@ const personalStore = path.join(memDir, 'personal-v1');
     watch(v.pid, 'viewer');
     return v;
   };
+  // S2（SEC-PATCH-01）适配：viewer 存活探针=/api/version（免鉴权）；数据读取走会话流程
+  // （?s= → Set-Cookie → 带 cookie 的 /api/memories）——与真实用户链路一致。
+  const readSessionToken = () => {
+    try { return JSON.parse(fs.readFileSync(path.join(storeA, '.viewer-session'), 'utf8')); } catch { return null; }
+  };
+  const sessionReadMemories = async (base) => {
+    const sess = readSessionToken();
+    if (!sess?.token || sess.port !== Number(new URL(base).port)) return '';
+    const boot = await fetch(`${base}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' }).catch(() => null);
+    const cookie = (boot?.headers?.get('set-cookie') ?? '').split(';')[0];
+    if (!cookie) return '';
+    return await fetch(base + '/api/memories', { headers: { cookie } }).then(r => r.text(), () => '');
+  };
   const viewer = spawnViewer();
   const base1 = await waitPort(viewer, 'viewer1');
   const alive1 = await fetch(base1 + '/api/version').then(r => r.ok, () => false);
-  const before = await fetch(base1 + '/api/memories').then(r => r.text(), () => '');
+  const before = await sessionReadMemories(base1);
   const markerBefore = before.includes('MARK-CRASH');
   viewer.kill('SIGKILL');
   await sleep(500);
   const dead = !(await fetch(base1 + '/api/version').then(r => r.ok, () => false).catch(() => false));
   const viewer2 = spawnViewer();
   const base2 = await waitPort(viewer2, 'viewer2');
-  const alive2 = await fetch(base2 + '/api/memories').then(r => r.ok, () => false);
-  const after = await fetch(base2 + '/api/memories').then(r => r.text(), () => '');
+  const alive2 = await fetch(base2 + '/api/version').then(r => r.ok, () => false);
+  const after = await sessionReadMemories(base2);
   const markerAfter = after.includes('MARK-CRASH');
   record(7, 'viewer SIGKILL 后重启', '崩溃前可访问 / 确认死亡 / 重启后可访问', `alive1=${alive1} dead=${dead} alive2=${alive2}`, alive1 && dead && alive2);
-  record(7, '崩溃前标记可见', 'API 返回 MARK-CRASH', markerBefore ? '可见' : '不可见', markerBefore);
-  record(7, '重启后标记仍在', 'API 返回 MARK-CRASH', markerAfter ? '可见' : '不可见', markerAfter);
+  record(7, '崩溃前标记可见', '会话流程 API 返回 MARK-CRASH', markerBefore ? '可见' : '不可见', markerBefore);
+  record(7, '重启后标记仍在', '新实例会话流程 API 返回 MARK-CRASH', markerAfter ? '可见' : '不可见', markerAfter);
   viewer2.kill();
   // 数据完整性：A 项目库 integrity_check + 标记行在库
   const db = new DatabaseSync(path.join(storeA, 'memory.db'), { readOnly: true });

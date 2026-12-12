@@ -44,7 +44,7 @@ try {
   assert.equal((await fetch(url)).status, 404);
   assert.equal(oldProc.exitCode, null);
   assert.equal(oldProc.signalCode, null);
-  assert.deepEqual(await bridge(), { port, status: "offline" });
+  const b1 = await bridge(); assert.deepEqual({ port: b1.port, status: b1.status }, { port, status: "offline" }); assert.ok(b1.session === null, "offline session=null");
   console.log("✓ unverified legacy listener stays alive and hidden from settings");
 
   oldProc.kill("SIGTERM");
@@ -53,7 +53,7 @@ try {
   const fresh = await poll(readVersion, (data) => data.version === version && typeof data.startupKey === "string");
   assert.ok(Number.isInteger(fresh.pid) && fresh.pid > 1);
   observedPids.add(fresh.pid);
-  assert.deepEqual(await bridge(), { port, status: "ready" });
+  const bR = await bridge(); assert.deepEqual({ port: bR.port, status: bR.status }, { port, status: "ready" }); assert.ok(typeof bR.session === "string" && bR.session.length >= 40, "ready session=token string");
   apply(ctx, settings);
   await sleep(750);
   assert.equal((await readVersion()).pid, fresh.pid);
@@ -75,10 +75,10 @@ try {
     const replaced = await poll(readVersion, (data) => data.pid !== fresh.pid && data.startupKey && data.startupKey !== fresh.startupKey);
     observedPids.delete(fresh.pid);
     observedPids.add(replaced.pid);
-    assert.deepEqual(await bridge(), { port, status: "ready" });
+    const bR = await bridge(); assert.deepEqual({ port: bR.port, status: bR.status }, { port, status: "ready" }); assert.ok(typeof bR.session === "string" && bR.session.length >= 40, "ready session=token string");
     console.log("✓ changed directory/policy replaces only the exact managed viewer");
   } else {
-    assert.deepEqual(await bridge(), { port, status: "stale" });
+    const bS = await bridge(); assert.deepEqual({ port: bS.port, status: bS.status }, { port, status: "stale" }); assert.ok(bS.session === null, "stale session=null");
     assert.equal((await readVersion()).pid, fresh.pid);
     console.log("✓ viewer remains hidden and untouched when lsof/ps cannot confirm ownership");
   }
