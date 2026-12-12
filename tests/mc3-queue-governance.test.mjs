@@ -35,12 +35,12 @@ test('MC-3a 损坏 job 文件与损坏候选行：ingest 容错不崩、fail 计
   const cand = path.join(dir, 'pending-memories.jsonl');
   // 账本行前置（R-2：候选必须有合法账本行）+ 候选行带 epoch/capturedAt（R-1：无 epoch 旧候选隔离）
   const dbw = new DatabaseSync(path.join(dir, 'memory.db'));
-  dbw.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, updated_at) VALUES ('s-mc3a', 'r-mc3a', 'running', 1, 1, ?)").run(new Date().toISOString());
+  dbw.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, lease_epoch, owner, lease_until, updated_at) VALUES ('s-mc3a', 'r-mc3a', 'running', 1, 1, 'mc3a-owner', ?, ?)").run(new Date(Date.now() + 5 * 60_000).toISOString(), new Date().toISOString());
   dbw.close();
   fs.writeFileSync(cand, [
-    JSON.stringify({ op: 'remember', eid: 'e-good-1', kind: 'fact', content: 'MC-3 好行候选甲', sessionId: 's-mc3a', capturedAt: 'r-mc3a', epoch: 1 }),
+    JSON.stringify({ op: 'remember', eid: 'e-good-1', kind: 'fact', content: 'MC-3 好行候选甲', sessionId: 's-mc3a', capturedAt: 'r-mc3a', epoch: 1, owner: 'mc3a-owner' }),
     '{broken-json-line!!',
-    JSON.stringify({ op: 'remember', eid: 'e-good-2', kind: 'fact', content: 'MC-3 好行候选乙', sessionId: 's-mc3a', capturedAt: 'r-mc3a', epoch: 1 }),
+    JSON.stringify({ op: 'remember', eid: 'e-good-2', kind: 'fact', content: 'MC-3 好行候选乙', sessionId: 's-mc3a', capturedAt: 'r-mc3a', epoch: 1, owner: 'mc3a-owner' }),
   ].join('\n') + '\n');
   // 触发 ingest（memory_recall 入口）
   await (async () => { try { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'memory_recall', arguments: { query: 'MC-3' } } }) + '\n'); } catch {} })();
@@ -50,7 +50,6 @@ test('MC-3a 损坏 job 文件与损坏候选行：ingest 容错不崩、fail 计
   // 好行候选被消费入库（坏行不阻塞）
   const db = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const cnt = db.prepare("SELECT count(*) n FROM memories WHERE content LIKE 'MC-3 好行候选%'").get().n;
-  { const ld = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true }); console.error('[dbg3a] ledger:', JSON.stringify(ld.prepare('SELECT session_id,revision,status,lease_epoch FROM extract_jobs').all())); console.error('[dbg3a] cand meta:', JSON.stringify(ld.prepare("SELECT key FROM meta WHERE key LIKE 'cand:%' OR key LIKE 'gate:%'").all())); const q = path.join(dir, 'extraction-jobs', 'quarantine', 'pending-memories.jsonl'); console.error('[dbg3a] quarantine:', fs.existsSync(q) ? fs.readFileSync(q, 'utf8').slice(0, 300) : 'none'; ); ld.close(); }
   db.close();
   assert.equal(cnt, 2, `坏行不阻塞好行候选入库（实际 ${cnt}）`);
 }, { timeout: 120_000 });
@@ -82,11 +81,15 @@ test('MC-3c 终态收敛与 failed 归档：MAX_ATTEMPTS 耗尽 → failed + 归
   const db = new DatabaseSync(path.join(dir, 'memory.db'));
   db.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, updated_at) VALUES ('s-mc3c', 'rev-mc3c', 'failed', 5, ?)").run(ts);
   db.close();
-  fs.writeFileSync(path.join(jobsDir, 's-mc3c-rev-mc3c.json'), JSON.stringify({ sessionId: 's-mc3c', rev: 'rev-mc3c' }));
+  const { encodeJobKey } = await import('../server/recall-utils.mjs');
+  const workDir = path.join(jobsDir, 'work', encodeJobKey('s-mc3c', 'rev-mc3c'));
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(path.join(workDir, 'snapshot.json'), JSON.stringify({ sessionId: 's-mc3c', rev: 'rev-mc3c' }));
   // 触发 sweep（recall 入口）
   await (async () => { try { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 97, method: 'tools/call', params: { name: 'memory_recall', arguments: { query: 'x' } } }) + '\n'); } catch {} })();
   await sleep(1500);
   const log = auditLog(dir);
+  fs.writeFileSync(path.join(dir, 'dbg-log.txt'), log.slice(-800));
   assert.ok(log.includes('snapshot_terminal_sweep'), '终态快照清理执行（审计在场）');
   // failed 目录归档（既有语义）——验证 job 文件归档到 failed/
   assert.ok(log.includes('orphan_terminal_sweep') || !fs.existsSync(path.join(jobsDir, 's-mc3c-rev-mc3c.json')), '终态孤儿 job 文件清理（orphan_terminal_sweep 审计或文件已收敛）');
