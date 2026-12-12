@@ -12,8 +12,8 @@ import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { resolveRuntimePolicy } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件（实时）
-import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Dream 同源）
-const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")"; // 外审收口令 FIX-1B/3：dormant/graph/history 统一接入（含环/multi-origin/悬空 fail-closed）
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断 SQL（v2 反向传播语义——自包含 WITH）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")"; // 外审收口令 FIX-1B/3：dormant/graph/history 统一接入（含环/multi-origin/悬空 fail-closed）
 
 const PORT = Number(process.argv[2] || 7640);
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");

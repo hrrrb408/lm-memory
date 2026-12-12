@@ -26,8 +26,8 @@ const clip = (r) => ({
 
 // 扫描 active 且有嵌入的条目，返回相似度 ≥ threshold 的条目对（按相似度降序）。
 // 只读：SELECT 之外不发任何写语句。跨 kind 也参与比对（重复常跨 fact/episode 发生）。
-import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Viewer 同源）
-const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")";
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断 SQL（v2 反向传播语义——自包含 WITH）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")";
 export function findDuplicatePairs(db, { threshold = 0.88, maxPairs = 100 } = {}) {
   const rows = db
     .prepare(`SELECT id, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL

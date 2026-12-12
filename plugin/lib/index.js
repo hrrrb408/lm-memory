@@ -5,8 +5,10 @@
 // 纪律：任何异常都不得抛出宿主进程；只写 stderr；幂等（同一 session 只采一次）。
 import fs from "node:fs";
 import { boundedIndex } from "../../server/recall-utils.mjs";
-import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "../../server/read-guard.mjs"; // III-B 任务 1：refresh 注入读侧权威（与 Server/Viewer/Dream 同源统一阻断集）
-import { DatabaseSync } from "node:sqlite";
+import { BLOCKED_MEMORY_IDS_SQL } from "../../server/read-guard.mjs"; // III-B 任务 1：refresh 注入读侧权威（v2 反向传播统一阻断集）
+// III-B 任务 1：node:sqlite 容错加载（宿主无该能力时注入过滤降级为放行——不破坏「宿主无 sqlite 降级」契约）
+let DatabaseSync = null;
+try { ({ DatabaseSync } = await import("node:sqlite")); } catch (e) { try { console.error("queue capture unavailable in Host: node:sqlite import failed"); } catch {} }
 import { childEnv } from "../../server/child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
@@ -497,7 +499,7 @@ function blockedInjectionIds(dir) {
     const db = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
     const ids = db.prepare(`SELECT id AS v FROM memories WHERE invalidated = 1
       UNION
-      SELECT id FROM memories WHERE id IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).all().map((r) => Number(r.v));
+      SELECT id FROM memories WHERE id IN (${BLOCKED_MEMORY_IDS_SQL})`).all().map((r) => Number(r.v));
     db.close();
     return new Set(ids);
   } catch (e) {

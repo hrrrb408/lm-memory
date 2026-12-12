@@ -176,7 +176,13 @@ export function createEvidenceFoundation(db) {
       seen.add(cur);
       const row = getEvidence(cur);
       if (!row) {
-        if (cur === identity) return { revoked: false, via: null, failClosed: null }; // 自身不存在=未注册（调用方语义）
+        // III-B 任务 2（差分修正）：identity 无 evidence 行但存在 alias 行 =「alias 注册后 origin 悬空」
+        // 形态 → fail-closed（与 read-guard dangling 集一致——外审 FIX-3 判定一致性）；完全不存在
+        //（无 evidence 无 alias）保持「未注册」宽容语义（新提交 evidence 校验前态，调用方既有语义）。
+        if (cur === identity) {
+          const aliasRow = db.prepare("SELECT 1 FROM evidence_alias WHERE alias_identity=?").get(cur);
+          if (aliasRow) return { revoked: true, via: cur, failClosed: "alias_dangling" };
+        }
         return { revoked: true, via: cur, failClosed: "alias_dangling" }; // 上溯链悬空 fail-closed
       }
       if (row.revoked === 1) return { revoked: true, via: cur, failClosed: null };

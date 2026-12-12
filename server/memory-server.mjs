@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DatabaseSync } from "node:sqlite";
-import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
 // 语义层依赖动态加载：缺失/损坏时降级为纯词法，绝不阻断服务器（fail-open）
 let hfPipeline = null;
 let hfEnv = null;
@@ -90,7 +90,7 @@ const factKey = value => String(value).normalize('NFKC').toLowerCase().replace(/
   .replace(/[\s.。!！?？,，;；:：]+$/u, '');
 function sameFact(kind, content) {
   const key = factKey(content);
-  for (const row of db.prepare(`SELECT id,content FROM memories WHERE status='active' AND kind=? AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).all(kind)) // III-B §五-4：佐证目标同样排除失效记忆（与 dup 精确匹配同 guard）
+  for (const row of db.prepare(`SELECT id,content FROM memories WHERE status='active' AND kind=? AND invalidated = 0 AND id NOT IN (${BLOCKED_MEMORY_IDS_SQL})`).all(kind)) // III-B §五-4：佐证目标同样排除失效记忆（与 dup 精确匹配同 guard）
     if (factKey(row.content) === key) return { id: row.id };
   return undefined;
 }
@@ -1633,7 +1633,7 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // a procedure are two different memories (v0.19.4 复审实锤：跨类型被误判 EXISTS).
     // III-B §五-4（外审收口令）：dup 佐证目标查找排除失效记忆（invalidated 位 + 统一阻断集）——
     // 撤销后同内容提交不得佐证命中已失效记忆（佐证消费路径权威安全）。
-    const dup = db.prepare(`SELECT id FROM memories WHERE status='active' AND kind=? AND content = ? AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).get(kind, c) ?? sameFact(kind, c);
+    const dup = db.prepare(`SELECT id FROM memories WHERE status='active' AND kind=? AND content = ? AND invalidated = 0 AND id NOT IN (${BLOCKED_MEMORY_IDS_SQL})`).get(kind, c) ?? sameFact(kind, c);
     if (dup) {
       const corroborated = recordCorroboration(dup.id, evidence, sessionId, revision);
       if (dedupeKey) markDedupe(dedupeKey, jobFence); // COMMIT 路径：标记与 corroboration 同原子区（B-B 值=jobKey）
@@ -2026,7 +2026,7 @@ function isReadBlocked(memoryId) {
   // III-B FIX-3（外审最小收口令）：统一权威阻断集（read-guard.mjs 单一事实源——Server/Viewer/Dream 同 SQL）。
   // 撤销/悬空/环/multi-origin/自环一律阻断——异常 alias 环夹具下 effectiveRevoked=revoked(true, alias_cycle)
   // 而 isReadBlocked 旧实现返回 false 的不一致形态闭合（外审真实 SQLite 实验实锤）。
-  const hit = db.prepare(`SELECT 1 FROM (SELECT ? AS mid) t WHERE t.mid IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).get(memoryId);
+  const hit = db.prepare(`SELECT 1 FROM (SELECT ? AS mid) t WHERE t.mid IN (${BLOCKED_MEMORY_IDS_SQL})`).get(memoryId);
   if (hit) return true;
   // foundation 单一判定源复核（deps 逐 identity——含通向环的链等 fail-closed 各形态；零 deps 记忆零开销）
   const depIds = db.prepare("SELECT evidence_identity FROM memory_evidence_deps WHERE memory_id=?").all(memoryId);
@@ -2456,7 +2456,7 @@ server.registerTool("memory_list", {
 }, async ({ kind, limit }) => {
   ensureViewsFresh(); // III-B FIX-1A：读入口新鲜度校验（Viewer Profile 实时分类经此入口）
   const rows = db.prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='active'
-    AND invalidated = 0 AND id NOT IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL}) ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`) // III-B FIX-3：与 Server/Viewer/Dream 统一阻断集（read-guard.mjs 单一事实源）
+    AND invalidated = 0 AND id NOT IN (${BLOCKED_MEMORY_IDS_SQL}) ${kind ? "AND kind=?" : ""} ORDER BY updated_at DESC LIMIT ?`) // III-B FIX-3：与 Server/Viewer/Dream 统一阻断集（read-guard.mjs 单一事实源）
     .all(...(kind ? [kind, limit] : [limit]));
   return ok(rows.length ? JSON.stringify(rows, null, 1) : "[]");
 });

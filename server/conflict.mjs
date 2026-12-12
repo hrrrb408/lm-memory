@@ -9,8 +9,8 @@
 //   调用方负责 audit/announce 与人工复核后的 memory_correct。
 // 嵌入约定：与 dream.mjs 相同——写侧已 normalize，cos 即点积；只用 emb 列（中文语义层）。
 
-import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B FIX-3：统一读侧权威阻断 SQL（与 Server/Viewer/Dream 同源）
-const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + REACH_CTE + " " + BLOCKED_MEMORY_IDS_SQL + ")";
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断 SQL（v2 反向传播语义——自包含 WITH）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")";
 
 const blobToF32 = (b) => {
   if (!b) return null;
