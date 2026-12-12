@@ -665,6 +665,24 @@ http.createServer(async (req, res) => {
       }
     }
     if (!["127.0.0.1", "localhost", "[::1]", ""].includes(hostName)) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden host"); }
+    // SEC-FIX-1 微调：OPTIONS 预检——X-Viewer-Host 为自定义头，标准 CORS 的跨端口请求会先发预检。
+    // 严格限定：仅宿主第一方（dsh-app://app）+ 本机 Host 的 OPTIONS 获得预检响应（204 空体——
+    // 不返回任何记忆内容），Allow-Headers 严格枚举；实际 GET/POST 的会话/宿主凭证校验不受影响
+    // （预检只回答「允许哪些头」，凭证校验在后续真实请求上照常执行）。其余 Origin 的 OPTIONS 403。
+    if (req.method === "OPTIONS") {
+      if (TRUSTED_APP) {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": origin,
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "x-viewer-host, content-type",
+          "Access-Control-Max-Age": "600",
+          "Cache-Control": "no-store",
+        });
+        return res.end();
+      }
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      return res.end("forbidden origin");
+    }
     // ===== S2（SEC-PATCH-01）：会话凭证层——补「无 Origin 头的本机进程直连」缺口 =====
     // v0.16-0.17.3 的 Origin/Host 校验只约束浏览器行为（跨站/跨域/rebinding）；无 Origin 头的请求
     // （curl/脚本直连）不受 Origin 层约束。会话凭证 = 启动时 crypto 随机生成（不可猜测），
@@ -860,12 +878,16 @@ http.createServer(async (req, res) => {
   // PORT=0 时由 OS 分配实际端口（外审 P2-2：测试用动态端口，不再先占再放）
   const actual = this.address().port;
   console.log(`lm-memory viewer → http://127.0.0.1:${actual}  (dir: ${MEM_DIR})`);
-  // S2：会话凭证文件（写后 chmod 0600——SEC-FIX-1：已有 0644 文件重写不会自动收权，显式 chmod 保证）。
+  // S2：会话凭证文件——0600 临时文件安全创建后原子替换（SEC-FIX-1 微调：先 write 后 chmod 存在
+  // 「新凭证+0644」的写入窗口；tmp 创建即 0600 + rename 原子替换（rename 保留 tmp 的 0600 并覆盖
+  // 旧 inode），首次与已有文件均不在宽松权限状态下暴露新凭证）。
   // SEC-FIX-1 生命周期如实：?s= 引导凭证在 viewer 实例生命周期内可重复建立会话（非一次性）；
   // 会话 cookie Max-Age 12h 过期后需经面板链接重新引导。
   try {
     fs.mkdirSync(MEM_DIR, { recursive: true });
-    fs.writeFileSync(SESSION_FILE, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, hostToken: VIEWER_HOST_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }));
-    fs.chmodSync(SESSION_FILE, 0o600);
+    const tmp = `${SESSION_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, hostToken: VIEWER_HOST_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }), { mode: 0o600 });
+    fs.renameSync(tmp, SESSION_FILE);
+    fs.chmodSync(SESSION_FILE, 0o600); // 双保险：极端平台 rename 权限语义差异时兜底
   } catch (e) { console.error(`[viewer] session file write failed: ${e.message}（面板链接将无法携带会话凭证）`); }
 });

@@ -125,3 +125,44 @@ test('S2-无凭证/错凭证/写操作全拒；version 不回显；宿主第一�
   const html = await shell.text();
   assert.ok(html.includes('重新打开管理页'), '401 引导文案在壳内');
 });
+
+// ===== SEC-FIX-1 微调：OPTIONS 预检（X-Viewer-Host 自定义头触发标准 CORS 预检）=====
+test('S2-OPTIONS 预检：合法宿主预检严格限定（204 空体+枚举头），非法 Origin 403，预检不绕过凭证校验', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'secv-opt-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const { base, session } = await startViewer(t, { memoryDir: dir });
+  // 合法宿主预检（dsh-app://app + 请求 x-viewer-host）→ 204 空体 + 严格枚举 Allow-Headers
+  const pre = await new Promise((resolve) => {
+    import('node:http').then(({ request }) => {
+      const u = new URL(base + '/api/memories');
+      const r = request({ hostname: u.hostname, port: u.port, path: u.pathname, method: 'OPTIONS',
+        headers: { origin: 'dsh-app://app', 'access-control-request-method': 'GET', 'access-control-request-headers': 'x-viewer-host' } },
+        (res) => { let b = ''; res.on('data', (c) => b += c); res.on('end', () => resolve({ status: res.statusCode, body: b, headers: res.headers })); });
+      r.on('error', (e) => resolve({ status: 0, body: e.message, headers: {} }));
+      r.end();
+    });
+  });
+  assert.equal(pre.status, 204, '合法宿主预检 204');
+  assert.equal(pre.body, '', '预检空体（不返回任何记忆内容）');
+  const allowHeaders = String(pre.headers['access-control-allow-headers'] ?? '').toLowerCase();
+  assert.ok(allowHeaders.includes('x-viewer-host'), `Allow-Headers 放行 x-viewer-host（实际 ${allowHeaders}）`);
+  assert.equal(pre.headers['access-control-allow-origin'], 'dsh-app://app', 'ACAO 严格限定宿主 Origin');
+  // 非法 Origin 的 OPTIONS → 403（不给出预检放行信号）
+  const evilPre = await new Promise((resolve) => {
+    import('node:http').then(({ request }) => {
+      const u = new URL(base + '/api/memories');
+      const r = request({ hostname: u.hostname, port: u.port, path: u.pathname, method: 'OPTIONS',
+        headers: { origin: 'http://evil.example.com' } },
+        (res) => { res.resume(); resolve({ status: res.statusCode }); });
+      r.on('error', () => resolve({ status: 0 }));
+      r.end();
+    });
+  });
+  assert.equal(evilPre.status, 403, '非法 Origin 预检被拒');
+  // 预检不绕过实际凭证校验：预检通过后，实际 GET 无凭证仍 401
+  const afterPre = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app' } });
+  assert.equal(afterPre.status, 401, '预检后实际 GET 无凭证仍 401（不绕过）');
+  // 完整链路：预检 + 合法双要素实际请求 → 200
+  const full = await fetch(base + '/api/memories?q=x', { headers: { origin: 'dsh-app://app', 'x-viewer-host': session.hostToken } });
+  assert.equal(full.status, 200, '预检 + 双要素实际请求通过（真实宿主使用流程）');
+}, { timeout: 60_000 });
