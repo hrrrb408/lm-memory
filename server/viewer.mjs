@@ -835,8 +835,11 @@ http.createServer(async (req, res) => {
         const dbw = rw();
         if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
         const row = dbw.prepare("SELECT content FROM memories WHERE id=?").get(Number(body.id));
+        if (!row) return json({ ok: false, msg: "id 不存在" }, 404); // MC-4（操作权威核查）：不存在 id 的授权请求 404 拒绝——不抛未处理异常
         const h = crypto.createHash("sha256").update(String(row.content).normalize("NFKC").replace(/\s+/g, " ").trim()).digest("hex"); // 对齐 server contentHash 规范化
         dbw.prepare("INSERT INTO relearn_grants (hash, granted_at, granted_via) VALUES (?, ?, 'viewer-user') ON CONFLICT(hash) DO UPDATE SET granted_at=excluded.granted_at, consumed_at=NULL").run(h, new Date().toISOString());
+        dbw.close();
+        auditViewer("relearn_grant_issued", { hashPrefix: String(h).slice(0, 8), via: "viewer-user" }); // MC-4：管理操作审计在场性（授权发放可审计）
         return json({ ok: true, msg: "已授权重新学习（一次性，下次提交生效）" });
       }
       if (u.pathname === "/api/lifecycle") {
