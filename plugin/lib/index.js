@@ -5,6 +5,8 @@
 // 纪律：任何异常都不得抛出宿主进程；只写 stderr；幂等（同一 session 只采一次）。
 import fs from "node:fs";
 import { boundedIndex } from "../../server/recall-utils.mjs";
+import { REACH_CTE, BLOCKED_MEMORY_IDS_SQL } from "../../server/read-guard.mjs"; // III-B 任务 1：refresh 注入读侧权威（与 Server/Viewer/Dream 同源统一阻断集）
+import { DatabaseSync } from "node:sqlite";
 import { childEnv } from "../../server/child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
@@ -488,6 +490,22 @@ function buildDeltaText(changes) {
   return boundedIndex(out, 8192, 40);
 }
 
+// III-B 任务 1：refresh 注入读侧权威——返回当前失效记忆 id 集合（invalidated 位 + 统一阻断 SQL）。
+// DB 不存在（全新安装无记忆）→ 空 Set（无失效=全部放行）；其他读取异常 → 空 Set + 留痕（不抛宿主）。
+function blockedInjectionIds(dir) {
+  try {
+    const db = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const ids = db.prepare(`SELECT id AS v FROM memories WHERE invalidated = 1
+      UNION
+      SELECT id FROM memories WHERE id IN (${REACH_CTE} ${BLOCKED_MEMORY_IDS_SQL})`).all().map((r) => Number(r.v));
+    db.close();
+    return new Set(ids);
+  } catch (e) {
+    if (!/ENOENT|unable to open/.test(String(e.message))) { try { console.error(`[lm-capture] refresh auth check failed: ${e.message}`); } catch {} }
+    return new Set();
+  }
+}
+
 function refreshHook(config, directory = () => MEM_DIR, offsets = refreshOffsets, seenIds = seenEventIds) {
   return async (payload, next) => {
     const decision = await next();
@@ -513,7 +531,13 @@ function refreshHook(config, directory = () => MEM_DIR, offsets = refreshOffsets
       for (const c of changes) {
         if (!c.eid || !seen.has(c.eid)) { fresh.push(c); if (c.eid) seen.add(c.eid); }
       }
-      const text = fresh.length ? buildDeltaText(fresh) : null;
+      // III-B 任务 1：refresh 注入读侧权威——失效记忆的携带内容事件（correct/wake）不得注入。
+      // 直查 memory.db 只读连接（插件与库同机同用户；复用 Server 统一阻断 SQL——环/多 origin/悬空/撤销 fail-closed）。
+      const blocked = blockedInjectionIds(dir);
+      const safe = blocked.size
+        ? fresh.filter((c) => c.content == null || !(blocked.has(Number(c.old_id)) || blocked.has(Number(c.new_id ?? c.id))))
+        : fresh;
+      const text = safe.length ? buildDeltaText(safe) : null;
       if (!text) return decision;
       log(`refresh push to session ${String(sid).slice(0, 8)}…: ${changes.length} changes`);
       return {
