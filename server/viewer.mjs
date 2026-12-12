@@ -842,6 +842,45 @@ http.createServer(async (req, res) => {
         auditViewer("relearn_grant_issued", { hashPrefix: String(h).slice(0, 8), via: "viewer-user" }); // MC-4：管理操作审计在场性（授权发放可审计）
         return json({ ok: true, msg: "已授权重新学习（一次性，下次提交生效）" });
       }
+      // MC-5：限定范围 Purge——用户显式授权的物理擦除（宿主 UI 面专属；MCP 工具面无 purge——不可逆擦除不交 Agent）。
+      // 危险操作双保险：confirm:true 强制 + scope 白名单；session 归属经 tags session: 标记（instr 形态）；
+      // 派生索引随行同事务清理（FTS/passage/edges/deps/provenance）——evidence 权威行保留（撤销语义独立），
+      // suppression 保留（purge 后同内容重写仍拒——隐私防复活不因擦除失效）。
+      if (u.pathname === "/api/purge") {
+        if (body.confirm !== true) return json({ ok: false, msg: "危险操作：缺少 confirm:true 确认" }, 400);
+        const dbw = rw();
+        if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
+        try {
+          dbw.exec("BEGIN IMMEDIATE");
+          let ids = [];
+          if (body.scope === "session") {
+            const sid = String(body.sessionId ?? "");
+            if (!sid || /[,'"\\]/.test(sid)) { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "非法 sessionId" }, 400); }
+            ids = dbw.prepare("SELECT id FROM memories WHERE instr(','||tags||',', ',session:'||?||',')>0").all(sid).map((r) => r.id);
+          } else if (body.scope === "memory") {
+            const mid = Number(body.id);
+            if (!Number.isSafeInteger(mid) || mid <= 0) { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "非法 id" }, 400); }
+            ids = [mid];
+          } else { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "scope 必须是 session / memory" }, 400); }
+          let purged = 0;
+          for (const mid of ids) {
+            const row = dbw.prepare("SELECT content, tags FROM memories WHERE id=?").get(mid);
+            if (!row) continue;
+            // FTS 索引行由 mem_ad（AFTER DELETE）触发器自动删除——不发手动 'delete' 命令
+            //（双重删除会对不存在的索引行再次 delete → fts5 corrupt——MC-5 测试实锤）
+            dbw.prepare("DELETE FROM memories WHERE id=?").run(mid);
+            try { dbw.prepare("DELETE FROM passage_vectors WHERE memory_id=?").run(mid); } catch {}
+            try { dbw.prepare("DELETE FROM edges WHERE src=? OR dst=?").run(mid, mid); } catch {}
+            try { dbw.prepare("DELETE FROM memory_evidence_deps WHERE memory_id=?").run(mid); } catch {}
+            try { dbw.prepare("DELETE FROM provenance WHERE memory_id=?").run(mid); } catch {}
+            purged++;
+          }
+          dbw.exec("COMMIT");
+          dbw.close();
+          auditViewer("purge_executed", { scope: body.scope, purged, sessionId: body.sessionId ?? null });
+          return json({ ok: true, msg: `已物理擦除 ${purged} 条（防复活约束保留）` });
+        } catch (e) { try { dbw.exec("ROLLBACK"); dbw.close(); } catch {} return json({ ok: false, msg: `purge 失败: ${String(e.message).slice(0, 60)}` }, 500); }
+      }
       if (u.pathname === "/api/lifecycle") {
         // M0-B B-A（B8/D-17）：同上——pin/wake/unpin 全部经 expected_version 乐观并发（server 侧 IB-1 事务内 CAS）
         const ev = Number(body.expected_version);
