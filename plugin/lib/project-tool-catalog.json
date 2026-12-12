@@ -12,6 +12,7 @@
           "description": "记忆内容，一句原子主张，含必要前提"
         },
         "kind": {
+          "default": "fact",
           "type": "string",
           "enum": [
             "preference",
@@ -19,29 +20,27 @@
             "episode",
             "procedure",
             "todo"
-          ],
-          "default": "fact"
+          ]
         },
         "tags": {
-          "type": "string",
-          "maxLength": 200,
           "default": "",
-          "description": "逗号分隔标签，可选"
+          "description": "逗号分隔标签，可选",
+          "type": "string",
+          "maxLength": 200
         },
         "event_date": {
+          "description": "事件发生/观察日（YYYY-MM-DD）；缺省=今天。date 字段是稳定观察锚，不自动等于来源认证的事件日",
           "type": "string",
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "description": "事件发生/观察日（YYYY-MM-DD）；缺省=今天。date 字段是稳定观察锚，不自动等于来源认证的事件日"
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
         },
         "valid_from": {
-          "type": "string",
-          "description": "已确认事实开始生效的日期；不同于观察日期，不从对话推断。"
+          "description": "已确认事实开始生效的日期；不同于观察日期，不从对话推断。",
+          "type": "string"
         }
       },
       "required": [
         "content"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -52,6 +51,8 @@
       "type": "object",
       "properties": {
         "items": {
+          "minItems": 1,
+          "maxItems": 50,
           "type": "array",
           "items": {
             "type": "object",
@@ -62,6 +63,7 @@
                 "maxLength": 2000
               },
               "kind": {
+                "default": "fact",
                 "type": "string",
                 "enum": [
                   "preference",
@@ -69,13 +71,12 @@
                   "episode",
                   "procedure",
                   "todo"
-                ],
-                "default": "fact"
+                ]
               },
               "tags": {
+                "default": "",
                 "type": "string",
-                "maxLength": 200,
-                "default": ""
+                "maxLength": 200
               },
               "event_date": {
                 "type": "string",
@@ -84,42 +85,39 @@
             },
             "required": [
               "content"
-            ],
-            "additionalProperties": false
-          },
-          "minItems": 1,
-          "maxItems": 50
+            ]
+          }
         }
       },
       "required": [
         "items"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
   {
     "name": "memory_recall",
-    "description": "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。",
+    "description": "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用，受 allowRemote 授权门约束）、累计使用计数并追加审计日志。",
     "inputSchema": {
       "type": "object",
       "properties": {
         "query": {
+          "description": "自然语言查询或 #id；与 id 二选一",
           "type": "string",
           "minLength": 1,
-          "maxLength": 500,
-          "description": "自然语言查询或 #id；与 id 二选一"
+          "maxLength": 500
         },
         "id": {
+          "description": "精确读取索引指针全文；与 query 二选一",
           "type": "integer",
           "exclusiveMinimum": 0,
-          "description": "精确读取索引指针全文；与 query 二选一"
+          "maximum": 9007199254740991
         },
         "limit": {
+          "default": 5,
           "type": "integer",
           "minimum": 1,
-          "maximum": 20,
-          "default": 5
+          "maximum": 20
         },
         "kind": {
           "type": "string",
@@ -132,33 +130,32 @@
           ]
         },
         "scope": {
+          "default": "active",
+          "description": "休眠记忆必须显式选择 dormant/all；不唤醒、不延寿",
           "type": "string",
           "enum": [
             "active",
             "dormant",
             "all"
-          ],
-          "default": "active",
-          "description": "休眠记忆必须显式选择 dormant/all；不唤醒、不延寿"
+          ]
         },
         "max_bytes": {
+          "default": 16384,
+          "description": "搜索结果 JSON 字节预算；超额返回 hits/related/budget 对象，id 精确读取不受限",
           "type": "integer",
           "minimum": 512,
-          "maximum": 65536,
-          "default": 16384,
-          "description": "搜索结果 JSON 字节预算；超额返回 hits/related/budget 对象，id 精确读取不受限"
+          "maximum": 65536
         },
         "expand": {
-          "type": "boolean",
           "default": false,
-          "description": "图谱扩展：附带命中条目的一跳关联记忆（co_tag/similar/ref 边），实体中心问题用"
+          "description": "图谱扩展：附带命中条目的一跳关联记忆（co_tag/similar/ref 边），实体中心问题用",
+          "type": "boolean"
         },
         "as_of": {
-          "type": "string",
-          "description": "仅配合当前版本 ID，按显式有效区间读取该事实版本；不推断。"
+          "description": "仅配合当前版本 ID，按显式有效区间读取该事实版本；不推断。",
+          "type": "string"
         }
       },
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -170,7 +167,8 @@
       "properties": {
         "id": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "useful": {
           "type": "boolean"
@@ -180,7 +178,6 @@
         "id",
         "useful"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -192,13 +189,13 @@
       "properties": {
         "id": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
         "id"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -210,11 +207,13 @@
       "properties": {
         "id": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "expected_version": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "content": {
           "type": "string",
@@ -222,13 +221,13 @@
           "maxLength": 2000
         },
         "reason": {
+          "default": "",
           "type": "string",
-          "maxLength": 500,
-          "default": ""
+          "maxLength": 500
         },
         "effective_from": {
-          "type": "string",
-          "description": "事实变更生效日；省略表示纠正原说法，不保留错误版本的有效区间。"
+          "description": "事实变更生效日；省略表示纠正原说法，不保留错误版本的有效区间。",
+          "type": "string"
         }
       },
       "required": [
@@ -236,7 +235,6 @@
         "expected_version",
         "content"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -248,28 +246,79 @@
       "properties": {
         "id": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "reason": {
+          "default": "",
           "type": "string",
-          "maxLength": 500,
-          "default": ""
+          "maxLength": 500
         },
         "hard": {
-          "type": "boolean",
           "default": false,
-          "description": "物理删除该行（含已休眠/已接棒的行），用于隐私擦除；默认 false 为可逆逻辑删除"
+          "description": "物理删除该行（含已休眠/已接棒的行），用于隐私擦除；默认 false 为可逆逻辑删除",
+          "type": "boolean"
         },
         "expected_version": {
+          "description": "乐观并发：提供时与当前 version 不符则拒绝（0.19.5）",
           "type": "integer",
           "exclusiveMinimum": 0,
-          "description": "乐观并发：提供时与当前 version 不符则拒绝（0.19.5）"
+          "maximum": 9007199254740991
         }
       },
       "required": [
         "id"
       ],
-      "additionalProperties": false,
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "memory_resolve_conflict",
+    "description": "双记录冲突裁决事务（M0-B R-4）：双方版本在同一事务校验，任何一方失配整体回滚。adopt=旧条转 deleted 并写结构化裁决记录；keep/unrelated 仅记录不改记忆。裁决事实入 conflict_resolutions 表与 outbox（同事务）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "oldId": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "newId": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "adopt",
+            "keep",
+            "unrelated"
+          ]
+        },
+        "oldExpectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "newExpectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "default": "",
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "oldId",
+        "newId",
+        "verdict",
+        "oldExpectedVersion",
+        "newExpectedVersion"
+      ],
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -290,13 +339,12 @@
           ]
         },
         "limit": {
+          "default": 20,
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000,
-          "default": 20
+          "maximum": 1000
         }
       },
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
@@ -308,7 +356,8 @@
       "properties": {
         "id": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "action": {
           "type": "string",
@@ -319,27 +368,27 @@
           ]
         },
         "reason": {
+          "default": "",
           "type": "string",
-          "maxLength": 500,
-          "default": ""
+          "maxLength": 500
         },
         "expected_version": {
-          "type": "integer",
           "description": "乐观并发：提供时与当前 version 不符则拒绝（M0-B IB-1）",
-          "exclusiveMinimum": 0
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
         "id",
         "action"
       ],
-      "additionalProperties": false,
       "$schema": "http://json-schema.org/draft-07/schema#"
     }
   },
   {
     "name": "memory_sleep",
-    "description": "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。",
+    "description": "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。存在冲突候选时会在后台触发远程模型复核（外呼，受 LM_REMOTE_DISABLED 与凭证在场约束）。",
     "inputSchema": {
       "type": "object",
       "properties": {},

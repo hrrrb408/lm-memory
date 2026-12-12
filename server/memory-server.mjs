@@ -1975,6 +1975,7 @@ const server = new McpServer(
 const ok = (text) => ({ content: [{ type: "text", text }] });
 
 server.registerTool("memory_remember", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明（recall 非纯只读；sleep 条件远程复核 openWorld）
   title: "记住",
   description: "写入一条持久记忆。kind: preference(偏好)/fact(事实)/procedure(经验)/episode(事件)。",
   inputSchema: {
@@ -2003,6 +2004,7 @@ server.registerTool("memory_remember", {
 });
 
 server.registerTool("memory_batch_remember", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title:"批量写入",description:"最多50条；逐条使用相同写入防线与事务，逐条返回结果；批次不是全有或全无，索引/图谱批末刷新一次。",
   inputSchema:{items:z.array(z.object({content:z.string().min(3).max(2000),kind:z.enum(KINDS).default("fact"),tags:z.string().max(200).default(""),event_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()})).min(1).max(50)},
 },async({items})=>{
@@ -2037,8 +2039,9 @@ function isReadBlocked(memoryId) {
 }
 
 server.registerTool("memory_recall", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "回忆",
-  description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。",
+  description: "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用，受 allowRemote 授权门约束）、累计使用计数并追加审计日志。",
   inputSchema: {
     query: z.string().min(1).max(500).optional().describe("自然语言查询或 #id；与 id 二选一"),
     id: z.number().int().positive().optional().describe("精确读取索引指针全文；与 query 二选一"),
@@ -2247,6 +2250,7 @@ server.registerTool("memory_recall", {
 });
 
 server.registerTool("memory_feedback", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "记忆使用反馈", description: "仅在记忆被实际使用且有帮助时续租；返回/曝光不再续租。错误或无关不续租。",
   inputSchema: {id:z.number().int().positive(), useful:z.boolean()},
 }, async ({id,useful}) => {
@@ -2259,6 +2263,7 @@ server.registerTool("memory_feedback", {
 });
 
 server.registerTool("memory_source", {
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "来源回查", description: "读取 active/dormant 记忆的提炼输入窗口（已脱敏，长消息可能有中段省略），用于核验摘要。来源存在不代表主张已被验证。",
   inputSchema: { id: z.number().int().positive() },
 }, async ({id}) => {
@@ -2273,6 +2278,7 @@ server.registerTool("memory_source", {
 });
 
 server.registerTool("memory_correct", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "修正",
   description: "修正一条记忆：生成新版本并取代旧版。必须带当前 expected_version（乐观并发）。",
   inputSchema: {
@@ -2358,6 +2364,7 @@ server.registerTool("memory_correct", {
 });
 
 server.registerTool("memory_forget", {
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "忘记",
   description: "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。与 Evidence 撤销权威的衔接（外审收口令 §五-1）：本工具只删除指定记忆行并做 MC-1A 任务级来源撤销登记（该记忆自身提炼任务的账本终态），不会把遗忘扩大为撤销该记忆全部共同输入的 Evidence——Evidence 级撤销属内部机制（无外部 MCP 工具），由证据 foundation 统一治理。",
   inputSchema: { id: z.number().int().positive(), reason: z.string().max(500).default(""), hard: z.boolean().default(false).describe("物理删除该行（含已休眠/已接棒的行），用于隐私擦除；默认 false 为可逆逻辑删除"),
@@ -2425,6 +2432,7 @@ server.registerTool("memory_forget", {
 });
 
 server.registerTool("memory_resolve_conflict", {
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "冲突裁决",
   description: "双记录冲突裁决事务（M0-B R-4）：双方版本在同一事务校验，任何一方失配整体回滚。adopt=旧条转 deleted 并写结构化裁决记录；keep/unrelated 仅记录不改记忆。裁决事实入 conflict_resolutions 表与 outbox（同事务）。",
   inputSchema: {
@@ -2450,6 +2458,7 @@ server.registerTool("memory_resolve_conflict", {
 });
 
 server.registerTool("memory_list", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "列出",
   description: "按种类列出最近的有效记忆。",
   inputSchema: { kind: z.enum(KINDS).optional(), limit: z.number().int().min(1).max(1000).default(20) },
@@ -2523,6 +2532,7 @@ function resolveConflictTx({ oldId, newId, verdict, oldExpectedVersion, newExpec
 }
 
 server.registerTool("memory_pin", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "生命周期",
   description: "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。expected_version 提供即校验（乐观并发）。",
   inputSchema: {
@@ -2588,8 +2598,9 @@ server.registerTool("memory_pin", {
 });
 
 server.registerTool("memory_sleep", {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }, // SEC-PORT-01：按 2.0 实际处理路径声明
   title: "整理",
-  description: "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。",
+  description: "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。存在冲突候选时会在后台触发远程模型复核（外呼，受 LM_REMOTE_DISABLED 与凭证在场约束）。",
   inputSchema: {},
 }, async () => {
   const r = sleepPassAnnounced();

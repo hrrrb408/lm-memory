@@ -79,8 +79,17 @@ async function spawnViewer(dir, t) {
   child.stdout.on('data', (c) => { buf += String(c); const m = buf.match(/http:\/\/127\.0\.0\.1:(\d+)/); if (m && !base) base = `http://127.0.0.1:${m[1]}`; });
   while (Date.now() < d && !base) await sleep(200);
   assert.ok(base, 'viewer 真实启动（动态端口解析）');
+  // SEC-PORT-01：建立会话（凭证文件 → ?s= → Set-Cookie）——数据端点带会话访问
+  let cookie = '';
+  try {
+    const sess = JSON.parse(fs.readFileSync(path.join(dir, '.viewer-session'), 'utf8'));
+    if (sess?.token && sess.port === Number(base.split(':').pop())) {
+      const boot = await fetch(`${base}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' });
+      cookie = (boot.headers.get('set-cookie') ?? '').split(';')[0];
+    }
+  } catch {}
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  return base;
+  return { base, cookie };
 }
 
 // ===== FIX-1A（红绿灯1）：撤销后不发生新写入及视图重建，正常 Current 入口不提供旧内容 =====
@@ -125,17 +134,17 @@ test('FX-B Viewer dormant 与 Profile 缓存：失效内容立即拒绝，实时
   // 历史画像缓存（撤销前生成形态——缓存生成时刻无法感知后续撤销）
   fdb.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile', ?)").run(JSON.stringify({ summary: 'FX-B 历史画像快照（含失效记忆摘要文本）', generated_at: ts }));
   fdb.close();
-  const base = await spawnViewer(dir, t);
+  const { base, cookie } = await spawnViewer(dir, t);
   // 撤销（直写）
   const fdb2 = new DatabaseSync(path.join(dir, 'memory.db'));
   fdb2.prepare("UPDATE evidence SET revoked=1, revoked_at=? WHERE identity='ev-fxb'").run(new Date().toISOString());
   fdb2.close();
   // dormant 视图：失效休眠记忆不得返回（外审实测旧实现裸 SELECT 返回——红）
-  const dorm = await (await fetch(`${base}/api/dormant`)).json();
+  const dorm = await (await fetch(`${base}/api/dormant`, { headers: cookie ? { Cookie: cookie } : {} })).json();
   const dormIds = (dorm.items ?? []).map((m) => m.id);
   assert.ok(!dormIds.includes(1), 'Viewer dormant 不返回失效休眠记忆（外审红绿灯2 FIX-1B）');
   // Profile：失效事实在场 → 历史缓存无法确认新鲜 → 不提供旧缓存；实时分类保持正常
-  const prof = await (await fetch(`${base}/api/profile`)).json();
+  const prof = await (await fetch(`${base}/api/profile`, { headers: cookie ? { Cookie: cookie } : {} })).json();
   const cached = prof.cached ?? prof?.cachedProfile ?? null;
   assert.ok(!cached || !String(cached.summary ?? '').includes('历史画像快照'), `Profile 缓存在失效事实在场时不提供旧摘要（外审红绿灯2 FIX-1C）——实际 cached=${JSON.stringify(cached).slice(0, 80)}`);
   assert.ok((prof.identity ?? []).some((m) => m.id === 3), 'Profile 实时分类列表保持正常（合法独立记忆在场）');

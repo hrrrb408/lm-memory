@@ -315,7 +315,18 @@ function initializeStartup(ctx, config) {
       fetch: async () => {
         const remote = port ? await probeViewer(port) : null;
         const status = !port ? "disabled" : !remote ? "offline" : matchesViewer(remote, want) ? "ready" : "stale";
-        return Response.json({ port, status }, { headers: { "Cache-Control": "no-store" } });
+        // SEC-PORT-01：会话与宿主凭证随 bridge 下发（bridge 经 DSH owner-only 鉴权）——
+        // 面板链接 ?s= 引导浏览器会话；面板 fetch 以 X-Viewer-Host 携带 hostToken（宿主通道双要素）。
+        // 凭证文件由 viewer 启动写入（chmod 0600）；读取失败 → null（旧版 viewer 无鉴权不受影响）。
+        let session = null, hostToken = null;
+        if (status === "ready" && port) {
+          try {
+            const raw = JSON.parse(fs.readFileSync(path.join(memoryDir, ".viewer-session"), "utf8"));
+            if (raw?.port === port && typeof raw.token === "string") session = raw.token;
+            if (raw?.port === port && typeof raw.hostToken === "string") hostToken = raw.hostToken;
+          } catch {}
+        }
+        return Response.json({ port, status, session, hostToken }, { headers: { "Cache-Control": "no-store" } });
       },
     }));
   } catch (error) { log(`viewer address bridge unavailable: ${error?.message ?? error}`); }

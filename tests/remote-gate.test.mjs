@@ -376,6 +376,7 @@ test('R1e LM_REMOTE_DISABLED=1 全局刹车优先于一切分路径允许（含 
 });
 
 test('R1f Viewer 显式触发≠授权：仅 conflictReview 授权时 POST /api/profile/refresh 仍降级为空画像（行为级）', async (t) => {
+  let sessionCookie = ''; // SEC-PORT-01
   const { saveSettings } = await settings();
   withGlobalRemote(t);
   const dir = temp(t, 'lm-gate-r1f-');
@@ -395,9 +396,20 @@ test('R1f Viewer 显式触发≠授权：仅 conflictReview 授权时 POST /api/
     try { up = (await fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(800) })).ok; } catch { await new Promise((r) => setTimeout(r, 150)); }
   }
   assert.equal(up, true, 'viewer 未按预期启动');
-  const profile = await (await fetch(`http://127.0.0.1:${port}/api/profile/refresh`, { method: 'POST' })).json();
+  // SEC-PORT-01：建立会话（0600 凭证文件 → ?s= → Set-Cookie）
+  sessionCookie = '';
+  {
+    let sess = null;
+    const dSess = Date.now() + 5000;
+    while (Date.now() < dSess && !sess) { try { sess = JSON.parse(fs.readFileSync(path.join(dir, '.viewer-session'), 'utf8')); } catch {} if (!sess) await new Promise((r) => setTimeout(r, 150)); }
+    if (sess?.token) {
+      const boot = await fetch(`http://127.0.0.1:${port}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' });
+      sessionCookie = (boot.headers.get('set-cookie') ?? '').split(';')[0];
+    }
+  }
+  const profile = await (await fetch(`http://127.0.0.1:${port}/api/profile/refresh`, { method: 'POST', headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   assert.equal(profile.summary, '', 'profile 未授权：显式触发也必须降级为空画像（触发≠授权，T1 六条第 6 条）');
-  const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`)).json();
+  const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`, { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   assert.ok(conflicts.total >= 0);
   assert.equal(conflicts.unreviewed, conflicts.total, 'conflictReview 虽授权但无凭据（env 无 key）→ 不复核（凭据与授权双门）');
 });
@@ -1194,7 +1206,7 @@ test('M9 conflictReview 已授权：GET /api/conflicts 零外呼零复核；远�
   const s = saveSettings(dir, { allowRemote: false, remoteAuthorizations: { conflictReview: { enabled: true } } }); // 已授权（零禁远标记参与）
   assert.equal(s.ok, true);
   const viewerPath = path.join(ROOT, 'server', 'viewer.mjs');
-  const port = 21600 + (process.pid % 400);
+  const port = 24600 + (process.pid % 400); // SEC-PORT-01：独立端口段（避开同文件其它 viewer 端口竞态）
   const vch = spawn(process.execPath, [viewerPath, String(port)],
     { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: 'ignore' });
   t.after(() => { try { process.kill(vch.pid, 'SIGTERM'); } catch {} });
@@ -1204,12 +1216,21 @@ test('M9 conflictReview 已授权：GET /api/conflicts 零外呼零复核；远�
     try { up = (await fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(800) })).ok; } catch { await new Promise((r) => setTimeout(r, 150)); }
   }
   assert.equal(up, true, 'viewer 未按预期启动');
-  const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`)).json();
+  let sessionCookie2 = ''; // SEC-PORT-01
+  {
+    let sess = null;
+    const dSess = Date.now() + 5000;
+    while (Date.now() < dSess && !sess) { try { sess = JSON.parse(fs.readFileSync(path.join(dir, '.viewer-session'), 'utf8')); } catch {} if (!sess) await new Promise((r) => setTimeout(r, 150)); }
+    if (sess?.token) {
+      const boot = await fetch(`http://127.0.0.1:${port}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' });
+      sessionCookie2 = (boot.headers.get('set-cookie') ?? '').split(';')[0];
+    }
+  }  const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`, { headers: sessionCookie2 ? { Cookie: sessionCookie2 } : {} })).json();
   assert.ok(conflicts.total >= 1, `候选对未就绪：${JSON.stringify(conflicts)}`);
   assert.equal(conflicts.unreviewed, conflicts.total, '已授权态 GET 仍零复核（全部 verdict 未取）');
   for (const p of conflicts.pairs) assert.equal(p.verdict, null, 'GET 不触发模型复核');
   // 显式 POST 走复核通道：无凭据 → 降级为未复核（凭据与授权双门），但通道被真实走通（审计留痕）
-  const manual = await (await fetch(`http://127.0.0.1:${port}/api/conflicts/review`, { method: 'POST' })).json();
+  const manual = await (await fetch(`http://127.0.0.1:${port}/api/conflicts/review`, { method: 'POST', headers: sessionCookie2 ? { Cookie: sessionCookie2 } : {} })).json();
   assert.equal(manual.total, conflicts.total);
   assert.equal(manual.unreviewed, manual.total, '无凭据时不复核（授权门过、凭据门拦）');
   const log = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');

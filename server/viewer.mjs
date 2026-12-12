@@ -16,7 +16,14 @@ import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断
 const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")"; // 外审收口令 FIX-1B/3：dormant/graph/history 统一接入（含环/multi-origin/悬空 fail-closed）
 
 const PORT = Number(process.argv[2] || 7640);
+// SEC-PORT-01：会话与宿主双凭证（v0.19.9 已验收实现移植——iii-b 会话层同款）
+// sessionToken：管理页会话（?s= 引导 → Set-Cookie HttpOnly/SameSite=Strict）；
+// hostToken：宿主面板通道（Origin=dsh-app://app 形态 + X-Viewer-Host 实际权威双要素——Origin 可伪造不单独免鉴权）。
+import crypto from "node:crypto";
+const VIEWER_SESSION_TOKEN = crypto.randomBytes(32).toString("base64url");
+const VIEWER_HOST_TOKEN = crypto.randomBytes(32).toString("base64url");
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
+const SESSION_FILE = path.join(MEM_DIR, ".viewer-session");
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), "memory-server.mjs");
 const DB_PATH = path.join(MEM_DIR, "memory.db");
 // v0.10：包版本（读包根 package.json），/api/version 端点暴露——插件据此自动升级旧 viewer
@@ -695,12 +702,48 @@ http.createServer(async (req, res) => {
       }
     }
     if (!["127.0.0.1", "localhost", "[::1]", ""].includes(hostName)) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden host"); }
+    // SEC-PORT-01：OPTIONS 预检（X-Viewer-Host 自定义头触发标准 CORS 预检）——严格限定合法宿主，
+    // 204 空体零数据；其余 Origin 403；预检不影响实际请求的会话/宿主凭证校验。
+    if (req.method === "OPTIONS") {
+      if (TRUSTED_APP) {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": origin,
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "x-viewer-host, content-type",
+          "Access-Control-Max-Age": "600",
+          "Cache-Control": "no-store",
+        });
+        return res.end();
+      }
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      return res.end("forbidden origin");
+    }
+    // SEC-PORT-01：会话层——/api/*（除 /api/version 探测）要求会话 cookie 或宿主双要素；
+    // 无 Origin 头的本机进程直连读写缺口闭合（v0.16-0.17.3 Origin/Host 层只约束浏览器行为）。
+    if (u.pathname.startsWith("/api/") && u.pathname !== "/api/version") {
+      const cookieHeader = String(req.headers.cookie || "");
+      const sessionMatch = /(?:^|;\s*)viewer_session=([A-Za-z0-9_-]+)/.exec(cookieHeader);
+      const sessionOk = sessionMatch && sessionMatch[1] === VIEWER_SESSION_TOKEN;
+      const hostOk = TRUSTED_APP && String(req.headers["x-viewer-host"] ?? "") === VIEWER_HOST_TOKEN;
+      if (!sessionOk && !hostOk) {
+        res.removeHeader("Access-Control-Allow-Origin"); // 401 不回显 ACAO（无凭证请求不获得 CORS 放行信号）
+        return json({ error: "unauthorized: 请从 DSH 插件面板重新打开管理页以建立会话。" }, 401); // 凭证不出现在响应
+      }
+    }
     if (req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic")) {
+      // SEC-PORT-01：?s= 引导建立会话（302 到干净 URL——token 不留 URL）；生命周期=viewer 实例（可重复引导，非一次性）
+      const sParam = u.searchParams.get("s");
+      if (sParam !== null) {
+        if (sParam !== VIEWER_SESSION_TOKEN) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden session"); }
+        res.writeHead(302, { "Location": "/", "Set-Cookie": `viewer_session=${VIEWER_SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+        return res.end();
+      }
       const body = u.pathname === "/classic" || !CONSOLE_PAGE ? PAGE : CONSOLE_PAGE;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return res.end(body);
     }
     // v0.10 版本端点：供插件探测旧版 viewer 并自动升级重启（detached 进程 app 重启杀不掉）
+    // SEC-PORT-01 澄清：startupKey=实例指纹（matchesViewer 升级探测必需）非访问凭证，保留回显。
     if (req.method === "GET" && u.pathname === "/api/version") {
       return json({ version: PKG_VERSION, pid: process.pid, startupKey: process.env.LM_VIEWER_STARTUP_KEY ?? null });
     }
@@ -886,6 +929,18 @@ http.createServer(async (req, res) => {
   } catch (e) { json({ error: String(e.message) }, 500); }
 }).listen(PORT, "127.0.0.1", function () {
   // PORT=0 时由 OS 分配实际端口（外审 P2-2：测试用动态端口，不再先占再放）
-  const actual = this.address().port;
+  const actual = this.address().port;;
+  // SEC-PORT-01：启动预热——主动建立与 server 的 MCP 连接（server 建库建表+连接就绪），
+  // 消除「首个数据请求触发冷启动」延迟；会话层拦截无凭证请求，但 server 连接与会话无关。
+  call('memory_list', { limit: 1 }).catch(() => {});
   console.log(`lm-memory viewer → http://127.0.0.1:${actual}  (dir: ${MEM_DIR})`);
+  // SEC-PORT-01：会话凭证文件——0600 临时文件安全创建 + rename 原子替换（消除「新凭证+宽松权限」写入窗口）；
+  // EADDRINUSE 时旧实例凭证保留。生命周期如实：?s= 引导凭证实例内可重复建立会话（非一次性）。
+  try {
+    fs.mkdirSync(MEM_DIR, { recursive: true });
+    const tmp = `${SESSION_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, hostToken: VIEWER_HOST_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }), { mode: 0o600 });
+    fs.renameSync(tmp, SESSION_FILE);
+    fs.chmodSync(SESSION_FILE, 0o600);
+  } catch (e) { console.error(`[viewer] session file write failed: ${e.message}（面板链接将无法携带会话凭证）`); }
 });

@@ -46,7 +46,7 @@ try {
   assert.equal((await fetch(url)).status, 404);
   assert.equal(oldProc.exitCode, null);
   assert.equal(oldProc.signalCode, null);
-  assert.deepEqual(await bridge(), { port, status: "offline" });
+  const b1 = await bridge(); assert.deepEqual({ port: b1.port, status: b1.status }, { port, status: "offline" }); assert.ok(b1.session === null && b1.hostToken === null, "offline 双凭证 null");
   console.log("✓ unverified legacy listener stays alive and hidden from settings");
 
   oldProc.kill("SIGTERM");
@@ -55,7 +55,7 @@ try {
   const fresh = await poll(readVersion, (data) => data.version === version && typeof data.startupKey === "string");
   assert.ok(Number.isInteger(fresh.pid) && fresh.pid > 1);
   observedPids.add(fresh.pid);
-  assert.deepEqual(await bridge(), { port, status: "ready" });
+  const bR = await bridge(); assert.deepEqual({ port: bR.port, status: bR.status }, { port, status: "ready" }); assert.ok(typeof bR.session === "string" && typeof bR.hostToken === "string", "ready 双凭证字符串");
   apply(ctx, settings);
   await sleep(750);
   assert.equal((await readVersion()).pid, fresh.pid);
@@ -77,10 +77,10 @@ try {
     const replaced = await poll(readVersion, (data) => data.pid !== fresh.pid && data.startupKey && data.startupKey !== fresh.startupKey);
     observedPids.delete(fresh.pid);
     observedPids.add(replaced.pid);
-    assert.deepEqual(await bridge(), { port, status: "ready" });
+    const bR2 = await bridge(); assert.deepEqual({ port: bR2.port, status: bR2.status }, { port, status: "ready" }); assert.ok(typeof bR2.session === "string" && typeof bR2.hostToken === "string", "replaced ready 双凭证");
     console.log("✓ changed directory/policy replaces only the exact managed viewer");
   } else {
-    assert.deepEqual(await bridge(), { port, status: "stale" });
+    const bS = await bridge(); assert.deepEqual({ port: bS.port, status: bS.status }, { port, status: "stale" }); assert.ok(bS.session === null && bS.hostToken === null, "stale 双凭证 null");
     assert.equal((await readVersion()).pid, fresh.pid);
     console.log("✓ viewer remains hidden and untouched when lsof/ps cannot confirm ownership");
   }
@@ -114,11 +114,18 @@ try {
   const vch = spawn(process.execPath, [fileURLToPath(new URL("./viewer.mjs", import.meta.url)), String(port)], { env, stdio: "ignore" });
   try {
     await poll(async () => fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(1000) }), (r) => r.ok, 10000);
-    const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`)).json();
+    // SEC-PORT-01：建立会话（凭证文件 → ?s= → Set-Cookie）——后续数据端点带会话访问
+    const sess = (() => { try { return JSON.parse(fs.readFileSync(path.join(dir, '.viewer-session'), 'utf8')); } catch { return null; } })();
+    let cookieHeader = '';
+    if (sess?.token && sess.port === port) {
+      const boot = await fetch(`http://127.0.0.1:${port}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' }).catch(() => null);
+      cookieHeader = (boot?.headers?.get('set-cookie') ?? '').split(';')[0];
+    }
+    const conflicts = await (await fetch(`http://127.0.0.1:${port}/api/conflicts`, { headers: cookieHeader ? { Cookie: cookieHeader } : {} })).json();
     assert.ok(conflicts.total >= 1, JSON.stringify(conflicts));
     assert.equal(conflicts.unreviewed, conflicts.total);
     for (const p of conflicts.pairs) assert.equal(p.verdict, null); // 未授权 → 只回规则候选，无模型复核
-    const profile = await (await fetch(`http://127.0.0.1:${port}/api/profile/refresh`, { method: "POST" })).json();
+    const profile = await (await fetch(`http://127.0.0.1:${port}/api/profile/refresh`, { method: "POST", headers: cookieHeader ? { Cookie: cookieHeader } : {} })).json();
     assert.equal(profile.summary, ""); // 未授权 → 画像降级为空（无外呼）
     console.log("✓ viewer conflicts/profile stay local without explicit remote authorization");
   } finally {

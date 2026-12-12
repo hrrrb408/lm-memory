@@ -17,7 +17,7 @@ test('real stdio backends isolate equal numeric IDs, and never route on absent s
   await Promise.all([mkdir(a), mkdir(b)]);
   const call = async (dir, name, args) => (await pool.call(dir, name, args)).content[0].text;
   const { tools } = await pool.list(a);
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 11); // 2.0：+memory_resolve_conflict（M0-B R-4 冲突裁决 MCP 工具）
   assert.deepEqual(tools.map(({name,description,inputSchema}) => ({name,description,inputSchema})), catalog);
   assert.match(await call(a, 'memory_remember', { kind: 'fact', content: 'Project A anchor ROCK-A98' }), /id=1/);
   assert.match(await call(b, 'memory_remember', { kind: 'fact', content: 'Project B anchor ROCK-B98' }), /id=1/);
