@@ -11,7 +11,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { DatabaseSync } from "node:sqlite";
 import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs";
-import { consumeInvalidations } from "./invalidation-consumer.mjs"; // III-C：pending_invalidations 消费器（异步清理——非即时安全权威） // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
+import { consumeInvalidations } from "./invalidation-consumer.mjs"; // III-C：pending_invalidations 消费器（异步清理——非即时安全权威）
+import { checkAndRepairIndexConsistency } from "./index-consistency.mjs"; // MC-2：派生索引一致性核查与修复 // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
 // 语义层依赖动态加载：缺失/损坏时降级为纯词法，绝不阻断服务器（fail-open）
 let hfPipeline = null;
 let hfEnv = null;
@@ -2626,7 +2627,7 @@ ingestAll(); // 启动即消化采集卡与提炼候选队列（v0.15 统一提�
 try { consumeInvalidations(db, { audit }); } catch (e) { console.error("[memory] startup consume:", e.message); } // III-C：启动消费失效锚（崩溃恢复——上次中断的锚重消费）
 if (EMB_ENABLED) { void getEmbedder().then(() => getEmbedderEn()); void backfillEmbeddings(); } // 启动即预热双模型 + 后台回填（空库时 backfill 无活，预热让首次写入免付冷启动）
 try { const sr = sleepPassAnnounced(); } catch (e) { console.error("[memory] startup sleep pass:", e.message); } // v0.7 启动整理
-setInterval(() => { try { ingestAll(); sleepPassAnnounced(); void backfillEmbeddings(); } catch {} }, 12 * 3600 * 1000).unref(); // 每 12h 巡检：消化队列 + 休眠整理 + 补嵌
+setInterval(() => { try { ingestAll(); sleepPassAnnounced(); void backfillEmbeddings(); const ic = checkAndRepairIndexConsistency(db); if (ic.actions.length) audit("index_consistency_repaired", { actions: ic.actions.slice(0, 5) }); } catch (e) { console.error("[memory] 12h tick:", e.message); } }, 12 * 3600 * 1000).unref(); // 每 12h 巡检：消化队列 + 休眠整理 + 补嵌 + MC-2 索引一致性收敛（审计动作）
 setInterval(() => { try { renewHeartbeats(); sweepTerminalJobs(); ingestAll(); consumeInvalidations(db, { audit }); } catch {} }, 10_000).unref(); // BC-1：10s 节拍 = 心跳续租 + 终态收敛 + 消费检查（任务书 B-C 顺序值）+ III-C 失效锚消费
 void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取 → spawn（v0.16.2：耗尽判定在领取之后）
   const MAX_ATTEMPTS = 5;
