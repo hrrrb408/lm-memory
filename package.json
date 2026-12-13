@@ -25,7 +25,22 @@
     "docs",
     "README.md",
     "SECURITY.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "!server/memory.db",
+    "!server/memory.db-wal",
+    "!server/memory.db-shm",
+    "!server/log.jsonl",
+    "!server/changes.jsonl",
+    "!server/current.md",
+    "!server/.queue-lock.sqlite",
+    "!server/.viewer-session",
+    "!server/*.tgz",
+    "!server/fix*.tmp.mjs",
+    "!server/*-dbg*.mjs",
+    "!server/e2e-*.mjs",
+    "!server/*-e2e.mjs",
+    "!server/console.html",
+    "!server/console.template.html"
   ],
   "engines": {
     "node": ">=22.16",
