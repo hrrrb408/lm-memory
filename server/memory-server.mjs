@@ -64,6 +64,9 @@ console.log = (...a) => console.error("[memory:stdout-redirect]", ...a);
 fs.mkdirSync(MEM_DIR, { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout=5000;");
+try { // M0-E（文件权限）：DB 与 WAL/SHM 收紧为 0600（本地单用户最小权限；幂等——已 0600 则无操作）
+  for (const dbFile of [DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm"]) { try { fs.chmodSync(dbFile, 0o600); } catch {} }
+} catch {}
 db.exec(`
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

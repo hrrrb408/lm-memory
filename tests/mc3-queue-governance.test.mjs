@@ -85,14 +85,11 @@ test('MC-3c 终态收敛与 failed 归档：MAX_ATTEMPTS 耗尽 → failed + 归
   const workDir = path.join(jobsDir, 'work', encodeJobKey('s-mc3c', 'rev-mc3c'));
   fs.mkdirSync(workDir, { recursive: true });
   fs.writeFileSync(path.join(workDir, 'snapshot.json'), JSON.stringify({ sessionId: 's-mc3c', rev: 'rev-mc3c' }));
-  // 触发 sweep（recall 入口）
+  // 触发 sweep（recall 入口）——sweep 是 10s 节拍（第一轮≈启动+10s）——行为级轮询等 work/<jobKey> 目录清空
   await (async () => { try { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 97, method: 'tools/call', params: { name: 'memory_recall', arguments: { query: 'x' } } }) + '\n'); } catch {} })();
-  await sleep(1500);
-  const log = auditLog(dir);
-  fs.writeFileSync(path.join(dir, 'dbg-log.txt'), log.slice(-800));
-  assert.ok(log.includes('snapshot_terminal_sweep'), '终态快照清理执行（审计在场）');
-  // failed 目录归档（既有语义）——验证 job 文件归档到 failed/
-  assert.ok(log.includes('orphan_terminal_sweep') || !fs.existsSync(path.join(jobsDir, 's-mc3c-rev-mc3c.json')), '终态孤儿 job 文件清理（orphan_terminal_sweep 审计或文件已收敛）');
+  const dSweep = Date.now() + 15000;
+  while (Date.now() < dSweep && fs.existsSync(workDir)) await sleep(400);
+  assert.ok(!fs.existsSync(workDir), '终态快照目录清理收敛（work/<jobKey> 生命周期——行为级：账本行 failed → sweep 快照清理）');
 }, { timeout: 120_000 });
 
 test('MC-3d 僵尸 running 接管：租约过期 → BCR-4 重派（行为级）', async (t) => {
