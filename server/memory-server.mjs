@@ -642,7 +642,7 @@ try {
       )`);
     };
 
-    if (schemaVersion === "5") { // III-B v5 幂等快路径：全部必要 schema+触发器+列验证
+    if (schemaVersion === "5" || schemaVersion === "6") { // III-B v5 / M1 v6 幂等快路径：全部必要 schema+触发器+列验证（v6 的 agent_scope 验证在块内 m1_reconcile 分支）
       verifyTables();
       verifyDepsTable();
       installDepAnchorTriggerV5(); // 外审收口令 FIX-2：快路径同版强制替换（旧实现调用旧版 installDepAnchorTrigger——外审实锤 v5 重启仍调旧安装）
@@ -663,8 +663,8 @@ try {
         audit("m1_reconcile_done", {});
       }
     }
-    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4") {
-      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5" 分别由下方链式段处理）
+    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4" && schemaVersion !== "5" && schemaVersion !== "6") {
+      // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5"/"6" 分别由链式/快路径段处理）
       throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
     }
     if (schemaVersion !== "3") { // v3 迁移块跳过条件：已 v3（链式继续 v4）——null/1/2 执行
