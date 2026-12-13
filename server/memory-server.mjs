@@ -1712,7 +1712,7 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     }
 
     if (validFrom) db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(id, validFrom);
-    if (Array.isArray(evidence) && evidence.length) db.prepare("INSERT INTO provenance (memory_id,session_id,revision,evidence) VALUES (?,?,?,?)").run(id, sessionId ?? null, revision ?? null, JSON.stringify(evidence));
+    if (Array.isArray(evidence) && evidence.length) db.prepare("INSERT INTO provenance (memory_id,session_id,revision,evidence,agent_scope) VALUES (?,?,?,?,?)").run(id, sessionId ?? null, revision ?? null, JSON.stringify(evidence), JSON.stringify({ inst: createHash("sha256").update(`${MEM_DIR}|${os.hostname()}`).digest("hex").slice(0, 32), profile: process.env.DSH_PROFILE ?? null })); // M1：写入来源信息性记录（契约 §2 agent_scope——非凭证不作访问控制）
     // P3-G3：记忆与完整权威证据依赖原子持久化（同一 BEGIN IMMEDIATE 事务——不允许记忆有效但来源关系未登记；
     // deps INSERT 失败 → 事务整体 ROLLBACK → 记忆零残留，P3-G5.9）。权威依赖=manifest 全集（P3-G2 复检通过件），
     // 多证据共同贡献=多行（不把 alias 改造成多来源图谱）；候选自报 evidence 仅 provenance 追溯列。
