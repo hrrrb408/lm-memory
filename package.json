@@ -22,7 +22,10 @@
     "server",
     "scripts/migrate-to-personal.mjs",
     "cordis.patch.yml",
-    "docs"
+    "docs",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=22.16",
