@@ -744,7 +744,7 @@ test('P3-FIX-2V v4 重启验证覆盖 protocol 必要字段：v4 快路径含 pr
   const fs2 = await import('node:fs');
   const src = fs2.readFileSync(SERVER, 'utf8');
   // v5 快路径必须验证 protocol 列（外审 §三：重启验证应覆盖新增 protocol 必要字段——III-B v5 重排后断言随链式演进更新）
-  assert.ok(/schemaVersion === "5"[\s\S]{0,400}protocol/.test(src) && /installDepAnchorTrigger\(\)/.test(src), 'v5 快路径验证含 protocol 列断言+触发器安装（源码形态）');
+  assert.ok(/schemaVersion === "5" \|\| schemaVersion === "6"[\s\S]{0,400}protocol/.test(src) && /installDepAnchorTriggerV5\(\)/.test(src), 'v5/v6 快路径验证含 protocol 列断言+触发器安装（源码形态——M1 v6 并入快路径）');
   // 行为验证：v5 库正常重启通过（迁移段行为已在 iip1-migration 覆盖——此处验证 v5 快路径不因新断言误伤）
   const dir = temp(t, 'iip3-fix2v-');
   const child = await spawnServer(dir);
