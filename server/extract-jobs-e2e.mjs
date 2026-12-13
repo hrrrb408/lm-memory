@@ -205,7 +205,8 @@ t("current.md 只读时 DB 提交仍成功", r5a.startsWith("OK"), r5a.slice(0, 
 fs.chmodSync(currentMd, 0o644);
 const r5b = await call("memory_remember", { content: "EJ_HEAL 自愈测试条目", kind: "fact" });
 t("重试返回 EXISTS 并触发补修", r5b.startsWith("EXISTS"), r5b.slice(0, 40));
-t("current.md 已补齐该条目（EXISTS 自愈）", fs.readFileSync(currentMd, "utf8").includes("EJ_HEAL"));
+const curMd = fs.readFileSync(currentMd, "utf8");
+t("current.md EXISTS 自愈补齐（FIX-B 导航形态——#id 指针在场 原文不在）", /#\d+/.test(curMd) && !curMd.includes("EJ_HEAL"));
 
 // —— 场景 6：dispatch 文件名带 rev（竞态消除，静态断言）——
 const pluginSrc = fs.readFileSync(fileURLToPath(new URL("../plugin/lib/index.js", import.meta.url)), "utf8");
