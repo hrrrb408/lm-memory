@@ -1400,12 +1400,13 @@ function rebuildEdgesSafe() {
 // v0.11 索引形态（Anthropic《The components of agent memory》依据：注入层必须小，
 // 加载不等于遵循；Claude Code 基线为 200行/25KB 索引）。置顶条目全文，
 // 其余每条一行指针，内容细节靠 memory_recall 检索。
-const IDX_SNIPPET = 32; // 一行指针的内容截断长度（字符）
+// const IDX_SNIPPET = 32; // FIX-B（RC 冻结令）：idxLine 不再截取 content——常量停用
 const dateOf = (r) => String(r.event_date || r.updated_at || "").slice(0, 10); // v0.15：date=事件锚，非管理时间
 function idxLine(r) {
-  const body = String(r.content ?? "").replace(/\s+/g, " ").trim();
-  const short = body.length <= IDX_SNIPPET ? body : body.slice(0, IDX_SNIPPET) + "…";
-  return `- #${r.id} [${dateOf(r)}] ${short}`;
+  // FIX-B（RC 最终冻结令）：idxLine 只输出非正文指针（id+日期+kind）——不含 content 截取。
+  // 记忆原文不进导航文件（静态文件未经实时权威保护）。实际内容由 memory_recall id 按需读取。
+  const kindLabel = KIND_LABELS[r.kind] ?? r.kind;
+  return `- #${r.id} [${dateOf(r)}] (${kindLabel})`;
 }
 function regenerateCurrentMd() { return withFileLock(CURRENT_MD, regenerateCurrentMdLocked); }
 const VIEW_FRESHNESS_KEY = 'view_freshness_fp';
