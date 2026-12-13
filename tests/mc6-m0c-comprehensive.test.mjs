@@ -64,16 +64,15 @@ test('MC-6 全链综合验收：提交→遗忘→拒→授权→放行→purge�
   const r3 = await call('memory_remember', { content: CONTENT, kind: 'fact' });
   const id3 = Number((r3.match(/id=(\d+)/) ?? [])[1]);
   assert.ok(id3 > 0, `⑤ 授权后放行（新 id=${id3}）`);
-  // ⑥ session purge（MC-5——新记忆 tags 无 session 标记（agent 手工）——purge 单条 scope=memory 验证物理擦除）
-  const purge = await (await fetch(`${base}/api/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ scope: 'memory', id: id3, confirm: true }) })).json();
-  assert.equal(purge.ok, true, `⑥ purge 物理擦除（${JSON.stringify(purge).slice(0, 50)}）`);
+  // G2 安全降级（RC-CLOSE）：purge 入口停用 → 步骤⑥⑦验证 501 拒绝（安全降级行为——入口不开）
+  const purgeRes = await fetch(`${base}/api/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ scope: 'memory', id: id3, confirm: true }) });
+  assert.equal(purgeRes.status, 501, `⑥ purge 入口停用 501（安全降级——实际 ${purgeRes.status}）`);
   const db = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  assert.equal(db.prepare('SELECT count(*) n FROM memories WHERE id=?').get(id3).n, 0, '⑥ purge 后物理消失');
-  db.close();
-  // ⑦ purge 后同内容仍拒（防复活约束保留——suppression 未清）
+  assert.ok(db.prepare('SELECT count(*) n FROM memories WHERE id=?').get(id3).n >= 1, '⑥ purge 入口停用——记忆行物理保留（未擦除）');
+  // ⑦ 防复活仍拒（授权已消费——重写仍拒）
   const r4 = await call('memory_remember', { content: CONTENT, kind: 'fact' });
   assert.ok(!/id=\d+/.test(r4), `⑦ purge 后同内容仍拒（防复活保留——${r4.slice(0, 40)}）`);
-  // ⑧ 审计完整性
+  // ⑧ 审计完整性（relearn_grant_issued 在场——purge_executed 不在场因 purge 停用）
   const logText = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
-  for (const op of ['purge_executed', 'relearn_grant_issued']) assert.ok(logText.includes(op), `⑧ 审计 ${op} 在场`);
+  assert.ok(logText.includes('relearn_grant_issued'), '⑧ 授权审计在场');
 }, { timeout: 150_000 });
