@@ -56,7 +56,7 @@ t("长条目指针可定位（#id 在）", cur.includes(`#${idLong}`));
 t("多行条目折叠成一行", !/\n第二行细节/.test(cur) && cur.includes("多行条目第一行 第二行细节"));
 t("episode 不进 current.md", !cur.includes("episode测试"));
 t("pinned 全文保留", cur.includes("以验证全文保留逻辑"));
-t("pinned 段标题在", cur.includes("置顶（全文）"));
+t("pinned 段标题在", cur.includes("置顶（指针）")); // FIX-B：current.md 导航形态
 t("头部指引提到 memory_recall", cur.includes("memory_recall"));
 
 // 6) 25KB 线：灌 60 条长条目，总大小不得超过 25KB
