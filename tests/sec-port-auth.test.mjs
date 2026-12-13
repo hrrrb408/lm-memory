@@ -38,6 +38,7 @@ test('SEC-PORT-1 合法流程与拒绝面：?s= 会话/无凭证 401/错凭证 4
   const ts = new Date().toISOString();
   const db = new DatabaseSync(path.join(dir, 'memory.db'));
   db.prepare("INSERT INTO memories (id, kind, content, tags, source, status, created_at, updated_at) VALUES (1, 'fact', 'SEC-PORT 测试记忆内容', 't', 'agent', 'active', ?, ?)").run(ts, ts);
+  console.error('[dbg-t] tables:', JSON.stringify(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name)));
   db.close();
   const { base, session } = await startViewer(t, { memoryDir: dir });
   const req = (p, opts = {}) => fetch(base + p, { redirect: 'manual', ...opts });
@@ -48,6 +49,7 @@ test('SEC-PORT-1 合法流程与拒绝面：?s= 会话/无凭证 401/错凭证 4
   assert.match(first.headers.get('set-cookie') ?? '', /viewer_session=.*HttpOnly.*SameSite=Strict/s, 'Set-Cookie 严格属性');
   const cookie = (first.headers.get('set-cookie') ?? '').split(';')[0];
   const list = await req('/api/memories?q=SEC-PORT', { headers: { cookie } });
+  if (list.status !== 200) { try { console.error('[dbg-sp] body:', JSON.stringify(await list.json()).slice(0, 200)); } catch {} }
   assert.equal(list.status, 200, '会话读取记忆正常');
   assert.ok(((await list.json())?.items ?? []).some((m) => m.content.includes('SEC-PORT 测试记忆')), '夹具数据返回');
 

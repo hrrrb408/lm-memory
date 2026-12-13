@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind) WHERE status='active';
 `);
 db.exec(`CREATE TABLE IF NOT EXISTS suppression (hash TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS relearn_grants (hash TEXT PRIMARY KEY, granted_at TEXT NOT NULL, granted_via TEXT NOT NULL DEFAULT 'viewer-user', consumed_at TEXT);
-CREATE TABLE IF NOT EXISTS provenance (memory_id INTEGER PRIMARY KEY, session_id TEXT, revision TEXT, evidence TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS provenance (memory_id INTEGER PRIMARY KEY, session_id TEXT, revision TEXT, evidence TEXT NOT NULL, agent_scope TEXT);
  CREATE TABLE IF NOT EXISTS validity (memory_id INTEGER PRIMARY KEY, starts TEXT NOT NULL, ends TEXT);
  CREATE TABLE IF NOT EXISTS corroboration (memory_id INTEGER NOT NULL, session_id TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL, ts TEXT NOT NULL, PRIMARY KEY (memory_id, session_id, revision));`);
 const validDay = value => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -793,8 +793,9 @@ try {
         db.prepare("INSERT INTO meta (key, value) VALUES ('memory_identity_id', ?)").run(crypto.randomUUID());
         audit("m1_identity_created", {});
       }
-      const infoProv = db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name);
-      if (!infoProv.includes("agent_scope")) db.exec("ALTER TABLE provenance ADD COLUMN agent_scope TEXT");
+      const provTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='provenance'").get();
+      const infoProv = provTable ? db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name) : [];
+      if (provTable && !infoProv.includes("agent_scope")) db.exec("ALTER TABLE provenance ADD COLUMN agent_scope TEXT"); // 表不存在时跳过（半建库——建表 DDL 已含列）
       }
       if (curSv !== "6") {
         db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')").run();
