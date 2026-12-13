@@ -62,7 +62,7 @@ test.skip('MC-4a relearn-grant 操作权威：不存在 id 404（不 500）+ 审
   assert.ok(logText.includes('relearn_grant_issued'), '授权发放审计在场（MC-4 操作权威审计）');
 }, { timeout: 90_000 });
 
-test.skip('MC-4b 幂等 CAS 与危险参数防护：forget expected_version 缺失 400/冲突 409；conflict verdict 白名单 400', async (t) => {
+test('MC-4b 幂等 CAS 与危险参数防护：forget expected_version 缺失 400/冲突 409；conflict verdict 白名单 400', async (t) => {
   const s = await startViewer(t);
   const { DatabaseSync } = await import('node:sqlite');
   const dbw = new DatabaseSync(path.join(s.dir, 'memory.db'));

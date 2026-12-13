@@ -66,7 +66,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 | 文件 | 用途 |
 |---|---|
 | `memory.db` | SQLite + FTS5 + 向量 + outbox + 任务账本 |
-| `current.md` | 注入层索引（置顶全文 + 一行指针；写失败时 EXISTS 重试自愈） |
+| `current.md` | 导航索引（每条记忆一行指针——**不含记忆正文**；实际内容由 memory_recall 按需提供） |
 | `log.jsonl` / `changes.jsonl` | 无内容审计流 / 带摘要的变更热流 |
 | `pending-*.jsonl` | 采集卡、提炼候选、待派发任务队列（rename 快照崩溃恢复） |
 | `extraction-jobs/` | 任务文件、`receipts/` 回执、`failed/` 归档 |
@@ -240,7 +240,7 @@ LoCoMo runner 的凭据走 `BENCH_BASE_URL` / `BENCH_API_KEY` / `BENCH_LLM`，�
 
 ## 已知边界
 
-- 遗忘这套是使用反馈 TTL，不是验证过的遗忘模型。反馈依赖宿主如实报告；置顶全文和启动索引的使用不计入。生产库还没有 dormant 样本，误休眠率和恢复率没有数据。
+- 遗忘这套是使用反馈 TTL，不是验证过的遗忘模型。反馈依赖宿主如实报告；导航指针和启动索引的使用不计入。生产库还没有 dormant 样本，误休眠率和恢复率没有数据。
 - 同会话的明确纠正能自动取代（要逐字引文），跨会话矛盾还是靠冲突扫描发现、人工复核，不做自动改写；语义改写后的同文防复活不保证。
 - `event_date` 是稳定的观察锚，不等于考证过的事件日。旧数据回填自创建日，会有偏差；`memory_remember` 可以显式传。
 - 没有独立 holdout 上的同条件竞品对照；judge 和答题是同一个模型；bench 摄入不等于生产链路。BM25 实验有个字符类缺陷待修。
