@@ -29,6 +29,7 @@ export const BLOCKED_MEMORY_IDS_SQL = `
     UNION SELECT ea2.alias_identity FROM evidence_alias ea2 WHERE ea2.alias_identity = ea2.origin_identity
     UNION SELECT r.start FROM reach r WHERE r.start = r.node
     UNION SELECT r4.start FROM reach r4 WHERE r4.node IN (SELECT r5.start FROM reach r5 WHERE r5.start = r5.node)
+    UNION SELECT r6.start FROM reach r6 WHERE r6.depth >= 128
   )
   SELECT d.memory_id AS id FROM memory_evidence_deps d
   WHERE d.evidence_identity IN (SELECT i FROM blocked)
@@ -63,5 +64,6 @@ export const BLOCKED_IDENTITY_IDS_SQL = `
     UNION SELECT ea2.alias_identity FROM evidence_alias ea2 WHERE ea2.alias_identity = ea2.origin_identity
     UNION SELECT r.start FROM reach r WHERE r.start = r.node
     UNION SELECT r4.start FROM reach r4 WHERE r4.node IN (SELECT r5.start FROM reach r5 WHERE r5.start = r5.node)
+    UNION SELECT r6.start FROM reach r6 WHERE r6.depth >= 128
   )
   SELECT i FROM blocked`;

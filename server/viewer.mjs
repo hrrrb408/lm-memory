@@ -847,7 +847,9 @@ http.createServer(async (req, res) => {
       // 派生索引随行同事务清理（FTS/passage/edges/deps/provenance）——evidence 权威行保留（撤销语义独立），
       // suppression 保留（purge 后同内容重写仍拒——隐私防复活不因擦除失效）。
       if (u.pathname === "/api/purge") {
-        if (body.confirm !== true) return json({ ok: false, msg: "危险操作：缺少 confirm:true 确认" }, 400);
+        // G2（RC-CLOSE 安全降级）：Purge 管理入口关闭——不支持完整来源归属核查前的物理擦除入口。
+        // research 实现保留为未启用模块（代码保留不删除）。Forget 能力不受影响。
+        return json({ ok: false, msg: "Purge 入口已停用（RC 安全降级——待来源归属与防复活完整保障后重新启用）" }, 501);
         const dbw = rw();
         if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
         try {
