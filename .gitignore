@@ -9,3 +9,5 @@ node_modules/
 # M0-B 独立工作树（git worktree 家目录，非工作内容）
 .worktrees/
 .viewer-session
+server/*.db*
+server/current.md
