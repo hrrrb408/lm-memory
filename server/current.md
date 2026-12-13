@@ -1,6 +1,6 @@
 # 用户记忆 · current
 
-> 由 lm-memory MCP server 自动生成（2026-12-13T01:46:01.652Z）。索引形态：置顶条目全文，其余每条一行指针（#id 批注）；细节用 memory_recall id（或 query="#id"）读取，修正走 memory_correct，手工修改会被下次写入覆盖。
+> 由 lm-memory MCP server 自动生成（2026-12-13T02:04:28.628Z）。索引形态：置顶条目全文，其余每条一行指针（#id 批注）；细节用 memory_recall id（或 query="#id"）读取，修正走 memory_correct，手工修改会被下次写入覆盖。
 
 ## 事实（环境、项目、人物）
 
