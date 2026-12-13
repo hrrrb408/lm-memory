@@ -11,3 +11,4 @@ node_modules/
 .viewer-session
 server/*.db*
 server/current.md
+*.tgz
