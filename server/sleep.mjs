@@ -16,6 +16,15 @@ export function decayGraceMs(kind, hitCount = 0) {
 
 // 计算单条记忆的价值判定：还需多少毫秒才休眠（负数 = 已超期应休眠）
 export function msUntilDormant(row, nowMs = Date.now()) {
+  // M6（Phase 5）窗口感知 grace（POC-03 07-mechanism-design §2.2）：expires_at 已知 → 窗口判定
+  //（Activation 与 Strength 解耦——hit_count 不进入窗口分支）；NULL → 现行 kind 档位公式（零回归保证）。
+  if (row.expires_at) {
+    const exp = Date.parse(row.expires_at);
+    if (Number.isFinite(exp)) {
+      const SETTLE_MS = 14 * 24 * 3600 * 1000; // C-5：缓冲为候选参数（不生产冻结）
+      return (exp + SETTLE_MS) - nowMs;
+    }
+  }
   const lastActive = Math.max(
     Date.parse(row.updated_at || "") || 0,
     Date.parse(row.last_hit_at || "") || 0
@@ -37,7 +46,7 @@ export function runSleepPass(db, audit = () => {}, onDecay = () => {}) {
   let checked = 0;
   try {
     const rows = db.prepare(
-      `SELECT id, kind, ${usage ? "used_count AS hit_count, last_used_at AS last_hit_at" : "hit_count, last_hit_at"}, pinned, updated_at FROM memories WHERE status='active'`
+      `SELECT id, kind, ${usage ? "used_count AS hit_count, last_used_at AS last_hit_at" : "hit_count, last_hit_at"}, pinned, updated_at, expires_at FROM memories WHERE status='active'`
     ).all(); // 快照入事务：判定与写入同一原子区（D-04 根治）
     checked = rows.length;
     const ids = [];

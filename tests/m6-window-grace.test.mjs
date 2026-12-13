@@ -48,7 +48,9 @@ test('M6-2 窗口判定：expires_at 过去时 → 休眠；expires_at NULL → 
   db.close();
   // 触发 sleep（12h 巡检不可等——启动/工具时点触发形态）
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'memory_recall', arguments: { query: 'M6' } } }) + '\n');
-  await sleep(2500);
+  await sleep(1500);
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'memory_sleep', arguments: {} } }) + '\n'); // M6：手动触发 sleep pass（窗口判定执行点）
+  await sleep(1500);
   const db2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const st1 = db2.prepare('SELECT status FROM memories WHERE id=1').get()?.status;
   const st2 = db2.prepare('SELECT status FROM memories WHERE id=2').get()?.status;

@@ -33,7 +33,7 @@ test('M1 身份契约：首启生成 UUID/重启稳定/last_seen_host 更新/age
   db1.close();
   c1.kill('SIGKILL');
   assert.match(id1 ?? '', uuidRe, `memory_identity_id UUID 形态（${id1}）`);
-  assert.equal(sv, '6', `schema_version=6（实际 ${sv}）`);
+  assert.equal(sv, '7', `schema_version=7（实际 ${sv}）`);
   assert.match(host1 ?? '', /^[0-9a-f]{32}$/, 'last_seen_host 指纹形态');
   const provCols = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true }).prepare('PRAGMA table_info(provenance)').all().map((c) => c.name);
   assert.ok(provCols.includes('agent_scope'), 'provenance.agent_scope 列在场');

@@ -69,7 +69,7 @@ test('FIX-D① v2 验证形态收口：无消费者 env 标记废除（throw 进
   const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
   const cols = d2.prepare("PRAGMA table_info(extract_jobs)").all().map((c) => c.name);
   assert.ok(cols.includes('hb_seq'), `FIX-D①：缺列自愈补齐（实际 ${cols.join(',')}）`);
-  assert.equal(d2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '6', 'FIX-D①：v2 缺列自愈后链式完成 II-P1 v3→II-P3 v4→III-B v5（版本链终态）——bc3 补列断言保留');
+  assert.equal(d2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '7', 'FIX-D①：v2 缺列自愈后链式完成 II-P1 v3→II-P3 v4→III-B v5（版本链终态）——bc3 补列断言保留');
   d2.close();
   const log = auditLog(dir);
   assert.ok(!log.includes('bc3_schema_verify_failed_v2'), 'FIX-D①：运行时审计零出现（无消费者标记形态废除）');
@@ -95,7 +95,7 @@ test('FIX-D② 真实迁移中断：faultPoint 于步 2 后 exit 9（真实进�
   // 重启（无 fault）：迁移幂等重跑完成
   await withServer(dir, async () => {});
   const d2 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  assert.equal(d2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '6', 'FIX-D②：重启幂等完成 bc3+链式 iip1+iip3+iiib → 终态 6（M1 v6）');
+  assert.equal(d2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '7', 'FIX-D②：重启幂等完成 bc3+链式 iip1+iip3+iiib → 终态 7（M1 v6）');
   const w2 = d2.prepare("SELECT status, legacy_fenced, lease_epoch, owner FROM extract_jobs WHERE session_id='s-w'").get();
   assert.ok(w2 && w2.status === 'running' && w2.legacy_fenced === 1 && w2.lease_epoch === 1 && w2.owner === 'srv-old',
     `FIX-D②：中断前行数据零丢失、打标保留（实际 ${JSON.stringify(w2)}）`);
@@ -118,7 +118,7 @@ test('FIX-D③ 构造中间态对照（手工 SQL：列齐全但 schema_version=
   }
   await withServer(dir, async () => {});
   const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  assert.equal(d.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '6', 'FIX-D③：构造中间态直接完成迁移（版本链终态 6（M1 v6 身份迁移演进）——链式收敛）');
+  assert.equal(d.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value, '7', 'FIX-D③：构造中间态直接完成迁移（版本链终态 7（M1 v6 身份迁移演进）——链式收敛）');
   d.close();
   const log = auditLog(dir);
   assert.ok(!log.includes('fault_injected'), 'FIX-D③：构造态无进程中断审计（与 D② 真实中断准确区分）');

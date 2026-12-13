@@ -750,7 +750,7 @@ test('P3-FIX-2V v4 重启验证覆盖 protocol 必要字段：v4 快路径含 pr
   const child = await spawnServer(dir);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   const ver = db1(dir, "SELECT value FROM meta WHERE key='schema_version'").value;
-  assert.equal(ver, '6', 'v5 库启动经 M1 v6 迁移（快路径+身份迁移——版本终态 6）');
+  assert.equal(ver, '7', 'v5 库启动经 M1 v6 迁移（快路径+身份迁移——版本终态 7）');
   const protoOk = db1(dir, "SELECT count(*) n FROM pragma_table_info('extract_jobs') WHERE name='protocol'").n;
   assert.equal(protoOk, 1, 'protocol 列在场');
 }, { timeout: 60_000 });

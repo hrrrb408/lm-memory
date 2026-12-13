@@ -270,7 +270,7 @@ test('B3-05b [BCR-2 真实中断中间态] 列已加但迁移步 4 未跑（sche
   const ver = dd.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
   const row = dd.prepare("SELECT legacy_fenced FROM extract_jobs WHERE session_id='s-mid'").get();
   dd.close();
-  assert.equal(ver?.value, '6', 'B3-05b：中断态启动续跑至完成（bc3→iip1→iip3→iiib 链式收敛，版本链终态 6（M1 v6 身份迁移演进））');
+  assert.equal(ver?.value, '7', 'B3-05b：中断态启动续跑至完成（bc3→iip1→iip3→iiib 链式收敛，版本链终态 7（M1 v6 身份迁移演进））');
   assert.equal(row.legacy_fenced, 1, 'B3-05b：续跑补齐步 2 打标（幂等恢复真实中断）');
 }, { timeout: 30_000 });
 

@@ -642,7 +642,7 @@ try {
       )`);
     };
 
-    if (schemaVersion === "5" || schemaVersion === "6") { // III-B v5 / M1 v6 幂等快路径：全部必要 schema+触发器+列验证（v6 的 agent_scope 验证在块内 m1_reconcile 分支）
+    if (schemaVersion === "5" || schemaVersion === "6" || schemaVersion === "7") { // III-B v5 / M1 v6 / M6 v7 幂等快路径：全部必要 schema+触发器+列验证（v6 的 agent_scope 验证在块内 m1_reconcile 分支）
       verifyTables();
       verifyDepsTable();
       installDepAnchorTriggerV5(); // 外审收口令 FIX-2：快路径同版强制替换（旧实现调用旧版 installDepAnchorTrigger——外审实锤 v5 重启仍调旧安装）
@@ -662,8 +662,13 @@ try {
         if (!infoProv6.includes("agent_scope")) throw new Error("m1 schema verify failed: provenance.agent_scope missing");
         audit("m1_reconcile_done", {});
       }
+      if (schemaVersion === "7") {
+        const infoMem7 = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
+        for (const col of ["expires_at", "expires_source", "expires_confidence"]) if (!infoMem7.includes(col)) throw new Error("m6 schema verify failed: memories." + col + " missing");
+        audit("m6_reconcile_done", {});
+      }
     }
-    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4" && schemaVersion !== "5" && schemaVersion !== "6") {
+    if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4" && schemaVersion !== "5" && schemaVersion !== "6" && schemaVersion !== "7") {
       // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5"/"6" 分别由链式/快路径段处理）
       throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
     }
@@ -802,6 +807,19 @@ try {
         audit("m1_migration_complete", { from: schemaVersion });
       }
       // v6 快路径验证已在上方（schemaVersion === "6" 分支）——迁移后自然落入快路径
+    }
+    // M6（Phase 5）v7：窗口感知 grace 迁移——expires_at/expires_source/expires_confidence 三列
+    // （POC-03 07-mechanism-design §2.1：L0-L3 来源分级；零回归保证：expires_at IS NULL → 现行公式不变）
+    {
+      const curSv7 = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
+      if (curSv7 === "6") {
+        const infoMem7 = db.prepare("PRAGMA table_info(memories)").all().map((c) => c.name);
+        for (const col of ["expires_at", "expires_source", "expires_confidence"]) {
+          if (!infoMem7.includes(col)) db.exec("ALTER TABLE memories ADD COLUMN " + col + " " + (col === "expires_at" ? "TEXT" : col === "expires_source" ? "TEXT" : "REAL"));
+        }
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')").run();
+        audit("m6_migration_complete", { from: "6" });
+      }
     }
     }  })();
   // M1（Phase 2）恒执行段：last_seen_host 每启动更新 + 双活检测（身份契约 §3——副本双活告警不自动合并；
@@ -1481,7 +1499,7 @@ function fencedDisposition(dedupeKey, jobFence, fence, detail = {}) {
   audit("candidate_fenced", { eid: dedupeKey, disposition: fence.disposition, status: fence.status, ...detail });
   return { ok: false, reason: `jobfence_${fence.disposition}` };
 }
-function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision, dedupeKey, jobFence }) {
+function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt, eventDate, validFrom, announceOp = "remember", supersedesId, evidence, sessionId, revision, dedupeKey, jobFence }, expiresAt = null, expiresSource = "declared") {
   const c = String(content ?? "").trim().slice(0, 2000);
   let id;
   let depsToPersist = null; // P3-G3：II-P3 复检通过的权威依赖边（manifest 全集）——与记忆行同事务原子持久化
@@ -1700,15 +1718,15 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
       // supersedesTarget 已在本事务开头通过权威校验（R-7 前置，见函数首段）；IMMEDIATE 事务内无并发写者，数据一致。
       // changes 校验保留为防御纵深（IB-1 统一 CAS 模板：条件 UPDATE 必须校验 changes）。
       id = Number(db.prepare(
-        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
-      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId).lastInsertRowid);
+        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes, expires_at, expires_source) VALUES (?,?,?,?,'active',?,?,?,?,?,?)"
+      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId, expiresAt, expiresSource).lastInsertRowid); // M6 L0 declared
       const upd = db.prepare("UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND status='active'").run(t, supersedesId);
       if (upd.changes !== 1) { db.exec("ROLLBACK"); if (dedupeKey) markDedupe(dedupeKey, jobFence); return { ok: false, reason: "supersedes_conflict" }; } // IMMEDIATE 内理论不可达，防御纵深
       db.prepare("INSERT OR IGNORE INTO suppression VALUES (?,?)").run(contentHash(supersedesTarget.content), t);
     } else {
       id = Number(db.prepare(
-        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes) VALUES (?,?,?,?,'active',?,?,?,?)"
-      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId ?? null).lastInsertRowid);
+        "INSERT INTO memories (kind, content, tags, source, status, created_at, updated_at, event_date, supersedes, expires_at, expires_source) VALUES (?,?,?,?,'active',?,?,?,?,?,?)"
+      ).run(kind, c, String(tags), source, createdAt || t, t, ed, supersedesId ?? null, expiresAt, expiresSource).lastInsertRowid); // M6 L0 declared
     }
 
     if (validFrom) db.prepare('INSERT INTO validity(memory_id,starts) VALUES (?,?)').run(id, validFrom);
@@ -2037,10 +2055,11 @@ server.registerTool("memory_remember", {
     tags: z.string().max(200).default("").describe("逗号分隔标签，可选"),
     event_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("事件发生/观察日（YYYY-MM-DD）；缺省=今天。date 字段是稳定观察锚，不自动等于来源认证的事件日"),
     valid_from: z.string().refine(validDay).optional().describe('已确认事实开始生效的日期；不同于观察日期，不从对话推断。'),
+    expires_at: z.string().datetime().optional().describe('用户显式声明有效期至（L0 declared——最高置信窗口感知；缺省=现行 kind 档位公式）'),
   },
-}, async ({ content, kind, tags, event_date, valid_from }) => {
+}, async ({ content, kind, tags, event_date, valid_from, expires_at }) => {
   if (valid_from && (kind !== 'fact' || valid_from > localDate())) return ok('ERROR: 有效日期只支持已经生效的事实。');
-  const r = commitMemoryTx({ kind, content, tags, source: "agent", eventDate: event_date, validFrom: valid_from }); // v0.15 统一提交入口（凭据拦截/查重/事务/热流同路径）
+  const r = commitMemoryTx({ kind, content, tags, source: "agent", eventDate: event_date, validFrom: valid_from }, expires_at ?? null, expires_at ? "declared" : null); // M6 L0 declared // v0.15 统一提交入口（凭据拦截/查重/事务/热流同路径）
   if (!r.ok) {
     if (r.reason === "secret") return ok(`REFUSED: 内容疑似凭据。秘密不入记忆库。`);
     if (r.reason === "exists") { // v0.16 自愈（第七轮外审实锤：首次写入时派生视图写失败 → 事后重试只回 EXISTS，current.md 永久缺）——EXISTS 分支幂等补修
