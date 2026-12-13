@@ -19,7 +19,7 @@ lm-memory 是 **Local-first 单用户本地记忆系统**：数据、索引、�
 | `anonymous-user-id` | 宿主生成线索：相同→很可能同 home，不同→一定不同——**明确不作访问控制** | POC-01 契约红线 |
 | workspace 名称 | 行为组合命名空间——**不是授权** | POC-01 契约 |
 | Viewer 会话/宿主凭证 | 双 token（session/hostToken）+ HttpOnly/SameSite=Strict + OPTIONS 严格预检；`/api/version` 探测免鉴权仅回显实例指纹（非凭证） | SEC-PORT-01 |
-| 重学授权（relearn_grants） | 仅宿主 Viewer UI 面写入（Agent 工具面无任何通道）——模型不可自代授权 | MC-1B.2 |
+| 重学授权（relearn_grants） | **RC 停用**（/api/relearn-grant 501——signing + consumption 全关闭） | MC-1B.2 fail-closed 恢复 |
 
 ## 核心安全机制
 
@@ -37,6 +37,7 @@ lm-memory 是 **Local-first 单用户本地记忆系统**：数据、索引、�
 - 同 OS 用户进程可绕过 viewer 会话直接读库文件（见威胁模型）。
 - Viewer 不默认读取宿主凭证文件；「环境变量存在」不构成授权（M0-A 既定，SEC-CRED-01 调查独立推进）。
 - `msUntilDormant` 窗口分支的 `expires_at` 为 L0 declared（用户显式）；L2/L3 推断源（文本解析/LLM 推断）按契约不直接驱动休眠。
+- **RC 安全降级汇总**：重学授权签发+消费全停用、Purge 入口停用、自动情景采集默认关闭（实验性）、POC-04 Confirm 延期（Pilot GO 不宣传为生产检索收益）。
 - npm 发布触发 EOTP 2FA，受限 token 需人工认证（发布流程限制，非安全问题）。
 
 ## 漏洞报告
