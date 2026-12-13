@@ -1427,11 +1427,11 @@ function regenerateCurrentMdLocked() {
   const rows = db.prepare("SELECT * FROM memories WHERE status='active' ORDER BY kind, updated_at DESC").all().filter((r) => !isReadBlocked(r.id)); // III-B：Current.md 不提供失效记忆
   const byKind = {};
   for (const r of rows) (byKind[r.kind] ??= []).push(r);
-  let out = `# 用户记忆 · current\n\n> 由 lm-memory MCP server 自动生成（${now()}）。索引形态：置顶条目全文，其余每条一行指针（#id 批注）；细节用 memory_recall id（或 query="#id"）读取，修正走 memory_correct，手工修改会被下次写入覆盖。\n`;
+  let out = `# 用户记忆 · 导航\n\n> 由 lm-memory MCP server 自动生成（${now()}）。导航形态：每条记忆一行指针（#id 批注）；**不含记忆正文**——实际内容由 memory_recall id（经读侧权威保护）读取，修正走 memory_correct。\n`; // FIX-B：导航形态
   const pinned = rows.filter((r) => r.pinned);
   if (pinned.length) {
-    out += `\n## 置顶（全文）\n\n`;
-    for (const r of pinned) out += `- #${r.id} [${dateOf(r)}] ${r.content.replace(/\s+/g, " ")}${r.tags ? `  #${r.tags.split(",").filter(Boolean).join(" #")}` : ""}（v${r.version}）\n`;
+    out += `\n## 置顶（指针）\n\n`; // FIX-B：置顶也降级为指针（不含全文）
+    for (const r of pinned) out += idxLine(r) + "\n";
   }
   for (const kind of ["preference", "fact", "procedure", "todo"]) { // episode 只可检索，不进基线文件
     const list = (byKind[kind] ?? []).filter((r) => !r.pinned);

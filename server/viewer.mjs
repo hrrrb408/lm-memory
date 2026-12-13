@@ -832,6 +832,9 @@ http.createServer(async (req, res) => {
       // SEC-MC-1B.2：重学授权——用户显式操作（宿主 UI 面）解除该内容的防复活约束（一次性）。
       // 只写 relearn_grants（Agent 工具面无任何写入通道——模型不可自代授权）。hash 从库行派生，不采信请求原文。
       if (u.pathname === "/api/relearn-grant") {
+        // FIX-A（RC 最终冻结令）：重学授权签发入口停用 501——不再开发可信重学协议。
+        // research 实现+表结构保留（不可达路径），消费端同步取消例外。
+        return json({ ok: false, msg: "重学授权签发入口已停用（RC 安全冻结——suppression 约束不可解除）" }, 501);
         const dbw = rw();
         if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
         const row = dbw.prepare("SELECT content FROM memories WHERE id=?").get(Number(body.id));
