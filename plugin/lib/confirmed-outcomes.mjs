@@ -55,3 +55,14 @@ export function episodicCandidates(session) {
   }
   return result;
 }
+
+// M3-G2（RC-CLOSE）：隐私过滤——optout 表达式与疑似凭据内容不进入情景候选（与 confirmedOutcomes 同源 guards）。
+
+export function episodicCandidatesFiltered(session) {
+  const raw = episodicCandidates(session);
+  return raw.filter((c) => {
+    if (OPTOUT_RE.test(c.content)) return false; // 退出记忆内容不进候选
+    if (checkSecret(c.content)) return false; // 疑似凭据不进候选（fail-closed）
+    return true;
+  });
+}
