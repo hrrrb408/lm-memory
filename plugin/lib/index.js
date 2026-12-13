@@ -519,10 +519,9 @@ function blockedInjectionIds(dir) {
       UNION
       SELECT id FROM memories WHERE id IN (${BLOCKED_MEMORY_IDS_SQL})`).all().map((r) => Number(r.v));
     db.close();
-    return new Set(ids);
+    return { ids: new Set(ids), ok: true };
   } catch (e) {
-    if (!/ENOENT|unable to open/.test(String(e.message))) { try { console.error(`[lm-capture] refresh auth check failed: ${e.message}`); } catch {} }
-    return new Set();
+    return { ids: null, ok: false }; // G3：无法确认（查询失败）——调用方全阻断
   }
 }
 
@@ -553,7 +552,9 @@ function refreshHook(config, directory = () => MEM_DIR, offsets = refreshOffsets
       }
       // III-B 任务 1：refresh 注入读侧权威——失效记忆的携带内容事件（correct/wake）不得注入。
       // 直查 memory.db 只读连接（插件与库同机同用户；复用 Server 统一阻断 SQL——环/多 origin/悬空/撤销 fail-closed）。
-      const blocked = blockedInjectionIds(dir);
+      const auth = blockedInjectionIds(dir);
+      if (!auth.ok) { log(`refresh blocked: auth unavailable — injecting nothing (fail-closed)`); return decision; } // G3 无法确认全阻断
+      const blocked = auth.ids;
       const safe = blocked.size
         ? fresh.filter((c) => c.content == null || !(blocked.has(Number(c.old_id)) || blocked.has(Number(c.new_id ?? c.id))))
         : fresh;

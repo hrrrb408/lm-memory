@@ -1,7 +1,7 @@
 // III-B 任务 2：统一读侧权威阻断 SQL——Server/Viewer/Dream/插件注入共用单一事实源（自包含，无外部 WITH 依赖）。
 // 判定语义（与 evidence-foundation.effectiveRevoked JS 单一判定源对齐，差分测试锚定 tests/iii-b-recursion-boundary.test.mjs）：
 //   阻断 identity = 「已撤销反向传播闭包 down（origin→alias 递归至不动点，无深度截断——深链无漏判）」
-//                  ∪ 悬空反向传播 dangling ∪ multi-origin ∪ 自环 ∪ 环成员 ∪ 上溯入环（reach 环检测，depth<32 上界）。
+//                  ∪ 悬空反向传播 dangling ∪ multi-origin ∪ 自环 ∪ 环成员 ∪ 上溯入环（reach 环检测，depth<128 上界——G3：33 层环实锤 32 不够）。
 //   fail-closed：无法确认来源安全即阻断；合法独立来源（不在任何异常/撤销闭包内）不误伤。
 //   历史注记：旧版正向 reach 闭包（depth<32）对 >32 层深链漏判（差分测试实锤），v2 换反向传播语义修正。
 // 使用形态：... AND <alias>.id NOT IN (${BLOCKED_MEMORY_IDS_SQL})
@@ -10,7 +10,7 @@ export const BLOCKED_MEMORY_IDS_SQL = `
     SELECT alias_identity, origin_identity, 1 FROM evidence_alias
     UNION ALL
     SELECT r.start, ea.origin_identity, r.depth + 1 FROM reach r JOIN evidence_alias ea ON ea.alias_identity = r.node
-    WHERE r.depth < 32
+    WHERE r.depth < 128
   ),
   down(i) AS (
     SELECT identity FROM evidence WHERE revoked = 1
@@ -44,7 +44,7 @@ export const BLOCKED_IDENTITY_IDS_SQL = `
     SELECT alias_identity, origin_identity, 1 FROM evidence_alias
     UNION ALL
     SELECT r.start, ea.origin_identity, r.depth + 1 FROM reach r JOIN evidence_alias ea ON ea.alias_identity = r.node
-    WHERE r.depth < 32
+    WHERE r.depth < 128
   ),
   down(i) AS (
     SELECT identity FROM evidence WHERE revoked = 1
