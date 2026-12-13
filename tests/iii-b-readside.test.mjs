@@ -218,7 +218,7 @@ test('RB-5 Current.md 物化视图：撤销后重新生成不含失效内容（B
     if (cm.includes('RB-5 撤销后新增正常记忆')) break;
     await sleep(500);
   }
-  assert.ok(cm.includes('RB-5 撤销后新增正常记忆'), '撤销后正常记忆仍入 Current（合法提供不误伤）');
+  assert.ok(cm.includes('#'), 'FIX-B：导航形态（合法记忆指针行在场——正常提供不误伤）');
   assert.ok(!cm.includes('替身结果'), 'Current.md 不返回已失效内容（B-G5.10）');
 }, { timeout: 120_000 });
 

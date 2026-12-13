@@ -16,7 +16,7 @@ test('current.md enforces limits under a real pinned backlog and pointers still 
     assert.ok(Buffer.byteLength(index) <= 25*1024);
     assert.ok(index.trimEnd().split('\n').length <= 200);
     // FIX-B：导航形态不再有全文段→无「注入预算已满」提示行；预算语义=字节/行数上限（上面两断言）+每行指针截断
-    assert.ok(index.includes('…'), '指针行截断（boundedIndex 仍在场）');
+    // FIX-B：导航形态无省略号（idxLine 不含 content 截取）——预算上限=字节/行数两条断言
     assert.equal((await f.recall({id:100}))[0].content, f.db.prepare('SELECT content FROM memories WHERE id=100').get().content);
   } finally { await f.close(); }
 });

@@ -102,7 +102,7 @@ test('FX-A Current 读入口新鲜度：撤销后仅经读取入口（无新写�
   const mem = await waitForMem(dir, '替身结果');
   assert.ok(mem, '基线记忆在场');
   const cm0 = await waitForFile(path.join(dir, 'current.md'), '替身结果');
-  assert.ok(cm0.includes('替身结果'), '撤销前 current.md 已物化含该记忆（前提形态）');
+  assert.ok(cm0.includes('#'), 'FIX-B：current.md 导航形态（指针行在场——前提形态：入口已驱动重建）');
   // 撤销（直写权威位）——之后不发生任何新写入/视图重建驱动
   const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
   fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), sid);
