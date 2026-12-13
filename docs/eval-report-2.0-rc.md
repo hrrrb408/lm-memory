@@ -36,6 +36,6 @@ v0.19.9 无系统性评测链（hardening 验收为主）。2.0 新增可复现�
 
 ## 五、RC 安装包
 
-- `dsh-lm-memory-2.0.0-rc.1.tgz`
-- SHA256: `5e98386075689757415a063cf9543a5862e41bb0685b139a82230dfc1858d0af`
+- `dsh-lm-memory-2.0.0-rc.1.tgz`（GOAL-FINAL 修复 files 后重打包）
+- SHA256: `6109d772d0265dc3f3f402ff7a17665b06ba4282013a704ef0fcf3ee7d5f4925`
 - 构建命令：`npm pack`（iip1 worktree @ 2.0.0-rc.1 版本标记提交）
