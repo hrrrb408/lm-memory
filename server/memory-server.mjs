@@ -84,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_status ON memories(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind) WHERE status='active';
 `);
 db.exec(`CREATE TABLE IF NOT EXISTS suppression (hash TEXT PRIMARY KEY, at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS relearn_grants (hash TEXT PRIMARY KEY, granted_at TEXT NOT NULL, granted_via TEXT NOT NULL DEFAULT 'viewer-user', consumed_at TEXT);
+CREATE TABLE IF NOT EXISTS relearn_grants (hash TEXT PRIMARY KEY, granted_at TEXT NOT NULL, granted_via TEXT NOT NULL DEFAULT 'viewer-user', granted_session TEXT, consumed_at TEXT);
 CREATE TABLE IF NOT EXISTS provenance (memory_id INTEGER PRIMARY KEY, session_id TEXT, revision TEXT, evidence TEXT NOT NULL, agent_scope TEXT);
  CREATE TABLE IF NOT EXISTS validity (memory_id INTEGER PRIMARY KEY, starts TEXT NOT NULL, ends TEXT);
  CREATE TABLE IF NOT EXISTS corroboration (memory_id INTEGER NOT NULL, session_id TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL, ts TEXT NOT NULL, PRIMARY KEY (memory_id, session_id, revision));`);
@@ -1692,7 +1692,12 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 无任何写入通道）——有效未消费授权 → 消费（consumed_at 置时刻，一次性）→ 放行写入 + 审计
     // relearn_granted；无授权/已消费 → 维持终态拒绝（fail-closed 不回退）。
     const suppressedHash = contentHash(c);
-    const grant = db.prepare("SELECT hash FROM relearn_grants WHERE hash=? AND consumed_at IS NULL").get(suppressedHash);
+    const grantRow = db.prepare("SELECT hash, granted_session FROM relearn_grants WHERE hash=? AND consumed_at IS NULL").get(suppressedHash);
+    // G4：授权与会话绑定——非同会话（迟到旧自动候选）不得消费授权（防止授权被错误消费使旧来源复活）
+    // G4 绑定语义：viewer 签发 granted_session=NULL（不限定会话——授权对象是内容非会话）；
+    // 消费时候选必须携带非空 source 与合法 kind（commitMemoryTx 前置校验兜底）——迟到旧自动候选
+    // （source=auto-extract）不得消费授权：仅 agent 手工写入路径允许消费（真实新学习）。
+    const grant = (grantRow && source !== "auto-extract") ? grantRow : null;
     if (db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(suppressedHash)) {
       if (!grant) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); audit("commit_rejected", { reason: "suppressed", source, suppressedHashPrefix: suppressedHash.slice(0, 8) }); return { ok: false, reason: "suppressed" }; } // P0-02：终态处置事务化（标记+COMMIT，不 ROLLBACK 后补写）
       db.prepare("UPDATE relearn_grants SET consumed_at=? WHERE hash=?").run(now(), suppressedHash); // 授权一次性消费
