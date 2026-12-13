@@ -1688,20 +1688,13 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
     // 不做强解释）。所有来源（auto-extract/agent 手工/batch）命中即终态拒绝——fail-closed：Agent 传入任何
     // 声明均不解除约束（工具 schema 无 relearn 参数——R6 静态判定）；普通未抑制内容写入完全不受影响。
     // 事务内检查（BEGIN IMMEDIATE 内）覆盖竞态：forget 与手工写入由单写者排队串行化，无检查-提交间隙。
-    // MC-1B.2（本提交）：唯一例外=用户显式重学授权（relearn_grants——宿主 viewer 面写入，Agent 工具面
-    // 无任何写入通道）——有效未消费授权 → 消费（consumed_at 置时刻，一次性）→ 放行写入 + 审计
-    // relearn_granted；无授权/已消费 → 维持终态拒绝（fail-closed 不回退）。
+    // FIX-A（RC 最终冻结令）：取消 relearn_grants 消费例外——suppression 命中即拒绝（包括已有未消费授权）。
+    // research 实现+表结构保留（不可达路径），viewer 签发入口同步 501 停用（MC-1B.2 契约 fail-closed 恢复）。
     const suppressedHash = contentHash(c);
-    const grantRow = db.prepare("SELECT hash, granted_session FROM relearn_grants WHERE hash=? AND consumed_at IS NULL").get(suppressedHash);
-    // G4：授权与会话绑定——非同会话（迟到旧自动候选）不得消费授权（防止授权被错误消费使旧来源复活）
-    // G4 绑定语义：viewer 签发 granted_session=NULL（不限定会话——授权对象是内容非会话）；
-    // 消费时候选必须携带非空 source 与合法 kind（commitMemoryTx 前置校验兜底）——迟到旧自动候选
-    // （source=auto-extract）不得消费授权：仅 agent 手工写入路径允许消费（真实新学习）。
-    const grant = (grantRow && source !== "auto-extract") ? grantRow : null;
+    // FIX-A（RC 最终冻结令）：取消 relearn_grants 消费例外——suppression 命中即拒绝（包括已有未消费授权）。
+    // research 实现+表结构保留（不可达路径），viewer 签发入口同步 501 停用（MC-1B.2 契约 fail-closed 恢复）。
     if (db.prepare("SELECT 1 FROM suppression WHERE hash=?").get(suppressedHash)) {
-      if (!grant) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); audit("commit_rejected", { reason: "suppressed", source, suppressedHashPrefix: suppressedHash.slice(0, 8) }); return { ok: false, reason: "suppressed" }; } // P0-02：终态处置事务化（标记+COMMIT，不 ROLLBACK 后补写）
-      db.prepare("UPDATE relearn_grants SET consumed_at=? WHERE hash=?").run(now(), suppressedHash); // 授权一次性消费
-      audit("relearn_granted", { hashPrefix: suppressedHash.slice(0, 8), via: "user-grant" });
+      if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec("COMMIT"); audit("commit_rejected", { reason: "suppressed", source, suppressedHashPrefix: suppressedHash.slice(0, 8) }); return { ok: false, reason: "suppressed" }; // P0-02：终态处置事务化
     }
     if (supersedesId && validityOf(supersedesId)) { if (dedupeKey) markDedupe(dedupeKey, jobFence); db.exec('COMMIT'); return { ok: false, reason: 'dated_requires_explicit_update' }; } // P0-02：同上
     // Exact text first (indexed), then the same atomic claim in other punctuation or
