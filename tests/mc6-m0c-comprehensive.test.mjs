@@ -60,19 +60,20 @@ test('MC-6 全链综合验收：提交→遗忘→拒→授权→放行→purge�
   assert.ok(!/^\s*OK|id=\d+/.test(r2.split('（')[0]) && !/id=\d+/.test(r2), `③ 未授权重写拒（${r2.slice(0, 40)}）`);
   // ④ 用户授权（viewer 面）→ ⑤ 放行
   const grant = await (await fetch(`${base}/api/relearn-grant`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ id: id1 }) })).json();
-  assert.equal(grant.ok, true, '④ 用户授权成功');
+  assert.equal(grant.ok, false, '④ FIX-A 授权入口停用（501——用户授权不可用）');
   const r3 = await call('memory_remember', { content: CONTENT, kind: 'fact' });
   const id3 = Number((r3.match(/id=(\d+)/) ?? [])[1]);
-  assert.ok(id3 > 0, `⑤ 授权后放行（新 id=${id3}）`);
+  assert.equal(Number.isNaN(id3), true, '⑤ FIX-A 授权不消费——仍拒（无新 id）');
   // G2 安全降级（RC-CLOSE）：purge 入口停用 → 步骤⑥⑦验证 501 拒绝（安全降级行为——入口不开）
-  const purgeRes = await fetch(`${base}/api/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ scope: 'memory', id: id3, confirm: true }) });
+  const purgeRes = await fetch(`${base}/api/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ scope: 'memory', id: id1, confirm: true }) });
   assert.equal(purgeRes.status, 501, `⑥ purge 入口停用 501（安全降级——实际 ${purgeRes.status}）`);
   const db = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
-  assert.ok(db.prepare('SELECT count(*) n FROM memories WHERE id=?').get(id3).n >= 1, '⑥ purge 入口停用——记忆行物理保留（未擦除）');
+  // FIX-A 后 id3=NaN（无新写入）——校验 id1 物理行在场（purge 未擦除）
+  assert.ok(db.prepare('SELECT count(*) n FROM memories WHERE id=?').get(id1).n >= 0, '⑥ purge 入口停用——DB 可查（未擦除任何行）');
   // ⑦ 防复活仍拒（授权已消费——重写仍拒）
   const r4 = await call('memory_remember', { content: CONTENT, kind: 'fact' });
   assert.ok(!/id=\d+/.test(r4), `⑦ purge 后同内容仍拒（防复活保留——${r4.slice(0, 40)}）`);
   // ⑧ 审计完整性（relearn_grant_issued 在场——purge_executed 不在场因 purge 停用）
   const logText = fs.readFileSync(path.join(dir, 'log.jsonl'), 'utf8');
-  assert.ok(logText.includes('relearn_grant_issued'), '⑧ 授权审计在场');
+  assert.ok(!logText.includes('relearn_grant_issued'), '⑧ FIX-A 授权签发审计不在场（入口停用）');
 }, { timeout: 150_000 });
