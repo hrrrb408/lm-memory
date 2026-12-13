@@ -38,6 +38,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 | `memory_list` | 按种类列出最近记忆 |
 | `memory_pin` | 置顶 / 取消置顶 / 唤醒休眠 |
 | `memory_sleep` | 手动跑一轮休眠整理 + 冲突扫描 |
+| `memory_resolve_conflict` | 双记录冲突裁决事务（M0-B）：双方版本同事务校验，adopt 转 deleted + 结构化裁决记录；viewer 冲突裁决专用，不进 project backend 会话白名单 |
 | `memory_feedback` | `{id, useful: true}` 更新续租统计。曝光不算使用 |
 | `memory_source` | 查自动条目的原文来源（脱敏窗口 + 消息序号） |
 | `memory_batch_remember` | 批量写入（≤50 条），逐条过完整防线 |
@@ -47,7 +48,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 ```
 你的 Agent（DSH / Claude Code / 其他 MCP 宿主）
    │
-   ├── MCP server（独立进程）：10 个记忆工具 + 统一提交入口 + outbox + 任务账本
+   ├── MCP server（独立进程）：11 个记忆工具 + 统一提交入口 + outbox + 任务账本
    │
    └── [仅 DSH] dsh-lm-capture 插件
          会话结束 → 采集卡 + 提炼 job 文件 + 待派发通知（不直接 spawn）
@@ -65,7 +66,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 | 文件 | 用途 |
 |---|---|
 | `memory.db` | SQLite + FTS5 + 向量 + outbox + 任务账本 |
-| `current.md` | 注入层索引（置顶全文 + 一行指针；写失败时 EXISTS 重试自愈） |
+| `current.md` | 导航索引（每条记忆一行指针——**不含记忆正文**；实际内容由 memory_recall 按需提供） |
 | `log.jsonl` / `changes.jsonl` | 无内容审计流 / 带摘要的变更热流 |
 | `pending-*.jsonl` | 采集卡、提炼候选、待派发任务队列（rename 快照崩溃恢复） |
 | `extraction-jobs/` | 任务文件、`receipts/` 回执、`failed/` 归档 |
@@ -156,7 +157,11 @@ claude mcp add lm_memory -s user -- node /path/to/lm-memory/server/memory-server
 
 ### DSH
 
-正式版 `0.19.8`（GitHub Release 附安装包；npm 同名版本同步发布）。先核对 DSH 版本满足 `>=0.2.2-rc.3 <0.3.0`；在隔离环境打开 **插件 → 添加插件**，输入 `file:` 加下载到的 `dsh-lm-memory-0.19.9.tgz` 绝对路径（Windows 例：`file:C:/LM-Test/dsh-lm-memory-0.19.9.tgz`），按宿主提示重启。包只包含插件；安装依赖可能需要联网，且插件仍需要独立 Node.js ≥22.16。不要因此同意不明构建脚本或版本兼容豁免。
+## 2.0 RC 安装
+
+2.0.0-rc.1 安装包 `dsh-lm-memory-2.0.0-rc.1.tgz`（SHA256 见 docs/eval-report-2.0-rc.md）。管理页双凭证鉴权与 11 个记忆工具行为同下；限定擦除与重学授权经管理页操作。
+
+正式版 `0.19.8`（GitHub Release 附安装包；npm 同名版本同步发布）。先核对 DSH 版本满足 `>=0.2.2-rc.3 <0.3.0`；在隔离环境打开 **插件 → 添加插件**，输入 `file:` 加下载到的 `dsh-lm-memory-0.19.8.tgz` 绝对路径（Windows 例：`file:C:/LM-Test/dsh-lm-memory-0.19.8.tgz`），按宿主提示重启。包只包含插件；安装依赖可能需要联网，且插件仍需要独立 Node.js ≥22.16。不要因此同意不明构建脚本或版本兼容豁免。
 
 0.19.8 的默认行为与 0.17.3 相同：按 Git 仓库隔离的项目记忆、用户确认结论/修复经验、事实有效日期、任务候选提示，全部需要显式开启，默认关闭，说明与限制见 `docs/project-memory.md`。相对 0.19.7：项目 server 转发 `LM_EMBED_CACHE`（嵌入模型缓存可跨项目库共享）；阶段 B 验收器修复假阳性并重跑（见 `docs/acceptance/`）。
 
@@ -235,7 +240,7 @@ LoCoMo runner 的凭据走 `BENCH_BASE_URL` / `BENCH_API_KEY` / `BENCH_LLM`，�
 
 ## 已知边界
 
-- 遗忘这套是使用反馈 TTL，不是验证过的遗忘模型。反馈依赖宿主如实报告；置顶全文和启动索引的使用不计入。生产库还没有 dormant 样本，误休眠率和恢复率没有数据。
+- 遗忘这套是使用反馈 TTL，不是验证过的遗忘模型。反馈依赖宿主如实报告；导航指针和启动索引的使用不计入。生产库还没有 dormant 样本，误休眠率和恢复率没有数据。
 - 同会话的明确纠正能自动取代（要逐字引文），跨会话矛盾还是靠冲突扫描发现、人工复核，不做自动改写；语义改写后的同文防复活不保证。
 - `event_date` 是稳定的观察锚，不等于考证过的事件日。旧数据回填自创建日，会有偏差；`memory_remember` 可以显式传。
 - 没有独立 holdout 上的同条件竞品对照；judge 和答题是同一个模型；bench 摄入不等于生产链路。BM25 实验有个字符类缺陷待修。
@@ -270,3 +275,18 @@ node scripts/conflict-dryrun.mjs        # 冲突扫描（只读）
 ## License
 
 MIT
+
+## 2.0 Release Candidate 新能力
+
+2.0 在 v0.19.9 的可靠性基础上补齐了记忆的**权威与生命周期**闭环（详见 [Release Notes](docs/release-notes-2.0-rc.md) 与 [SECURITY.md](SECURITY.md)）：
+
+| 能力 | 说明 |
+|---|---|
+| 来源权威（Evidence） | 每条记忆与来源证据原子绑定。证据被撤销后，派生记忆在任何读取路径**立即不可提供**——不依赖后台清理，深链/环/缺失全部 fail-closed |
+| 遗忘闭环 | 内容级防复活（同内容重写终态拒绝）+ 任务级来源撤销 + **可信重学授权**（用户在管理页显式授权可重新学习被遗忘内容，Agent 无法自代授权） |
+| 限定物理擦除 | 管理页按会话或单条物理删除（双保险确认）；防复活约束保留，撤销权威不受影响 |
+| 情景记忆 | 按宿主事件边界把长会话切分为情景条目（纯规则，零 LLM 成本）——评测中召回显著优于整段切分 |
+| 记忆库主身份 | 库级 UUID 随库文件走：换目录、恢复备份后身份连续；副本双活有告警不自动合并 |
+| 窗口感知休眠 | 用户显式声明的有效期（`expires_at`）优先于类型宽限期；未声明走原公式（零行为变化） |
+| 多证据聚合检索 | 召回命中的关联记忆按一跳衰减权重排序返回（携带关联路径证据）；已撤销/失效/被取代记忆不参与联想 |
+| 管理页安全 | 会话+宿主双凭证鉴权、OPTIONS 严格预检、限定擦除双保险确认——安全模型详见 SECURITY.md |

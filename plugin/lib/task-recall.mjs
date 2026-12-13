@@ -85,6 +85,8 @@ export function createTaskRecallHook(config, memoryDir, lookup = undefined) {
   // Exact, explicit consent for individual sessions. Not a database ACL.
   const sessions = Array.isArray(options?.sessionIds) && options.sessionIds.length <= 32
     ? new Set(options.sessionIds.filter(id => typeof id === 'string' && id && id.length <= 160)) : new Set();
+  // M0-A 决策记录：本钩子只做本地 SQLite 只读召回（worker env:{} 零环境，无任何网络出口），与远程开关的
+  // 耦合是 v0.15 起的保守策略；授权本身由 enabled+sessionIds 显式名单承载，M0 分路径治理下维持现状不改行为。
   if (options?.enabled !== true || !sessions.size || config?.allowRemote === false ||
       process.env.LM_REMOTE_DISABLED === '1') return null;
   lookup ??= createTaskLookup(scoped ? undefined : path.join(memoryDir, 'memory.db'));

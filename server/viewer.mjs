@@ -2,7 +2,6 @@
 // lm-memory viewer —— 本地记忆管理页（薄壳：业务逻辑全部经 MCP 走 memory-server）
 // 用法: node viewer.mjs [端口=7640]   只绑 127.0.0.1，本机个人工具
 import http from "node:http";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -11,13 +10,16 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { fileURLToPath } from "node:url";
 import { findConflictPairs, buildReviewPrompt, parseReview } from "./conflict.mjs";
+import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
+import { resolveRuntimePolicy } from "../plugin/lib/settings.mjs"; // M0-A：viewer 远程授权门读同一份显式授权文件（实时）
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断 SQL（v2 反向传播语义——自包含 WITH）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")"; // 外审收口令 FIX-1B/3：dormant/graph/history 统一接入（含环/multi-origin/悬空 fail-closed）
 
 const PORT = Number(process.argv[2] || 7640);
-// S2（SEC-PATCH-01）：会话凭证——启动时 crypto 随机生成（独立、不可猜测），不落 env、不进 URL 持久形态；
-// 经凭证文件（0600）交付给插件面板链接（?s= 引导）→ Set-Cookie 建立浏览器会话。
-// SEC-FIX-1：宿主通道独立凭证——Origin 可被非浏览器进程任意伪造，不能单独作为免鉴权权威；
-// dsh-app://app 的请求必须再携带 X-Viewer-Host: <hostToken>（经 DSH bridge 下发给宿主面板），
-// 双要素（Origin 形态 + 宿主持有凭证）才走宿主通道。两凭证独立用途独立值。
+// SEC-PORT-01：会话与宿主双凭证（v0.19.9 已验收实现移植——iii-b 会话层同款）
+// sessionToken：管理页会话（?s= 引导 → Set-Cookie HttpOnly/SameSite=Strict）；
+// hostToken：宿主面板通道（Origin=dsh-app://app 形态 + X-Viewer-Host 实际权威双要素——Origin 可伪造不单独免鉴权）。
+import crypto from "node:crypto";
 const VIEWER_SESSION_TOKEN = crypto.randomBytes(32).toString("base64url");
 const VIEWER_HOST_TOKEN = crypto.randomBytes(32).toString("base64url");
 const MEM_DIR = process.env.LM_MEMORY_DIR || path.join(os.homedir(), ".dsh", "memory");
@@ -33,7 +35,11 @@ async function call(name, args) {
     mcp = new Client({ name: "viewer", version: "0.1" });
     await mcp.connect(new StdioClientTransport({
       command: process.execPath, args: [SERVER],
-      env: { ...process.env, LM_MEMORY_DIR: MEM_DIR },
+      // M0-A (R2-3/T1)：server 子进程 env 白名单收窄（server/child-env.mjs）——不再全量透传 viewer 宿主 env；
+      // extract 路径授权实时判定（settings.json × 事实源 remote-policy.json）；未授权 → server 子进程被禁远。
+      // M0-A-R4 (P0-01, I1)：正向通道 = LM_POLICY_SOURCE（YAML 授权事实源的位置，非授权内容），
+      // 子进程每次判定实时读取；LM_REMOTE_PATHS 快照通道已废除（不注入不消费）。
+      env: childEnv(process.env, { allowRemote: resolveRuntimePolicy(MEM_DIR, "extract").allowed, keyEnv: "ZAI_CODING_CN_API_KEY", forward: ["LM_POLICY_SOURCE"], set: { LM_MEMORY_DIR: MEM_DIR } }),
     }));
   }
   try {
@@ -44,15 +50,27 @@ async function call(name, args) {
 }
 const ro = () => new DatabaseSync(DB_PATH, { readOnly: true });
 const rw = () => { const d = new DatabaseSync(DB_PATH); d.exec("PRAGMA busy_timeout=5000;"); return d; };
-const ZAI_KEY = () => fs.readFileSync(path.join(os.homedir(), ".dsh/.credentials.yaml"), "utf8").match(/ZAI_CODING_CN_API_KEY:\s*(\S+)/)?.[1];
-async function llm(prompt) {
-  if (process.env.LM_REMOTE_DISABLED === "1") return ""; // v0.15.1 系统级禁外发：本地模式下画像/冲突复核降级为空结果，不外呼
-  const key = ZAI_KEY(); if (!key) return "";
+// M0-A (R1-2/E3/E4 + T1/T5, ADR-0001)：viewer 远程处理分路径授权门 ——
+// LM_REMOTE_DISABLED 是最外层刹车；「未禁远」不再等于放行（手动 node viewer.mjs 时 env 无禁远标记，
+// 旧版即恢复外发）。授权事实源 = settings.json × remote-policy.json（实时读，撤销即时生效）；
+// LM_REMOTE_PATHS env 快照通道已废除（M0-A-R4 P0-01），历史 env 残留不构成放行（T5/I1）。
+// profile 与 conflictReview 是两条独立路径：Viewer 显式触发 ≠授权——必须对应路径显式 enabled 才外呼（T1 六条第 6 条）。
+// M0-A-R3（需求6）：GET /api/conflicts 永不触发远程复核（即使已授予 conflictReview）——远程复核只走显式 POST。
+const remoteAuthorized = (path) => resolveRuntimePolicy(MEM_DIR, path).allowed;
+// M0-A (R2-1/2)：ZAI_KEY 去 ~/.dsh/.credentials.yaml 直读 —— 凭据仅 env 来源（未声明来源 = 无凭据 = 不外呼）。
+// M0-A-R3（需求8）+ R4（P1-04）：凭据-端点绑定 —— ZAI 凭据只发往其绑定端点（端点硬编码 = 可信表内绑定，
+// 构造上成立）；fetch redirect:'error' —— 可信端点不应重定向，任何重定向都是异常：不跟随、凭据不外泄。
+const ZAI_KEY = () => process.env.ZAI_CODING_CN_API_KEY;
+async function llm(prompt, path) {
   for (let i = 0; i < 2; i++) {
+    // M0-A-R3（需求5 + 矩阵 M6）：每次外呼（含重试）前实时重验分路径授权与凭据——第一次失败后撤销 → 重试被拒。
+    if (!remoteAuthorized(path)) return ""; // 对应路径无显式授权即不外呼（画像/冲突复核降级为空结果，不外呼）
+    const key = ZAI_KEY(); if (!key) return "";
     try {
       const r = await fetch("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: prompt }], max_tokens: 8000, temperature: 0.2 }),
+        redirect: "error", // P1-04（I6）：重定向不得绕过凭据-端点绑定——硬编码可信端点，重定向即失败
       });
       const t = (await r.json()).choices?.[0]?.message?.content ?? "";
       if (t) return t;
@@ -72,7 +90,7 @@ async function genProfile() {
 - 结尾列 6-12 个关键词 chips（用、分隔）
 
 记忆库：
-${body}`);
+${body}`, "profile");
   const rec = { summary: out.trim(), generated_at: new Date().toISOString() };
   try { const d = rw(); d.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); d.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile', ?)").run(JSON.stringify(rec)); } catch {}
   return rec;
@@ -106,12 +124,25 @@ const saveConflictReview = (oldR, newR, verdict) => {
 //裁决接口的重校验数据源：与列表页同一套规则（不触发模型复核，只取规则候选）
 const conflictCandidatesCurrent = () => findConflictPairs(ro(), { maxPairs: 20 }).pairs;
 
-async function conflictCandidates() {
+// M0-A-R3（需求6 + 矩阵 M9）：GET /api/conflicts 的数据源 —— 只做规则扫描 + 已缓存结论回放，
+// 绝不发起模型复核（即使 conflictReview 已授权）——远程复核只走显式 POST /api/conflicts/review。
+function conflictCandidates() {
   const r = findConflictPairs(ro(), { maxPairs: 20 });
   const pairs = r.pairs.map((p) => ({ ...p, verdict: conflictReviewVerdict(p.old, p.new) }));
-  const pending = pairs.filter((p) => p.verdict === null);
-  if (pending.length && llmAvailable()) {
-    const raw = await llm(buildReviewPrompt(pending));
+  return {
+    total: pairs.length,
+    needAction: pairs.filter((p) => p.verdict === "superseded").length,
+    unreviewed: pairs.filter((p) => p.verdict === null).length,
+    pairs,
+  };
+}
+// 显式复核（仅 POST /api/conflicts/review 调用）：先过授权门与凭据门，再对未复核候选发起模型复核。
+// M0-A-R3（需求5）：每次外呼前经 llm() 内部实时重验授权（重试同样复核）。
+async function conflictCandidatesReviewed() {
+  const result = conflictCandidates();
+  const pending = result.pairs.filter((p) => p.verdict === null);
+  if (pending.length && llmAvailable("conflictReview")) {
+    const raw = await llm(buildReviewPrompt(pending), "conflictReview");
     const verdicts = parseReview(raw, pending.length);
     if (verdicts) {
       // v.i 是模型答的候选下标（buildReviewPrompt 按 pending 顺序编号），
@@ -125,14 +156,10 @@ async function conflictCandidates() {
       // 未拿到判定的残余（模型漏答）保持 null
     }
   }
-  return {
-    total: pairs.length,
-    needAction: pairs.filter((p) => p.verdict === "superseded").length,
-    unreviewed: pairs.filter((p) => p.verdict === null).length,
-    pairs,
-  };
+  return conflictCandidates();
 }
-function llmAvailable() { try { return !!ZAI_KEY(); } catch { return false; } }
+// M0-A-R3：授权门先行 —— 仅显式 POST /api/conflicts/review 走复核通道；通道内先过授权门（实时）+ 凭据门。
+function llmAvailable(path) { if (!remoteAuthorized(path)) return false; try { return !!ZAI_KEY(); } catch { return false; } }
 
 const KIND_META = {
   preference: ["偏好", "#c8402e"], fact: ["事实", "#2563eb"], procedure: ["经验", "#0f766e"],
@@ -296,7 +323,10 @@ window.loadConflicts = async () => {
   try {
     const d = await (await fetch("/api/conflicts")).json();
     if (!d.total) { box.innerHTML = '<div class="content"><span class="meta">冲突扫描：没有疑似过时的候选对，库是干净的。</span></div>'; return; }
-    if (d.unreviewed > 0) { box.innerHTML = '<div class="content"><span class="meta">冲突扫描：' + d.total + ' 对候选，其中 ' + d.unreviewed + ' 对待复核（无模型通道，稍后再试）。</span></div>'; return; }
+    if (d.unreviewed > 0) { // M0-A-R3：列表只回显已缓存结论；模型复核必须显式点击（POST /api/conflicts/review 唯一复核入口）
+      box.innerHTML = '<div class="content"><span class="meta">冲突扫描：' + d.total + ' 对候选，其中 ' + d.unreviewed + ' 对待复核。</span> <a style="cursor:pointer;text-decoration:underline dotted" onclick="reviewConflicts(this)">用模型复核（显式触发，需已授权 conflictReview）</a></div>';
+      return;
+    }
     const superseded = d.pairs.filter((p) => p.verdict === "superseded");
     const row = (p) => '<div class="prow"><span class="dot" style="background:' + (KCOL[p.old.kind] ?? "#666") + '"></span><div class="profile-content">#' + p.old.id + " " + esc(p.old.snippet) + " → 建议 #" + p.new.id + " 接棒</div></div>";
     box.innerHTML = d.needAction === 0
@@ -305,6 +335,12 @@ window.loadConflicts = async () => {
   } catch (e) {
     box.innerHTML = '<div class="content"><span class="meta">冲突复核失败：' + esc(String(e?.message ?? e)) + "</span></div>";
   }
+};
+// M0-A-R3：显式模型复核（POST /api/conflicts/review）——列表 GET 永不自动触发远程复核（需求6）。
+window.reviewConflicts = async (el) => {
+  if (el) { el.textContent = "复核中…"; }
+  try { await fetch("/api/conflicts/review", { method: "POST" }); } catch {}
+  loadConflicts();
 };
 window.loadDormant = async () => {
   const d = await (await fetch("/api/dormant")).json();
@@ -601,8 +637,9 @@ window.loadProfile = async () => {
       + (rest.length ? '<details class="group-more"><summary>展开其余 ' + rest.length + ' 条</summary><div class="plist">' + rest.map(chip).join("") + '</div></details>' : '') + '</section>';
   };
   const c = d.cached;
+  const withheldNote = d.cached_withheld ? '<p class="section-note">历史画像缓存因库内存在已失效来源暂不可展示（来源有效性无法确认，fail-closed）；重新生成将仅基于当前有效记忆。</p>' : "";
   const notice = '<p class="section-note">画像是生成时的快照，可能过期或不准确，请以原始条目为准。生成或重新生成时，最多 1000 条有效记忆的类别与内容（截取前 30000 字符）会发送至智谱开放平台外部模型，请确认隐私风险。</p>';
-  const llmBlock = '<section class="pcard"><div class="genbar"><button onclick="regenProfile(this)">' + (c && c.summary ? '重新生成' : '生成 LLM 画像') + '</button><span class="meta">' + (c && c.summary ? '生成于 ' + esc((c.generated_at || "").slice(0, 16).replace("T", " ")) : '尚未生成') + '</span></div>' + notice + (c && c.summary ? '<div class="psummary">' + fmt(c.summary) + '</div>' : '') + '</section>';
+  const llmBlock = '<section class="pcard"><div class="genbar"><button onclick="regenProfile(this)">' + (c && c.summary ? '重新生成' : '生成 LLM 画像') + '</button><span class="meta">' + (c && c.summary ? '生成于 ' + esc((c.generated_at || "").slice(0, 16).replace("T", " ")) : '尚未生成') + '</span></div>' + withheldNote + notice + (c && c.summary ? '<div class="psummary">' + fmt(c.summary) + '</div>' : '') + '</section>';
   el.innerHTML = '<h2 class="section-title">画像概览</h2>' + llmBlock
     + '<h2 class="section-title">原始记忆条目</h2><p class="section-note">按记忆类别分组；每组默认显示 5 条，可展开查看更多。</p>'
     + '<div class="two">' + card("偏好", d.preferences) + card("待办", d.todos) + '</div>'
@@ -665,10 +702,8 @@ http.createServer(async (req, res) => {
       }
     }
     if (!["127.0.0.1", "localhost", "[::1]", ""].includes(hostName)) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden host"); }
-    // SEC-FIX-1 微调：OPTIONS 预检——X-Viewer-Host 为自定义头，标准 CORS 的跨端口请求会先发预检。
-    // 严格限定：仅宿主第一方（dsh-app://app）+ 本机 Host 的 OPTIONS 获得预检响应（204 空体——
-    // 不返回任何记忆内容），Allow-Headers 严格枚举；实际 GET/POST 的会话/宿主凭证校验不受影响
-    // （预检只回答「允许哪些头」，凭证校验在后续真实请求上照常执行）。其余 Origin 的 OPTIONS 403。
+    // SEC-PORT-01：OPTIONS 预检（X-Viewer-Host 自定义头触发标准 CORS 预检）——严格限定合法宿主，
+    // 204 空体零数据；其余 Origin 403；预检不影响实际请求的会话/宿主凭证校验。
     if (req.method === "OPTIONS") {
       if (TRUSTED_APP) {
         res.writeHead(204, {
@@ -683,43 +718,32 @@ http.createServer(async (req, res) => {
       res.writeHead(403, { "Content-Type": "text/plain" });
       return res.end("forbidden origin");
     }
-    // ===== S2（SEC-PATCH-01）：会话凭证层——补「无 Origin 头的本机进程直连」缺口 =====
-    // v0.16-0.17.3 的 Origin/Host 校验只约束浏览器行为（跨站/跨域/rebinding）；无 Origin 头的请求
-    // （curl/脚本直连）不受 Origin 层约束。会话凭证 = 启动时 crypto 随机生成（不可猜测），
-    // 经凭证文件（0600，仅本机同用户可读）→ 插件面板链接 ?s= 参数交付 → 首访 Set-Cookie
-    // （HttpOnly + SameSite=Strict，跨站请求不带）建立会话。区分于旧 LM_VIEWER_STARTUP_KEY
-    // （仅 /api/version 回显、零消费的启动识别标记——v0.19.9 起移除回显）。
-    const isApi = u.pathname.startsWith("/api/");
-    const isPage = req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic");
-    if (isApi && u.pathname !== "/api/version") { // 版本探测免鉴权（插件升级链依赖；startupKey=实例指纹非凭证，见下）
-      // 宿主通道双要素：Origin=dsh-app://app（形态）+ X-Viewer-Host 持有宿主凭证（实际可信访问权威）——
-      // SEC-FIX-1：仅凭 Origin 免鉴权被外审 HTTP 实验证伪（Origin 可被进程伪造）。
+    // SEC-PORT-01：会话层——/api/*（除 /api/version 探测）要求会话 cookie 或宿主双要素；
+    // 无 Origin 头的本机进程直连读写缺口闭合（v0.16-0.17.3 Origin/Host 层只约束浏览器行为）。
+    if (u.pathname.startsWith("/api/") && u.pathname !== "/api/version") {
       const cookieHeader = String(req.headers.cookie || "");
       const sessionMatch = /(?:^|;\s*)viewer_session=([A-Za-z0-9_-]+)/.exec(cookieHeader);
       const sessionOk = sessionMatch && sessionMatch[1] === VIEWER_SESSION_TOKEN;
       const hostOk = TRUSTED_APP && String(req.headers["x-viewer-host"] ?? "") === VIEWER_HOST_TOKEN;
       if (!sessionOk && !hostOk) {
-        res.removeHeader("Access-Control-Allow-Origin"); // S2：401 不回显 ACAO（无凭证请求不获得任何 CORS 放行信号）
-        return json({ error: "unauthorized: 请从 DSH 插件面板重新打开管理页以建立会话。" }, 401); // 凭证不出现在响应（不含 token 值）
+        res.removeHeader("Access-Control-Allow-Origin"); // 401 不回显 ACAO（无凭证请求不获得 CORS 放行信号）
+        return json({ error: "unauthorized: 请从 DSH 插件面板重新打开管理页以建立会话。" }, 401); // 凭证不出现在响应
       }
     }
-    if (isPage) { // 会话建立：仅接受 ?s= 凭证参数（不回显 token；302 到干净 URL 防历史/引用泄漏）
+    if (req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic")) {
+      // SEC-PORT-01：?s= 引导建立会话（302 到干净 URL——token 不留 URL）；生命周期=viewer 实例（可重复引导，非一次性）
       const sParam = u.searchParams.get("s");
       if (sParam !== null) {
         if (sParam !== VIEWER_SESSION_TOKEN) { res.writeHead(403, { "Content-Type": "text/plain" }); return res.end("forbidden session"); }
         res.writeHead(302, { "Location": "/", "Set-Cookie": `viewer_session=${VIEWER_SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
         return res.end();
       }
-    }
-    if (req.method === "GET" && (u.pathname === "/" || u.pathname === "/classic")) {
       const body = u.pathname === "/classic" || !CONSOLE_PAGE ? PAGE : CONSOLE_PAGE;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       return res.end(body);
     }
     // v0.10 版本端点：供插件探测旧版 viewer 并自动升级重启（detached 进程 app 重启杀不掉）
-    // S2 澄清：startupKey = 实例指纹（version+memoryDir+remoteDisabled 的 sha256，matchesViewer 升级探测必需）
-    // ——属「启动识别标记」非访问鉴权凭证，可回显；真正的鉴权=上方会话层（cookie 校验）。
-    // 本端点不含会话凭证值（token 只存在于 Set-Cookie 通道与 0600 凭证文件）。
+    // SEC-PORT-01 澄清：startupKey=实例指纹（matchesViewer 升级探测必需）非访问凭证，保留回显。
     if (req.method === "GET" && u.pathname === "/api/version") {
       return json({ version: PKG_VERSION, pid: process.pid, startupKey: process.env.LM_VIEWER_STARTUP_KEY ?? null });
     }
@@ -742,25 +766,38 @@ http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && u.pathname === "/api/graph") { // v0.12 图谱页数据：active 节点 + edges 边
       const d = ro();
-      const nodes = d.prepare("SELECT id, kind, content, pinned FROM memories WHERE status='active'").all()
+      // III-B（启动令 §五/§六）Viewer 读侧权威过滤 + FIX-3 统一阻断集（read-guard.mjs 同源——环/multi-origin/悬空 fail-closed）
+      const nodes = d.prepare(`SELECT id, kind, content, pinned FROM memories WHERE status='active' AND ${READ_GUARD}`).all()
         .map((m) => ({ id: m.id, kind: m.kind, pinned: !!m.pinned, label: String(m.content).replace(/\s+/g, " ").trim().slice(0, 18), tip: String(m.content).replace(/\s+/g, " ").trim().slice(0, 90) }));
       const links = d.prepare("SELECT src AS source, dst AS target, rel, weight FROM edges").all();
       const byRel = {};
       for (const l of links) byRel[l.rel] = (byRel[l.rel] ?? 0) + 1;
       return json({ nodes, links, byRel });
     }
-    if (req.method === "GET" && u.pathname === "/api/dormant") {
-      const rows = ro().prepare("SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' ORDER BY updated_at DESC LIMIT 200").all();
+    if (req.method === "GET" && u.pathname === "/api/dormant") { // III-B FIX-1B（外审红绿灯2）：dormant 视图同权威判定——失效休眠记忆不提供（旧实现裸 SELECT 外审实锤返回）
+      const rows = ro().prepare(`SELECT id, version, kind, content, tags, updated_at, hit_count, pinned FROM memories WHERE status='dormant' AND ${READ_GUARD} ORDER BY updated_at DESC LIMIT 200`).all();
       return json({ items: rows, total: rows.length });
     }
+    // M0-A-R3（需求6，加固 R1-2/E4）：GET /api/conflicts 永不触发远程复核 —— 只回规则候选 + 已缓存结论
+    //（即使 conflictReview 已授权：列表渲染是浏览行为，不是复核授权行为）；远程复核只走显式 POST /api/conflicts/review。
     if (req.method === "GET" && u.pathname === "/api/conflicts") { // v0.14.2 候选对 + 缓存化复核结果
-      return json(await conflictCandidates());
+      return json(conflictCandidates());
+    }
+    if (req.method === "POST" && u.pathname === "/api/conflicts/review") { // M0-A-R3：显式模型复核（唯一会触发 conflictReview 外呼的冲突入口）
+      const r = await conflictCandidatesReviewed();
+      auditViewer("conflict_review_manual", { total: r.total, unreviewed: r.unreviewed });
+      return json(r);
     }
     if (req.method === "GET" && u.pathname === "/api/profile") {
       const all = Array.isArray(await call("memory_list", { limit: 1000 })) ? await call("memory_list", { limit: 1000 }) : [];
       const by = (k) => all.filter((m) => m.kind === k);
+      // III-B FIX-1C（外审红绿灯2）：库内存在失效事实（物化失效位>0 或失效锚>0）时，历史画像缓存的新鲜度
+      // 无法确认（缓存生成于撤销前、无逐条来源可验证性）→ 不提供旧缓存（fail-closed）；实时分类列表保持正常。
+      const failFacts = ro().prepare("SELECT (SELECT COUNT(*) FROM memories WHERE invalidated=1) + (SELECT COUNT(*) FROM pending_invalidations) AS n").get().n;
+      const cachedRaw = cachedProfile();
+      const cached = failFacts > 0 ? null : cachedRaw;
       return json({
-        cached: cachedProfile(),
+        cached, cached_withheld: failFacts > 0 && !!cachedRaw,
         identity: by("fact"), preferences: by("preference"), todos: by("todo"),
         procedures: by("procedure"), episodes: by("episode").sort((a, b) => String(b.updated_at || b.date || "").localeCompare(String(a.updated_at || a.date || "")) || b.id - a.id).slice(0, 5),
       });
@@ -771,7 +808,9 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && u.pathname.startsWith("/api/history/")) {
       const id = Number(u.pathname.split("/").pop());
       const db = ro();
-      const rows = db.prepare("SELECT id, version, status, content, updated_at FROM memories WHERE id = ? OR supersedes = ? OR (supersedes IS NOT NULL AND supersedes IN (SELECT id FROM memories WHERE id = ?)) ORDER BY version").all(id, id, id);
+      // III-B：Viewer 版本链视图同权威判定（正常读取安全不延期——失效版本不提供）+ FIX-3 统一阻断集
+      const rows = db.prepare(`SELECT id, version, status, content, updated_at FROM memories WHERE (id = ? OR supersedes = ? OR (supersedes IS NOT NULL AND supersedes IN (SELECT id FROM memories WHERE id = ?)))
+        AND ${READ_GUARD} ORDER BY version`).all(id, id, id);
       return json(rows);
     }
     if (req.method === "POST") {
@@ -783,12 +822,77 @@ http.createServer(async (req, res) => {
         return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
       }
       if (u.pathname === "/api/forget") {
-        const r = await call("memory_forget", { id: body.id, reason: "viewer" });
-        return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
+        // M0-B B-A（B8/D-17）：viewer 写路径必须携带 expected_version——缺失 400；不符由 server 侧写锁事务内 CAS 拒绝 → VERSION_CONFLICT → 409
+        const ev = Number(body.expected_version);
+        if (!Number.isSafeInteger(ev) || ev <= 0) return json({ ok: false, msg: "缺少/非法 expected_version（乐观并发必填，请刷新页面）" }, 400);
+        const r = await call("memory_forget", { id: body.id, reason: "viewer", expected_version: ev });
+        const msg = String(r).slice(0, 80);
+        return json({ ok: msg.includes("OK"), msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 200);
+      }
+      // SEC-MC-1B.2：重学授权——用户显式操作（宿主 UI 面）解除该内容的防复活约束（一次性）。
+      // 只写 relearn_grants（Agent 工具面无任何写入通道——模型不可自代授权）。hash 从库行派生，不采信请求原文。
+      if (u.pathname === "/api/relearn-grant") {
+        // FIX-A（RC 最终冻结令）：重学授权签发入口停用 501——不再开发可信重学协议。
+        // research 实现+表结构保留（不可达路径），消费端同步取消例外。
+        return json({ ok: false, msg: "重学授权签发入口已停用（RC 安全冻结——suppression 约束不可解除）" }, 501);
+        const dbw = rw();
+        if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
+        const row = dbw.prepare("SELECT content FROM memories WHERE id=?").get(Number(body.id));
+        if (!row) return json({ ok: false, msg: "id 不存在" }, 404); // MC-4（操作权威核查）：不存在 id 的授权请求 404 拒绝——不抛未处理异常
+        const h = crypto.createHash("sha256").update(String(row.content).normalize("NFKC").replace(/\s+/g, " ").trim()).digest("hex"); // 对齐 server contentHash 规范化
+        dbw.prepare("INSERT INTO relearn_grants (hash, granted_at, granted_via, granted_session) VALUES (?, ?, 'viewer-user', NULL) ON CONFLICT(hash) DO UPDATE SET granted_at=excluded.granted_at, granted_session=NULL, consumed_at=NULL").run(h, new Date().toISOString()); // G4：granted_session 由首条合法写入的会话声明（消费端绑定校验）
+        dbw.close();
+        auditViewer("relearn_grant_issued", { hashPrefix: String(h).slice(0, 8), via: "viewer-user" }); // MC-4：管理操作审计在场性（授权发放可审计）
+        return json({ ok: true, msg: "已授权重新学习（一次性，下次提交生效）" });
+      }
+      // MC-5：限定范围 Purge——用户显式授权的物理擦除（宿主 UI 面专属；MCP 工具面无 purge——不可逆擦除不交 Agent）。
+      // 危险操作双保险：confirm:true 强制 + scope 白名单；session 归属经 tags session: 标记（instr 形态）；
+      // 派生索引随行同事务清理（FTS/passage/edges/deps/provenance）——evidence 权威行保留（撤销语义独立），
+      // suppression 保留（purge 后同内容重写仍拒——隐私防复活不因擦除失效）。
+      if (u.pathname === "/api/purge") {
+        // G2（RC-CLOSE 安全降级）：Purge 管理入口关闭——不支持完整来源归属核查前的物理擦除入口。
+        // research 实现保留为未启用模块（代码保留不删除）。Forget 能力不受影响。
+        return json({ ok: false, msg: "Purge 入口已停用（RC 安全降级——待来源归属与防复活完整保障后重新启用）" }, 501);
+        const dbw = rw();
+        if (!dbw) return json({ ok: false, msg: "库不可写" }, 500);
+        try {
+          dbw.exec("BEGIN IMMEDIATE");
+          let ids = [];
+          if (body.scope === "session") {
+            const sid = String(body.sessionId ?? "");
+            if (!sid || /[,'"\\]/.test(sid)) { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "非法 sessionId" }, 400); }
+            ids = dbw.prepare("SELECT id FROM memories WHERE instr(','||tags||',', ',session:'||?||',')>0").all(sid).map((r) => r.id);
+          } else if (body.scope === "memory") {
+            const mid = Number(body.id);
+            if (!Number.isSafeInteger(mid) || mid <= 0) { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "非法 id" }, 400); }
+            ids = [mid];
+          } else { dbw.exec("ROLLBACK"); dbw.close(); return json({ ok: false, msg: "scope 必须是 session / memory" }, 400); }
+          let purged = 0;
+          for (const mid of ids) {
+            const row = dbw.prepare("SELECT content, tags FROM memories WHERE id=?").get(mid);
+            if (!row) continue;
+            // FTS 索引行由 mem_ad（AFTER DELETE）触发器自动删除——不发手动 'delete' 命令
+            //（双重删除会对不存在的索引行再次 delete → fts5 corrupt——MC-5 测试实锤）
+            dbw.prepare("DELETE FROM memories WHERE id=?").run(mid);
+            try { dbw.prepare("DELETE FROM passage_vectors WHERE memory_id=?").run(mid); } catch {}
+            try { dbw.prepare("DELETE FROM edges WHERE src=? OR dst=?").run(mid, mid); } catch {}
+            try { dbw.prepare("DELETE FROM memory_evidence_deps WHERE memory_id=?").run(mid); } catch {}
+            try { dbw.prepare("DELETE FROM provenance WHERE memory_id=?").run(mid); } catch {}
+            purged++;
+          }
+          dbw.exec("COMMIT");
+          dbw.close();
+          auditViewer("purge_executed", { scope: body.scope, purged, sessionId: body.sessionId ?? null });
+          return json({ ok: true, msg: `已物理擦除 ${purged} 条（防复活约束保留）` });
+        } catch (e) { try { dbw.exec("ROLLBACK"); dbw.close(); } catch {} return json({ ok: false, msg: `purge 失败: ${String(e.message).slice(0, 60)}` }, 500); }
       }
       if (u.pathname === "/api/lifecycle") {
-        const r = await call("memory_pin", { id: body.id, action: body.action, reason: "viewer" });
-        return json({ ok: String(r).includes("OK"), msg: String(r).slice(0, 80) });
+        // M0-B B-A（B8/D-17）：同上——pin/wake/unpin 全部经 expected_version 乐观并发（server 侧 IB-1 事务内 CAS）
+        const ev = Number(body.expected_version);
+        if (!Number.isSafeInteger(ev) || ev <= 0) return json({ ok: false, msg: "缺少/非法 expected_version（乐观并发必填，请刷新页面）" }, 400);
+        const r = await call("memory_pin", { id: body.id, action: body.action, reason: "viewer", expected_version: ev });
+        const msg = String(r).slice(0, 80);
+        return json({ ok: msg.includes("OK"), msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 200);
       }
       if (u.pathname === "/api/conflict/resolve") {
         // v0.19.4 复审加固：判定白名单、候选对重校验、乐观并发、写后审计。
@@ -811,19 +915,25 @@ http.createServer(async (req, res) => {
           return json({ ok: false, msg: `旧条版本已变化（当前 v${oldRow.version}），请刷新后重试` }, 409);
         if (expectNew !== newRow.version)
           return json({ ok: false, msg: `新条版本已变化（当前 v${newRow.version}），请刷新后重试` }, 409);
-        if (verdict === "superseded") {
-          // 版本校验下沉：expected_version 由 memory_forget 在写锁事务内原子比对；
-          // 版本冲突对客户端是 409（0.19.6 外审：失败不能伪装成 200）
-          const r = await call("memory_forget", { id: oldRow.id, reason: "conflict-adopt", expected_version: oldRow.version });
-          const msg = String(r).slice(0, 140);
-          if (!r.includes("OK")) return json({ ok: false, msg }, msg.startsWith("VERSION_CONFLICT") ? 409 : 502);
-          saveConflictReview(oldRow, newRow, verdict);
-          auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict: "superseded" });
-          return json({ ok: true, msg: "已采纳新说法，旧条转为历史（审计可查；默认召回不再返回）" });
+        // M0-B R-4：adopt/keep/unrelated 统一走 memory_resolve_conflict 双记录裁决事务（经常驻 MCP 子进程）——
+        // 双方版本 CAS（adopt 另含旧条 deleted + suppression）+ 结构化裁决记录（conflict_resolutions：
+        // verdict/ids/versions/epoch/reason 独立列）+ outbox conflict_resolve 同事务；任何一方失配整体回滚（零部分写入）。
+        // 旧实现「只调 memory_forget(old) + meta 缓存 + viewer 文件审计」的审计双流断口（D-09）由此关闭：
+        // 裁决审计唯一事实源 = conflict_resolutions 行 + outbox 事件（同事务），viewer 文件审计降级 best-effort（IB-5 ③ v1.1）。
+        const r = await call("memory_resolve_conflict", {
+          oldId: oldRow.id, newId: newRow.id, verdict: body.verdict,
+          oldExpectedVersion: expectOld, newExpectedVersion: expectNew,
+          // pairKey 由服务端规范化生成（R-4 二轮收口），caller 不再传递
+          reason: String(body.reason ?? "viewer").slice(0, 500),
+        });
+        const msg = String(r);
+        if (!msg.includes("OK")) {
+          const conflict409 = ["VERSION_CONFLICT", "STATUS_CONFLICT", "NOT_FOUND", "CAS_MISS", "BAD_IDS", "PAIR_CONFLICT"].some((k) => msg.startsWith(k));
+          return json({ ok: false, msg: msg.slice(0, 140) }, conflict409 ? 409 : 502);
         }
-        saveConflictReview(oldRow, newRow, verdict);
-        auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict });
-        return json({ ok: true, msg: verdict === "related" ? "已记录：两条都保留" : "已记录：判为无关，不再提示" });
+        try { saveConflictReview(oldRow, newRow, verdict); } catch (e) { console.error("[viewer] saveConflictReview failed (derived cache, resolution already committed):", e.message); } // R-6：派生缓存失败不得使已提交裁决误报失败
+        try { auditViewer("conflict_resolve", { old: oldRow.id, new: newRow.id, verdict: body.verdict }); } catch {} // best-effort（IB-5 ③：不伪装失败，不作为审计依据）
+        return json({ ok: true, msg: verdict === "superseded" ? "已采纳新说法，旧条转为历史（结构化裁决记录可查；默认召回不再返回）" : verdict === "related" ? "已记录：两条都保留" : "已记录：判为无关，不再提示" });
       }
       if (u.pathname === "/api/sleep") {
         const r = await call("memory_sleep", {});
@@ -876,18 +986,18 @@ http.createServer(async (req, res) => {
   } catch (e) { json({ error: String(e.message) }, 500); }
 }).listen(PORT, "127.0.0.1", function () {
   // PORT=0 时由 OS 分配实际端口（外审 P2-2：测试用动态端口，不再先占再放）
-  const actual = this.address().port;
+  const actual = this.address().port;;
+  // SEC-PORT-01：启动预热——主动建立与 server 的 MCP 连接（server 建库建表+连接就绪），
+  // 消除「首个数据请求触发冷启动」延迟；会话层拦截无凭证请求，但 server 连接与会话无关。
+  call('memory_list', { limit: 1 }).catch(() => {});
   console.log(`lm-memory viewer → http://127.0.0.1:${actual}  (dir: ${MEM_DIR})`);
-  // S2：会话凭证文件——0600 临时文件安全创建后原子替换（SEC-FIX-1 微调：先 write 后 chmod 存在
-  // 「新凭证+0644」的写入窗口；tmp 创建即 0600 + rename 原子替换（rename 保留 tmp 的 0600 并覆盖
-  // 旧 inode），首次与已有文件均不在宽松权限状态下暴露新凭证）。
-  // SEC-FIX-1 生命周期如实：?s= 引导凭证在 viewer 实例生命周期内可重复建立会话（非一次性）；
-  // 会话 cookie Max-Age 12h 过期后需经面板链接重新引导。
+  // SEC-PORT-01：会话凭证文件——0600 临时文件安全创建 + rename 原子替换（消除「新凭证+宽松权限」写入窗口）；
+  // EADDRINUSE 时旧实例凭证保留。生命周期如实：?s= 引导凭证实例内可重复建立会话（非一次性）。
   try {
     fs.mkdirSync(MEM_DIR, { recursive: true });
     const tmp = `${SESSION_FILE}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ port: actual, token: VIEWER_SESSION_TOKEN, hostToken: VIEWER_HOST_TOKEN, url: `http://127.0.0.1:${actual}/?s=${VIEWER_SESSION_TOKEN}` }), { mode: 0o600 });
     fs.renameSync(tmp, SESSION_FILE);
-    fs.chmodSync(SESSION_FILE, 0o600); // 双保险：极端平台 rename 权限语义差异时兜底
+    fs.chmodSync(SESSION_FILE, 0o600);
   } catch (e) { console.error(`[viewer] session file write failed: ${e.message}（面板链接将无法携带会话凭证）`); }
 });

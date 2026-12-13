@@ -36,6 +36,12 @@
         "valid_from": {
           "description": "已确认事实开始生效的日期；不同于观察日期，不从对话推断。",
           "type": "string"
+        },
+        "expires_at": {
+          "description": "用户显式声明有效期至（L0 declared——最高置信窗口感知；缺省=现行 kind 档位公式）",
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
         }
       },
       "required": [
@@ -97,7 +103,7 @@
   },
   {
     "name": "memory_recall",
-    "description": "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用）、累计使用计数并追加审计日志。",
+    "description": "按 query 检索或按 id（也可 query=#123）精确读取全文。默认只返回 active；scope 可显式搜索 dormant/all（不自动唤醒）。搜索受 max_bytes 预算约束，id 取全文不截断。注意：非纯只读——调用会消化待提炼候选队列（可能派发后台提炼任务并触发远程模型调用，受 allowRemote 授权门约束）、累计使用计数并追加审计日志。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -240,7 +246,7 @@
   },
   {
     "name": "memory_forget",
-    "description": "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。本工具只删除指定记忆行，不扩大为撤销该记忆共同输入的证据级来源。",
+    "description": "删除一条记忆。默认逻辑删除（保留 tombstone 供审计，不再被召回）；hard=true 物理擦除该行（隐私purge）。active 与 dormant 均可删。与 Evidence 撤销权威的衔接（外审收口令 §五-1）：本工具只删除指定记忆行并做 MC-1A 任务级来源撤销登记（该记忆自身提炼任务的账本终态），不会把遗忘扩大为撤销该记忆全部共同输入的 Evidence——Evidence 级撤销属内部机制（无外部 MCP 工具），由证据 foundation 统一治理。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -273,6 +279,56 @@
     }
   },
   {
+    "name": "memory_resolve_conflict",
+    "description": "双记录冲突裁决事务（M0-B R-4）：双方版本在同一事务校验，任何一方失配整体回滚。adopt=旧条转 deleted 并写结构化裁决记录；keep/unrelated 仅记录不改记忆。裁决事实入 conflict_resolutions 表与 outbox（同事务）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "oldId": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "newId": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "adopt",
+            "keep",
+            "unrelated"
+          ]
+        },
+        "oldExpectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "newExpectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "default": "",
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "oldId",
+        "newId",
+        "verdict",
+        "oldExpectedVersion",
+        "newExpectedVersion"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
     "name": "memory_list",
     "description": "按种类列出最近的有效记忆。",
     "inputSchema": {
@@ -300,7 +356,7 @@
   },
   {
     "name": "memory_pin",
-    "description": "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。",
+    "description": "管理记忆生命周期：pin 置顶（永不休眠）/ unpin 取消置顶 / wake 唤醒休眠记忆。对休眠记忆置顶会同时唤醒。expected_version 提供即校验（乐观并发）。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -321,6 +377,12 @@
           "default": "",
           "type": "string",
           "maxLength": 500
+        },
+        "expected_version": {
+          "description": "乐观并发：提供时与当前 version 不符则拒绝（M0-B IB-1）",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -332,7 +394,7 @@
   },
   {
     "name": "memory_sleep",
-    "description": "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。存在冲突候选时会在后台触发远程模型复核（外呼）。",
+    "description": "手动执行一轮 sleep-time 整理：长期未被召回且未置顶的记忆转入休眠（可唤醒、可审计）；顺带跑一轮冲突消解扫描（v0.14，只读），疑似过时对经热流播报。存在冲突候选时会在后台触发远程模型复核（外呼，受 LM_REMOTE_DISABLED 与凭证在场约束）。",
     "inputSchema": {
       "type": "object",
       "properties": {},

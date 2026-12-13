@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -23,8 +24,8 @@ const PORT = await new Promise((resolve, reject) => {
   probe.once('error', reject);
   probe.listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
 });
-let base = `http://127.0.0.1:${PORT}`; // 测试内会改写为 viewer 的实际端口（PORT=0）
-let sessionCookie = ''; // S2：会话凭证（viewer 启动后从凭证文件经 ?s= 建立）
+let base = `http://127.0.0.1:${PORT}`;
+let sessionCookie = ''; // SEC-PORT-01：会话凭证 // 测试内会改写为 viewer 的实际端口（PORT=0）
 const post = (p, body, timeoutMs) => fetch(base + p, {
   method: 'POST', headers: { 'Content-Type': 'application/json', ...(sessionCookie ? { Cookie: sessionCookie } : {}) },
   body: JSON.stringify(body),
@@ -93,15 +94,14 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   viewer.stderr.on('data', chunk => stderrText.push(String(chunk)));
   for (let i = 0; i < 40 && !viewerBase; i++) await new Promise(r => setTimeout(r, 250));
   assert.ok(viewerBase, `viewer must report its port: ${stdout.join('')}`);
-  base = viewerBase;
+  base = viewerBase; console.error('[dbg] M0B base=', viewerBase, 'cookie=', sessionCookie.slice(0, 30), 'tokenFile=', fs.existsSync(path.join(dir, '.viewer-session')));
   let up = false;
   for (let i = 0; i < 40 && !up; i++) {
     up = await fetch(base + '/api/version').then(r => r.ok, () => false);
     if (!up) await new Promise(r => setTimeout(r, 250));
   }
   assert.ok(up, `viewer must start (base=${base}, stderr=${stderrText.join('').slice(0, 200)})`);
-
-  // S2：建立会话（真实用户链路——凭证文件 → ?s= → Set-Cookie）
+  // SEC-PORT-01：建立会话（真实用户链路——凭证文件 → ?s= → Set-Cookie）
   {
     const sess = JSON.parse(readFileSync(path.join(dir, '.viewer-session'), 'utf8'));
     assert.ok(sess?.token, 'viewer session token file present');
@@ -121,6 +121,7 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   assert.equal(bad.status, 400);
 
   // non-candidate pair
+  console.error('[dbg] ghost 前置 cookie=', sessionCookie.slice(0, 30));
   const ghost = await post('/api/conflict/resolve', { old: 999999, new: hi.id, verdict: 'adopt' });
   assert.equal(ghost.status, 409);
 
@@ -172,9 +173,23 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   assert.equal(newRow.version, hi.version + 1, '新条版本未被裁决改动');
   const audit = await (await fetch(base + '/api/audit', { headers: sessionCookie ? { Cookie: sessionCookie } : {} })).json();
   const resolved = audit.rows.filter(r => r.op === 'conflict_resolve');
-  assert.equal(resolved.length, 2, 'keep 与 adopt 各审计一条');
-  const forgetRows = audit.rows.filter(r => r.op === 'forget' && r.detail === 'conflict-adopt');
-  assert.equal(forgetRows.length, 1, 'soft adopt 审计一条');
+  assert.equal(resolved.length, 2, 'keep 与 adopt 各审计一条（viewer best-effort 文件审计仍保留）');
+  // M0-B R-4：adopt 不再经 memory_forget——裁决审计唯一事实源 = conflict_resolutions 行 + outbox 事件（同事务）。
+  // viewer 文件审计降级 best-effort，故「conflict-adopt forget 审计」断言退役，改验结构化记录。
+  const rdb = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  const resRows = rdb.prepare('SELECT pair_key, verdict, old_id, old_version, old_status_before, new_id, new_version, epoch, reason, decided_at FROM conflict_resolutions ORDER BY id').all();
+  rdb.close();
+  assert.equal(resRows.length, 2, 'keep 与 adopt 各落一条结构化裁决记录');
+  const adoptRow = resRows.find(r => r.verdict === 'adopt');
+  assert.ok(adoptRow, 'adopt 裁决记录在场');
+  assert.equal(adoptRow.old_id, lo.id);
+  assert.equal(adoptRow.old_version, lo.version, 'Q7：old_version 独立列（bump 前未变）');
+  assert.equal(adoptRow.new_id, hi.id);
+  assert.equal(adoptRow.new_version, hi.version + 1, 'Q7：new_version 独立列（adopt 发生在 bump 之后，held 裁决按 bump 后版本通过）');
+  assert.equal(adoptRow.old_status_before, 'active', 'Q7：old_status_before 独立列');
+  assert.equal(adoptRow.epoch, null, 'Q7：非提炼来源 epoch=NULL（B-A 阶段 extract_jobs 无 lease_epoch 列，反查容错）');
+  assert.ok(adoptRow.pair_key, 'Q7：pair_key 在场');
+  assert.ok(adoptRow.decided_at, 'Q7：decided_at 在场');
 
   // 0.19.6 复审：hard forget 的审计必须还原删除前状态（was），且版本校验生效
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
@@ -201,4 +216,119 @@ test('conflict resolve endpoint: whitelist, re-check, optimistic version, audit'
   } finally {
     // 保证 MCP 子进程不悬挂 node --test
   }
+});
+
+// ===== M0-B B-A（R-4/Q7）：resolveConflictTx 同事务三件套 + 失配零痕回滚 + B8 台阶 =====
+test('M0-B R-4: 双记录裁决事务——失配零痕回滚 / 结构化记录 / outbox 同事务 / B8 乐观并发台阶', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'lm-r4-e2e-'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  const mcpEnv = { ...process.env, LM_MEMORY_DIR: dir, LM_EMBED: '0', LM_REMOTE_DISABLED: '1' };
+  const mcp = async (name, args) => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const c = new Client({ name: 'r4-e2e', version: '1' });
+    await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'server/memory-server.mjs')], env: mcpEnv, stderr: 'ignore' }));
+    const r = await c.callTool({ name, arguments: args });
+    await c.close();
+    return r.content?.[0]?.text ?? '';
+  };
+  const idOf = text => Number(text.match(/id=(\d+)/)?.[1]);
+  const aId = idOf(await mcp('memory_remember', { kind: 'fact', content: 'R4 旧条：部署在华东区' }));
+  const bId = idOf(await mcp('memory_remember', { kind: 'fact', content: 'R4 新条：迁移到华北区，取代旧部署 id=' + aId }));
+  assert.ok(aId && bId);
+  // viewer 候选扫描只看带嵌入条目（同第一个 test 的 seeding）：手工造向量 + 固定先后
+  const seedDb = new DatabaseSync(path.join(dir, 'memory.db'));
+  seedDb.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-01T00:00:00.000Z', aId);
+  seedDb.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2026-12-02T00:00:00.000Z', bId);
+  const setEmb = (id, arr) => {
+    const f = new Float32Array(arr);
+    const norm = Math.hypot(...f);
+    for (let i = 0; i < f.length; i++) f[i] /= norm;
+    seedDb.prepare('UPDATE memories SET emb=? WHERE id=?').run(Buffer.from(f.buffer, f.byteOffset, f.byteLength), id);
+  };
+  setEmb(aId, [1, 0, 0]);
+  setEmb(bId, [0, 1, 0]);
+  seedDb.close();
+  const viewer = spawn(process.execPath, [path.join(root, 'server/viewer.mjs'), '0'], {
+    env: mcpEnv, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => viewer.kill());
+  let viewerBase = null;
+  viewer.stdout.on('data', chunk => { const m = String(chunk).match(/http:\/\/127\.0\.0\.1:(\d+)/); if (m && !viewerBase) viewerBase = `http://127.0.0.1:${m[1]}`; });
+  for (let i = 0; i < 40 && !viewerBase; i++) await new Promise(r => setTimeout(r, 250));
+  assert.ok(viewerBase, 'viewer must start');
+  base = viewerBase;
+  // SEC-PORT-01：新 viewer 实例新凭证——重建会话
+  {
+    const sess = JSON.parse(readFileSync(path.join(dir, '.viewer-session'), 'utf8'));
+    if (sess?.token) {
+      const boot = await fetch(`${viewerBase}/?s=${encodeURIComponent(sess.token)}`, { redirect: 'manual' });
+      sessionCookie = (boot.headers.get('set-cookie') ?? '').split(';')[0];
+    }
+  }
+  for (let i = 0; i < 40 && !(await fetch(base + '/api/version').then(r => r.ok, () => false)); i++) await new Promise(r => setTimeout(r, 250));
+  const snapshot = () => {
+    const d = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+    const s = {
+      a: d.prepare('SELECT id, version, status FROM memories WHERE id=?').get(aId),
+      b: d.prepare('SELECT id, version, status FROM memories WHERE id=?').get(bId),
+      res: d.prepare('SELECT count(*) n FROM conflict_resolutions').get().n,
+      outbox: d.prepare("SELECT count(*) n FROM outbox WHERE op='conflict_resolve'").get().n,
+    };
+    d.close();
+    return s;
+  };
+
+  // A9-1：adopt 旧条版本失配 → 409 + 三处零痕（零部分写入）
+  const before = snapshot();
+  const r1 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'adopt', expected_old_version: before.a.version + 5, expected_new_version: before.b.version });
+  assert.equal(r1.status, 409, 'A9-1 旧条失配 409');
+  const after1 = snapshot();
+  assert.deepEqual([after1.a.version, after1.a.status, after1.b.status, after1.res, after1.outbox],
+    [before.a.version, 'active', 'active', 0, 0], 'A9-1 零痕：memories/conflict_resolutions/outbox 全部无写入');
+
+  // A9-2：adopt 新条版本失配 → 409 + 三处零痕
+  const r2 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'adopt', expected_old_version: before.a.version, expected_new_version: before.b.version + 5 });
+  assert.equal(r2.status, 409, 'A9-2 新条失配 409');
+  const after2 = snapshot();
+  assert.deepEqual([after2.res, after2.outbox], [0, 0], 'A9-2 零痕：裁决表与 outbox 零写入');
+
+  // keep / unrelated：落结构化裁决记录，不改 memories 两行 active
+  const r3 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'keep', expected_old_version: before.a.version, expected_new_version: before.b.version });
+  assert.equal(r3.status, 200, 'keep 200');
+  const r4 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'unrelated', expected_old_version: before.a.version, expected_new_version: before.b.version });
+  assert.equal(r4.status, 200, 'unrelated 200');
+  const afterKeep = snapshot();
+  assert.equal(afterKeep.a.status, 'active', 'keep/unrelated 不改旧条');
+  assert.equal(afterKeep.b.status, 'active', 'keep/unrelated 不改新条');
+  assert.equal(afterKeep.res, 2, 'keep+unrelated 各落一条结构化记录');
+  // R-6 后事件由 handler flushOutbox 投递出队（outbox 表是待投递队列，非持久事实）——持久事实在 changes.jsonl
+  const crKeep = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"op":"conflict_resolve"')).length;
+  assert.ok(crKeep >= 2, `裁决事件已投递（changes.jsonl 含 ${crKeep} 条 conflict_resolve）`);
+
+  // adopt 成功：memories（old→deleted）+ conflict_resolutions + outbox 三处同事务共现
+  const r5 = await post('/api/conflict/resolve', { old: aId, new: bId, verdict: 'adopt', expected_old_version: before.a.version, expected_new_version: before.b.version });
+  assert.equal(r5.status, 200, 'adopt 200');
+  const afterAdopt = snapshot();
+  assert.equal(afterAdopt.a.status, 'deleted', 'adopt：旧条 deleted（I-C 吸收态）');
+  assert.equal(afterAdopt.b.status, 'active', 'adopt：新条保持 active');
+  assert.equal(afterAdopt.res, 3, 'adopt 裁决记录落表');
+  const crAll = fs.readFileSync(path.join(dir, 'changes.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"op":"conflict_resolve"')).length;
+  assert.ok(crAll >= 3, 'adopt 事件同事务落 outbox 并已投递（changes.jsonl 累计 3 次裁决）');
+
+  // B8：/api/forget 与 /api/lifecycle 缺 expected_version → 400；错误版本 → 409
+  const cId = idOf(await mcp('memory_remember', { kind: 'fact', content: 'R4 B8 台阶条目' }));
+  const f1 = await post('/api/forget', { id: cId });
+  assert.equal(f1.status, 400, 'B8：/api/forget 缺 expected_version 400');
+  const f2 = await post('/api/forget', { id: cId, expected_version: 99 });
+  assert.equal(f2.status, 409, 'B8：/api/forget 版本失配 409');
+  const l1 = await post('/api/lifecycle', { id: cId, action: 'pin' });
+  assert.equal(l1.status, 400, 'B8：/api/lifecycle 缺 expected_version 400');
+  const l2 = await post('/api/lifecycle', { id: cId, action: 'pin', expected_version: 99 });
+  assert.equal(l2.status, 409, 'B8：/api/lifecycle 版本失配 409');
+  const l3 = await post('/api/lifecycle', { id: cId, action: 'pin', expected_version: 1 });
+  assert.equal(l3.status, 200, 'B8：/api/lifecycle 正确版本 200');
+  const d3 = new DatabaseSync(path.join(dir, 'memory.db'), { readOnly: true });
+  assert.equal(d3.prepare('SELECT pinned FROM memories WHERE id=?').get(cId).pinned, 1, 'pin 生效');
+  d3.close();
 });

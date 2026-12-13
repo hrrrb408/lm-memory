@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { mergeConfig, readSettings, saveSettings, settingsPath } from '../plugin/lib/settings.mjs';
+import { mergeConfig, readSettings, resolveRemotePolicy, saveSettings, settingsPath } from '../plugin/lib/settings.mjs';
 
 const temp = t => { const dir = mkdtempSync(path.join(tmpdir(), 'lm-settings-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
@@ -13,6 +13,10 @@ test('absent settings keep the declared config, and only the four switches are o
   const declared = { memoryDir: dir, viewer: 7640, allowRemote: true, taskRecall: { enabled: true, sessionIds: ['session-1'] } };
   assert.equal(readSettings(dir).present, false);
   assert.deepEqual(mergeConfig(declared, readSettings(dir)), declared);
+  // M0-A 接管边界变化：settings 缺失时 cordis config 原样生效，但远程本身默认禁止——
+  // 未显式写 allowRemote 的配置不再被当作隐式授权（旧版隐式允许不继承）。
+  assert.equal(resolveRemotePolicy({ memoryDir: dir }, readSettings(dir)).allowed, false);
+  assert.equal(resolveRemotePolicy(declared, readSettings(dir)).grantedBy, 'explicit-config');
 
   const saved = saveSettings(dir, { projectMemory: true, confirmedOutcomes: true, allowRemote: false, taskRecall: { enabled: true, sessionIds: ['session-1'] } });
   assert.equal(saved.ok, true);
@@ -34,7 +38,7 @@ test('invalid values are refused instead of written, and a broken file never sil
   assert.equal(broken.settings.projectMemory, false);
   assert.match(broken.error, /不是合法 JSON/);
 
-  fs.writeFileSync(settingsPath(dir), JSON.stringify({ projectMemory: 'yes' }));
+  fs.writeFileSync(settingsPath(dir), JSON.stringify({ version: 1, projectMemory: 'yes' })); // M0-A: 补 version 保持「字段无效」意图（缺 version 现按损坏处理）
   const wrongType = readSettings(dir);
   assert.equal(wrongType.settings.projectMemory, false);
   assert.match(wrongType.error, /字段无效/);

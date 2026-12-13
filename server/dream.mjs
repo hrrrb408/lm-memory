@@ -26,9 +26,12 @@ const clip = (r) => ({
 
 // 扫描 active 且有嵌入的条目，返回相似度 ≥ threshold 的条目对（按相似度降序）。
 // 只读：SELECT 之外不发任何写语句。跨 kind 也参与比对（重复常跨 fact/episode 发生）。
+import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs"; // III-B 统一阻断 SQL（v2 反向传播语义——自包含 WITH）
+const READ_GUARD = "invalidated = 0 AND memories.id NOT IN (" + BLOCKED_MEMORY_IDS_SQL + ")";
 export function findDuplicatePairs(db, { threshold = 0.88, maxPairs = 100 } = {}) {
   const rows = db
-    .prepare("SELECT id, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL")
+    .prepare(`SELECT id, kind, hit_count, pinned, updated_at, content, emb FROM memories WHERE status='active' AND emb IS NOT NULL
+      AND ${READ_GUARD}`) // III-B FIX-3：Dream 整理上下文统一权威判定（环/multi-origin/悬空 fail-closed 同 Server/Viewer）
     .all();
   const vecs = rows.map((r) => ({ row: r, v: blobToF32(r.emb) })).filter((e) => e.v && e.v.length);
   const pairs = [];

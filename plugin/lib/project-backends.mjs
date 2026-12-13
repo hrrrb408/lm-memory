@@ -1,6 +1,11 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import path from 'node:path';
+import catalog from './project-tool-catalog.json' with { type: 'json' };
+
+// 会话暴露白名单（M0-B B-A）：project backend 的 list 按 catalog 过滤——管理工具
+//（如 memory_resolve_conflict，裁决属 viewer/人工流程）不对会话模型开放，暴露面最小化。
+const SESSION_TOOL_NAMES = new Set(catalog.map((t) => t.name));
 
 // Only the Host router chooses the directory. No tool parameter can select a backend.
 export function createProjectBackends({ command, server, env, maxOpen = 8, idleMs = 30_000 }) {
@@ -49,7 +54,10 @@ export function createProjectBackends({ command, server, env, maxOpen = 8, idleM
   }
 
   return {
-    list: (dir, signal) => use(dir, client => client.listTools(undefined, { signal, timeout: 8000 }), signal),
+    list: (dir, signal) => use(dir, async (client) => {
+      const listed = await client.listTools(undefined, { signal, timeout: 8000 });
+      return { tools: listed.tools.filter((t) => SESSION_TOOL_NAMES.has(t.name)), ...(listed.nextCursor ? { nextCursor: listed.nextCursor } : {}) };
+    }, signal),
     call: (dir, name, args, signal) => use(dir, client => client.callTool({ name, arguments: args }, undefined, { signal, timeout: 60_000 }), signal),
     close: async () => { closed = true; await Promise.all([...entries].map(([dir, entry]) => remove(dir, entry))); },
   };

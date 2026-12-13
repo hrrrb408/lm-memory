@@ -1,51 +1,45 @@
-# 安全政策（SECURITY.md）
+# SECURITY.md — lm-memory 2.0
 
-lm-memory · dsh-lm-memory — 本地优先的 Agent 长期记忆（MCP server + DSH 采集插件）
+> 安全模型、权限边界、已知限制与安全机制说明。对应研发记录：`docs/goal/RISKS.md`（活跃风险）与各阶段验收文档。
 
-## 支持版本
+## 威胁模型
 
-| 版本线 | 状态 |
-|---|---|
-| v0.19.9（安全补丁线） | 支持中（依赖安全 + Viewer 会话鉴权 + 凭证治理最小修复） |
-| v0.19.8 及更早 | 仅关键（critical）依赖漏洞回溯评估，不做功能性回移植 |
-| 2.0 研发线（iip1 分支） | 研发中，安全修复经验证后按最小增量移植 |
+lm-memory 是 **Local-first 单用户本地记忆系统**：数据、索引、审计与全部服务进程（memory-server / viewer）均在用户本机运行。
 
-## 漏洞报告渠道与私下报告流程
+- **信任边界**：本机 OS 用户账户。同一 OS 用户下的其它进程**不在**信任边界内（它们拥有与 lm-memory 同等的文件系统权限——这是本地单用户软件的普遍边界，非本产品可单独消除）。
+- **不设防形态**：跨 OS 用户的磁盘访问、物理接触、root 提权——超出威胁模型。
+- **数据外发**：默认零外发。远程模型（嵌入/提炼）为可选增强，须满足 M0-A 显式授权链（`allowRemote` 事实源声明 + 端点绑定 + 拒绝优先 + 撤销检查 + 默认 fail-closed）。
 
-1. **请勿**通过公开 Issue、公开评论区或社交媒体披露安全细节。
-2. 私下报告：仓库所有者（hrrrb408）GitHub 私信，或联系邮箱（见 GitHub 主页资料）。
-3. 报告请包含：影响版本、复现步骤（含最小化 PoC）、影响评估（读/写/凭证/可用性）、是否需要致谢署名。
-4. 收到后先做影响确认与复现，再评估补丁范围；确认期间报告方请勿公开细节。
-5. 本项目为**本地个人工具**：没有专职安全响应团队与 24h 值守，**不承诺固定响应时限**（如实声明，不做无法兑现的 SLA 承诺）；关键（critical）问题按最高优先级处理。
+## 身份与授权边界
 
-## 维护与安全补丁政策
+| 项 | 语义 | 依据 |
+|---|---|---|
+| `memory_identity_id` | 记忆库主身份（库级 UUID，随库走）——**不是认证凭据** | POC-01 身份契约 |
+| `sessionId` | 会话来源绑定（provenance）——**不是隔离边界**；隔离由 memoryDir 配置达成 | M2 验收 |
+| `anonymous-user-id` | 宿主生成线索：相同→很可能同 home，不同→一定不同——**明确不作访问控制** | POC-01 契约红线 |
+| workspace 名称 | 行为组合命名空间——**不是授权** | POC-01 契约 |
+| Viewer 会话/宿主凭证 | 双 token（session/hostToken）+ HttpOnly/SameSite=Strict + OPTIONS 严格预检；`/api/version` 探测免鉴权仅回显实例指纹（非凭证） | SEC-PORT-01 |
+| 重学授权（relearn_grants） | **RC 停用**（/api/relearn-grant 501——signing + consumption 全关闭） | MC-1B.2 fail-closed 恢复 |
 
-- 依赖漏洞：以 `npm audit`（官方 registry）与公开 GHSA/CVE 为基线，按**可达性分级**处置——生产路径可达 → 补丁版本升级；传递依赖且当前配置不可达 → 修复版本 overrides 或登记残余风险并注明前置条件。
-- 永久禁令：`npm audit fix --force`（会连带 breaking 依赖链重装，不做）；不为消除扫描结果隐藏依赖或关闭审计。
-- 行为原则：工具声明（annotations/description）按**实际处理路径**如实标注，不为评级改善虚假声明只读或弱化风险。
+## 核心安全机制
 
-## 本地服务访问边界（Viewer）
+1. **遗忘防复活**：forget/correct 登记内容级 suppression——同内容重写终态拒绝；Evidence 撤销同步物化 `invalidated` 位 + 读侧统一 CTE（撤销 COMMIT 后任何读取路径立即不可提供，不依赖后台消费者）。
+2. **可信重学授权**：suppression 命中时唯一例外=用户经 Viewer 显式授权（一次性消费）；Evidence 撤销权威独立于该授权（授权不解除撤销）。
+3. **来源权威（Evidence 五表）**：提交原子绑定来源依赖；撤销传播（alias 闭包+派生记忆）；`pending_invalidations` 消费器做残迹物化清理（幂等/崩溃恢复/双实例互斥）——**异步清理非即时安全权威**。
+4. **限定 Purge**：物理擦除仅经 Viewer 用户确认（`confirm:true`+scope 白名单）；MCP 工具面无 purge；防复活约束保留（擦除≠授权复活）。
+5. **MCP 工具治理**：11 工具四项 Annotations（按 2.0 实际行为重审）；`memory_purge` 等不可逆操作不入 Agent 面。
+6. **依赖供应链**：精确直接依赖版本 + `npm audit` 0（zod 4.6.7 / transformers 4.3.2 / sharp 0.35.6 / tar 8.1.7——覆盖 cross-spawn 三公告）。
+7. **文件权限**：DB/WAL/SHM 0600；任务文件与凭证文件 0600 原子替换。
+8. **迁移门**：schema_version 白名单 fail-closed（未知版本拒绝启动）；迁移五步顺序固定幂等。
 
-- viewer 仅监听 `127.0.0.1`（回环），不提供对外服务。
-- 防护分层（v0.19.9）：① Host 校验（防 DNS rebinding）② Origin 分级校验（写严格同源；读限本机域名族）③ **会话凭证**（v0.19.9 新增）：启动时 crypto 随机生成，经 0600 凭证文件 → 插件面板链接 `?s=` 引导 → `Set-Cookie`（HttpOnly + SameSite=Strict）建立会话；全部 `/api/*` 数据与写路由要求会话（`/api/version` 版本探测除外）。
-  - **生命周期如实声明**：`?s=` 引导凭证在 viewer 实例生命周期内有效，**可重复建立会话**（非一次性）；会话 cookie Max-Age 12h，过期后经面板链接重新引导。
-  - **宿主通道（SEC-FIX-1）**：DSH 面板经宿主 origin（`dsh-app://app`）访问时，必须同时携带 `X-Viewer-Host: <hostToken>` 头（宿主凭证，随 bridge 下发给宿主面板——bridge 本身经 DSH 鉴权 owner-only）。Origin 仅是浏览器行为形态、进程可伪造，**不单独构成免鉴权依据**；宿主通道=「Origin 形态 + 宿主持有凭证」双要素。
-- 已知取舍（如实声明）：同机**同操作系统用户**的其他进程，在操作系统权限层面本就可直接读取记忆库文件——viewer 鉴权层不（也无法）针对同用户进程提供隔离；它针对的是跨用户进程、浏览器跨站/跨域面与 DNS rebinding。
-- **`LM_VIEWER_STARTUP_KEY` 如实说明**：它是实例指纹（version + memoryDir + remoteDisabled 的 SHA256），由插件与 viewer 侧 `matchesViewer` 用于**升级探测时的实例匹配**（判断现有 listener 是否本版本实例），并经 `GET /api/version` **回显**——该回显有真实消费方（插件的探测比对逻辑），但它**不是访问凭证**：知道指纹不能访问任何数据端点（会话/宿主凭证独立）。旧版（≤v0.19.8）该值同样回显且同样不是鉴权依据。
+## 已知限制（如实登记）
 
-## 凭证及远程模型使用说明
+- 同 OS 用户进程可绕过 viewer 会话直接读库文件（见威胁模型）。
+- Viewer 不默认读取宿主凭证文件；「环境变量存在」不构成授权（M0-A 既定，SEC-CRED-01 调查独立推进）。
+- `msUntilDormant` 窗口分支的 `expires_at` 为 L0 declared（用户显式）；L2/L3 推断源（文本解析/LLM 推断）按契约不直接驱动休眠。
+- **RC 安全降级汇总**：重学授权签发+消费全停用、Purge 入口停用、自动情景采集默认关闭（实验性）、POC-04 Confirm 延期（Pilot GO 不宣传为生产检索收益）。
+- npm 发布触发 EOTP 2FA，受限 token 需人工认证（发布流程限制，非安全问题）。
 
-| 名称 | 用途 | 读取方 | 说明 |
-|---|---|---|---|
-| `ZAI_CODING_CN_API_KEY` | 远程提炼/冲突复核/画像的模型调用凭证 | 提炼 helper、viewer LLM 通道 | env 优先，兜底读 `~/.dsh/.credentials.yaml`（应保持 0600）；仅向配置的模型 API 端点发送 |
-| `LM_TEST_KEY` | 测试替身 key 名 | 仅测试夹具 | 生产不读取；apiKeyEnv 机制允许任务指定任意 env 名 |
-| `LM_VIEWER_STARTUP_KEY` | viewer 实例指纹（升级探测） | 插件 ↔ viewer 匹配 | 哈希指纹，非访问凭证；v0.19.9 起 /api/version 不回显 |
-| `LM_REMOTE_DISABLED=1` | 系统级禁外发 | server/全局 | 置位后提炼/复核/画像全部降级本地，不外呼（任务保留不丢失） |
+## 漏洞报告
 
-- 记忆内容出境仅发生在：用户显式开启远程提炼/复核且凭证在场；`LM_REMOTE_DISABLED=1` 时全程零外呼。
-- 任务文件（extraction-jobs/*.json）含会话原文，v0.19.9 起以 0600 权限落盘。
-
-## 依赖与运行环境
-
-- Node.js ≥ 22.16（宿主自带或系统安装）；SQLite 为 Node 内置 `node:sqlite`。
-- 依赖安全基线：v0.19.9 发布包经 `npm audit`（官方 registry）零已知漏洞（生产依赖口径）；逐条漏洞可达性评估见发布说明与安全补丁记录。
+见仓库主 README 的联系渠道。请勿在公开 issue 中附真实记忆内容或密钥。

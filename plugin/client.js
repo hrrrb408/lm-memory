@@ -15,20 +15,73 @@ window.__ModuleLoader__.load({
 			return response.json();
 		}
 
-		async function postJSON(url, body, signal) {
-			const response = await fetch(url, {
-				method: "POST", signal, redirect: "error", cache: "no-store",
-				headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+		// ===== R5 (P0-03, 不变量 I5)：设置客户端协议 —— 请求构造与保存流单一事实源 =====
+		// 外审反例：GET 不存 revision、POST 不带 expectedRevision → 正常保存全 400。
+		// 语义：①GET 保存返回的 revision；②POST 提交 expectedRevision；③成功后更新本地 revision；
+		// ④409 → 重新 GET 读取最新配置，绝不自动重提旧配置（conflict 标记供 UI 提示）；
+		// ⑤一切失败（含撤销失败）都不得呈现成功 —— flow 只返回 ok:false + 服务端错误；
+		// ⑥损坏设置（degraded，revision:null）→ 服务端要求显式 confirmRecovery 恢复，恢复后 revision 正常化。
+		// 导出供组件与 tests/settings-route.test.mjs（真实 settings 路由）共用同一构造逻辑。
+		const SETTINGS_ENDPOINT = "./api/lm-memory-settings";
+
+		function buildSettingsPayload(form, revision, extra = {}) {
+			const ids = String(form?.sessionIds ?? "").split(/[\s,]+/).filter(Boolean);
+			return {
+				projectMemory: form?.projectMemory === true,
+				confirmedOutcomes: form?.confirmedOutcomes === true,
+				allowRemote: form?.allowRemote === true,
+				taskRecall: { enabled: form?.taskRecallEnabled === true, sessionIds: ids },
+				expectedRevision: Number.isSafeInteger(revision) ? revision : 0, // 0 = settings 尚不存在/损坏恢复的合法起点
+				...extra,
+			};
+		}
+
+		async function settingsSaveFlow({ fetchFn, form, revision, confirmRecovery = false, endpoint = SETTINGS_ENDPOINT }) {
+			const post = await fetchFn(endpoint, {
+				method: "POST", headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(buildSettingsPayload(form, revision, confirmRecovery ? { confirmRecovery: true } : {})),
 			});
-			const data = await response.json().catch(() => ({}));
-			if (!response.ok) throw new Error(data?.error ?? "HTTP " + response.status);
-			return data;
+			const data = await post.json().catch(() => ({}));
+			if (post.ok)
+				return { ok: true, revision: Number.isSafeInteger(data?.revision) ? data.revision : null, restartRequired: data?.restartRequired === true };
+			if (post.status === 409 && data?.degraded === true)
+				return { ok: false, needsRecoveryConfirmation: true, error: data?.error ?? "HTTP 409" };
+			if (post.status === 409) {
+				let fresh = null, freshRevision = null;
+				try {
+					const g = await fetchFn(endpoint, { cache: "no-store" });
+					fresh = await g.json();
+					freshRevision = Number.isSafeInteger(fresh?.revision) ? fresh.revision : null;
+				} catch {}
+				return { ok: false, conflict: true, error: data?.error ?? "HTTP 409", revision: freshRevision, fresh };
+			}
+			return { ok: false, error: data?.error ?? ("HTTP " + post.status) };
+		}
+
+		// GET 状态 → 表单（初始读取与冲突后重新读取共用同一映射）
+		function formFromState(data) {
+			return {
+				projectMemory: data?.settings?.projectMemory === true,
+				confirmedOutcomes: data?.settings?.confirmedOutcomes === true,
+				allowRemote: data?.settings?.allowRemote === true,
+				taskRecallEnabled: data?.settings?.taskRecall?.enabled === true,
+				sessionIds: (data?.settings?.taskRecall?.sessionIds ?? []).join(","),
+			};
+		}
+
+		// GET 状态 → 主动警示（policyWriteFailed / degraded）；正常态返回 null
+		function stateNotice(data) {
+			if (data?.policyWriteFailed === true)
+				return { kind: "warn", text: "授权收紧写入失败：撤销尚未安全落盘，相关远程授权处于不可确认态（已拒绝外发）。请重试保存或重启 DSH。" };
+			if (!Number.isSafeInteger(data?.revision))
+				return { kind: "warn", text: "设置文件损坏：" + (data?.error ?? "无法确认版本") + "。保存将以当前表单值恢复（服务端要求显式确认）。" };
+			return null;
 		}
 
 		const SWITCHES = [
 			{ key: "projectMemory", label: "项目记忆", hint: "按 Git 仓库隔离；开启后不再启用旧 MCP、旧采集与完整管理页" },
 			{ key: "confirmedOutcomes", label: "确认结论入库", hint: "允许用「确认结论：/确认修复：」把上一轮助手原句存为项目事实或经验（需项目记忆）" },
-			{ key: "allowRemote", label: "允许外发提炼", hint: "关闭时完全不出网；开启后才会把复盘交给模型提炼" },
+			{ key: "allowRemote", label: "允许外发提炼", hint: "勾选＝明确授权外发（记录来源 user-settings）；不勾选或配置缺失/异常时一律默认禁止出网，旧版隐式允许不再继承" }, // M0-A: 显式授权语义提示
 		];
 
 		function Switch(props) {
@@ -50,6 +103,8 @@ window.__ModuleLoader__.load({
 			const [state, setState] = react.useState({ status: "loading", address: null, items: [] });
 			const [form, setForm] = react.useState(null);
 			const [notice, setNotice] = react.useState(null);
+			const [revision, setRevision] = react.useState(null); // P0-03 ①：GET 保存返回的 revision
+			const [recoveryArmed, setRecoveryArmed] = react.useState(false); // P0-03 ⑥：损坏恢复的显式确认（两段式）
 			const local = () => (window.location.protocol === "dsh-app:" && window.location.hostname === "app") ||
 				["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname);
 			react.useEffect(() => {
@@ -63,14 +118,11 @@ window.__ModuleLoader__.load({
 				let address = null;
 				readJSON("./api/lm-memory-settings", signal).then((data) => {
 					if (controller.signal.aborted) return;
-					setForm({
-						projectMemory: data?.settings?.projectMemory === true,
-						confirmedOutcomes: data?.settings?.confirmedOutcomes === true,
-						allowRemote: data?.settings?.allowRemote === true,
-						taskRecallEnabled: data?.settings?.taskRecall?.enabled === true,
-						sessionIds: (data?.settings?.taskRecall?.sessionIds ?? []).join(","),
-					});
-					if (data?.restartRequired) setNotice({ kind: "warn", text: "设置已保存，重启 DSH 后生效。" });
+					setForm(formFromState(data));
+					setRevision(Number.isSafeInteger(data?.revision) ? data.revision : null); // ① 存 revision
+					const warn = stateNotice(data);
+					if (warn) setNotice(warn);
+					else if (data?.restartRequired) setNotice({ kind: "warn", text: "设置已保存，重启 DSH 后生效。" });
 					else if (data?.error) setNotice({ kind: "warn", text: data.error });
 				}).catch(() => { if (!controller.signal.aborted) setNotice({ kind: "warn", text: "无法读取功能开关" }); });
 				readJSON("./api/lm-memory-viewer", signal).then(async ({ port, status, session, hostToken }) => {
@@ -79,8 +131,8 @@ window.__ModuleLoader__.load({
 					const configuredAddress = "http://127.0.0.1:" + port;
 					if (status === "offline" || status === "stale") { update({ status, address, configuredAddress, items: [] }); return; }
 					if (status !== "ready") throw new Error("invalid viewer status");
-					// S2：管理页链接携带一次性会话引导凭证（?s= → viewer 校验后 Set-Cookie 并 302 到干净 URL）。
-					// 面板自身的数据预览经宿主 origin（dsh-app://app）访问，走 v0.17.3 第一方可信通道，无需会话。
+					// SEC-PORT-01：管理页链接携带会话引导凭证（?s= → viewer Set-Cookie + 302 干净 URL）；
+					// 面板自身数据预览经宿主 origin（dsh-app://app）通道，以 X-Viewer-Host 携带宿主凭证（双要素）。
 					address = typeof session === "string" && session ? configuredAddress + "/?s=" + encodeURIComponent(session) : configuredAddress;
 					const viewerHeaders = { ...(typeof hostToken === "string" && hostToken ? { "X-Viewer-Host": hostToken } : {}) };
 					const data = await fetch(configuredAddress + "/api/memories", { cache: "no-store", headers: viewerHeaders, signal }).then((r) => r.json());
@@ -101,16 +153,38 @@ window.__ModuleLoader__.load({
 			const kindLabel = { preference: "偏好", fact: "事实", procedure: "经验", todo: "待办", episode: "会话" };
 			const update = (patch) => setForm({ ...form, ...patch });
 			const save = async () => {
-				const ids = String(form.sessionIds ?? "").split(/[\s,]+/).filter(Boolean);
 				setNotice({ kind: "info", text: "保存中…" });
 				try {
-					const data = await postJSON("./api/lm-memory-settings", {
-						projectMemory: form.projectMemory,
-						confirmedOutcomes: form.confirmedOutcomes,
-						allowRemote: form.allowRemote,
-						taskRecall: { enabled: form.taskRecallEnabled, sessionIds: ids },
+					const needsRecovery = !Number.isSafeInteger(revision); // ⑥ revision null = 设置损坏（degraded）
+					if (needsRecovery && !recoveryArmed) {
+						setRecoveryArmed(true);
+						setNotice({ kind: "warn", text: "设置文件损坏：保存将以当前表单值恢复（服务端要求显式确认）。再次点击「保存设置」确认恢复。" });
+						return;
+					}
+					// ②④⑤：请求构造与冲突/恢复语义走 settingsSaveFlow（真实 fetch）
+					const result = await settingsSaveFlow({
+						fetchFn: (url, init) => fetch(url, { redirect: "error", cache: "no-store", ...init }),
+						form, revision, confirmRecovery: needsRecovery,
 					});
-					setNotice({ kind: "ok", text: data?.restartRequired === false ? "已保存（无需重启）。" : "已保存，重启 DSH 后生效。" });
+					if (result.ok) {
+						setRecoveryArmed(false);
+						setRevision(result.revision); // ③ 成功后更新本地 revision
+						setNotice({ kind: "ok", text: result.restartRequired ? "已保存，重启 DSH 后生效。" : "已保存（无需重启）。" });
+						return;
+					}
+					setRecoveryArmed(false);
+					if (result.conflict) {
+						// ④ 冲突：以重新 GET 的最新配置刷新表单与 revision，不自动重提旧配置
+						if (result.fresh) { setForm(formFromState(result.fresh)); setRevision(result.revision); }
+						setNotice({ kind: "warn", text: "设置已被其他窗口修改（revision 冲突）：已读取最新配置，请核对后重新提交。你的旧改动未自动重提。" });
+						return;
+					}
+					if (result.needsRecoveryConfirmation) {
+						setNotice({ kind: "warn", text: "服务端要求确认恢复：" + (result.error ?? "HTTP 409") });
+						return;
+					}
+					// ⑤ 一切失败（含撤销失败）按服务端错误呈现，绝不显示成功
+					setNotice({ kind: "warn", text: "保存失败：" + (result.error ?? "未知错误") });
 				} catch (error) { setNotice({ kind: "warn", text: "保存失败：" + (error?.message ?? "未知错误") }); }
 			};
 			return createElement("div", { style: { display: "flex", flexDirection: "column", gap: 16, padding: "0 24px 24px" } },
@@ -178,6 +252,11 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = inject;
+		// R5 (P0-03)：协议导出 —— 真实客户端请求构造/保存流对真实 settings 路由可测试
+		exports.buildSettingsPayload = buildSettingsPayload;
+		exports.settingsSaveFlow = settingsSaveFlow;
+		exports.formFromState = formFromState;
+		exports.stateNotice = stateNotice;
 		return module.exports;
 	}
 });

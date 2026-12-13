@@ -35,3 +35,34 @@ export function confirmedOutcomes(session) {
   }
   return result;
 }
+
+// M3（Phase 3）：情景记忆候选——宿主事件流经 B2v 分割管线（server/episodic-split）产出 kind=episode 条目。
+// 与 confirmedOutcomes 并列（同 session 事件流、同 pending-memories 通道、同一事务性消费端去重）。
+// kind=episode 形态（POC-02 G2 GO）：tags=episode,session:<id>,turns:a-b；content=【turn a-b】+各 turn U/A 文本。
+import { splitEpisodes } from '../../server/episodic-split.mjs';
+
+export function episodicCandidates(session) {
+  if (!/^session-[a-f\d-]{36}$/.test(session?.id ?? '')) return [];
+  const events = typeof session.ownEvents === 'function' ? [...session.ownEvents()] : [];
+  if (events.length < 2) return [];
+  const result = [];
+  for (const entry of splitEpisodes(events, { sessionId: session.id })) {
+    const stamp = entry.text.match(/【turn (\d+)-/);
+    const capturedAt = Number.isSafeInteger(Number(stamp?.[1])) ? new Date(Number(stamp[1])).toISOString() : new Date().toISOString();
+    const eid = 'epi-' + createHash('sha256').update(JSON.stringify([session.id, entry.turns, entry.text])).digest('hex');
+    result.push({ eid, sessionId: session.id, kind: 'episode', content: entry.text, capturedAt,
+      tags: entry.tags, evidence: [{ message_index: entry.turns[0], text: entry.text.slice(0, 200) }] });
+  }
+  return result;
+}
+
+// M3-G2（RC-CLOSE）：隐私过滤——optout 表达式与疑似凭据内容不进入情景候选（与 confirmedOutcomes 同源 guards）。
+
+export function episodicCandidatesFiltered(session) {
+  const raw = episodicCandidates(session);
+  return raw.filter((c) => {
+    if (OPTOUT_RE.test(c.content)) return false; // 退出记忆内容不进候选
+    if (checkSecret(c.content)) return false; // 疑似凭据不进候选（fail-closed）
+    return true;
+  });
+}

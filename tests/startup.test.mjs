@@ -66,11 +66,14 @@ test("an unavailable node:sqlite in Host does not prevent startup registration u
 
 test("a shim failure leaves MCP unpublished and does not skip capture hooks", (t) => {
   const dir = tempDir(t);
-  const invalid = path.join(dir, "file-not-directory");
-  fs.writeFileSync(invalid, "");
+  // M0-A-R4 (P1-05)：库目录本身不可用（memoryDir=文件）→ settings degraded → restricted（不注册 hooks），
+  // 那不再属于「shim 失败」场景。本测试改用健康库目录 + bin/ 被文件占用（mkdir ENOTDIR）破坏 shim，
+  // 与 restricted 正交地验证：shim 写失败仅不发布 MCP，不跳过 capture hooks。
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "bin"), "");
   const hooks = [];
   const services = [];
-  apply({ on: (name) => hooks.push(name), provide: (name) => services.push(name) }, { memoryDir: invalid });
+  apply({ on: (name) => hooks.push(name), provide: (name) => services.push(name) }, { memoryDir: dir });
   assert.ok(hooks.includes("agent/pre-step"));
   assert.deepEqual(services, []);
 });
@@ -90,12 +93,21 @@ test("the generated stdio shim advertises the manifest version and documented to
     const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     assert.equal(client.getServerVersion().version, manifest.version);
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 10);
+    assert.equal(tools.length, 11); // M0-B B-A：+memory_resolve_conflict（管理工具，不进 project backend 会话白名单）
     const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8");
     assert.match(readme, new RegExp(`${tools.length} 个记忆工具`));
     assert.ok(readme.includes(`dsh-lm-memory-${manifest.version}.tgz`));
     for (const { name } of tools) assert.ok(readme.includes(`| \`${name}\` |`), name);
   } finally { await client.close(); }
+});
+
+test("the shim advertises the remote-disabled brake even without an explicit allowRemote grant", (t) => {
+  // M0-A 默认拒绝翻转：不传 allowRemote（settings 缺失/未配置）= 未显式授权 → shim 注入 LM_REMOTE_DISABLED。
+  const memoryDir = tempDir(t);
+  let startup;
+  apply({ on() {}, provide: (name, value) => { assert.equal(name, "lmMemoryStartup"); startup = value; } }, { memoryDir });
+  assert.ok(startup);
+  assert.match(fs.readFileSync(startup.shimPath, "utf8"), /LM_REMOTE_DISABLED = "1"/);
 });
 
 function renderClient(fetch, location) {
