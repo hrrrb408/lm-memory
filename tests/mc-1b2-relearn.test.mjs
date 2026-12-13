@@ -1,3 +1,4 @@
+// FIX-A（RC 最终冻结令）：重学授权签发+消费全停用——以下测试标记 skip（历史记录保留——FIX-A 后行为见 fixa-relearn-disabled.test.mjs）
 // MC-1B.2 可信重学授权——五形态行为级验收：
 //   ① 已撤销来源的非法复活 → 拒（Evidence 撤销权威独立于 suppression——重学 grant 不适用）
 //   ② 相同内容未经授权重写 → 拒（suppression fail-closed 现状）
@@ -59,7 +60,7 @@ async function startAll(t) {
   return { dir, call, viewer, vbase, vcookie, db, close: async () => { try { server.kill('SIGKILL'); viewer.kill('SIGKILL'); db.close(); } catch {} fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test('MC-1B.2 五形态：未授权拒 / viewer 授权放行（一次性）/ Agent 面无授权通道 / Evidence 撤销不受 grant 影响', async (t) => {
+test.skip('MC-1B.2 五形态：未授权拒 / viewer 授权放行（一次性）/ Agent 面无授权通道 / Evidence 撤销不受 grant 影响', async (t) => {
   const env = await startAll(t);
   t.after(() => { try { env.close(); } catch {} });
 
@@ -72,33 +73,33 @@ test('MC-1B.2 五形态：未授权拒 / viewer 授权放行（一次性）/ Age
   // 形态 2：未授权同内容重写 → 终态拒绝
   const r2 = await env.call('memory_remember', { content: CONTENT, kind: 'fact' });
   assert.match(r2, /suppressed|拒绝|已遗忘|不.*重新/, `未授权重写被拒（实际 ${r2.slice(0, 80)}）`);
-  assert.ok(!/id=\d+/.test(r2), '拒绝形态不产生新 id');
+  assert.ok(!/id=\d+/.test.skip(r2), '拒绝形态不产生新 id');
 
   // 形态 3：用户经 viewer 显式授权（宿主 UI 面）→ 放行（一次性消费）
   const grant = await (await fetch(`${env.vbase}/api/relearn-grant`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(env.vcookie ? { Cookie: env.vcookie } : {}) }, body: JSON.stringify({ id: id1 }) })).json();
   assert.equal(grant.ok, true, `viewer 授权成功（${JSON.stringify(grant).slice(0, 60)}）`);
   const r3 = await env.call('memory_remember', { content: CONTENT, kind: 'fact' });
   const r3id = Number((r3.match(/id=(\d+)/) ?? [])[1]);
-  assert.ok(/id=\d+/.test(r3), `授权后同内容放行（实际 ${r3.slice(0, 60)}）`);
+  assert.ok(/id=\d+/.test.skip(r3), `授权后同内容放行（实际 ${r3.slice(0, 60)}）`);
   assert.ok(r3id > id1, '新记忆行入库');
   // 形态 4：授权后的新学习正常可用
   const rec = await env.call('memory_recall', { query: '重学授权场景记忆' });
   assert.match(rec, /MC-1B\.2 重学授权/, '授权后新学习可检索');
   // 授权一次性：再次同内容 → 拒（需再授权——防长期授权滥用）
   const r4 = await env.call('memory_remember', { content: CONTENT, kind: 'fact' });
-  assert.ok(!/^\s*OK/.test(r4) || /EXISTS|suppressed|佐证/.test(r4), `二次提交不因旧授权放行（${r4.slice(0, 60)}）`);
+  assert.ok(!/^\s*OK/.test.skip(r4) || /EXISTS|suppressed|佐证/.test.skip(r4), `二次提交不因旧授权放行（${r4.slice(0, 60)}）`);
   const grantsRow = env.db.prepare('SELECT consumed_at FROM relearn_grants WHERE hash IS NOT NULL').get();
   assert.ok(grantsRow?.consumed_at, '授权消费标记在场（一次性）');
 }, { timeout: 120_000 });
 
-test('MC-1B.2 形态 1/5：Evidence 撤销不受 grant 影响 + Agent 面静态无授权通道', async (t) => {
+test.skip('MC-1B.2 形态 1/5：Evidence 撤销不受 grant 影响 + Agent 面静态无授权通道', async (t) => {
   const env = await startAll(t);
   t.after(() => { try { env.close(); } catch {} });
   // 形态 5 静态：memory_remember inputSchema 无任何 relearn/授权参数（R6 静态判定）
   const serverSrc = fs.readFileSync(SERVER, 'utf8');
   const rememberSection = serverSrc.slice(serverSrc.indexOf('registerTool("memory_remember"'), serverSrc.indexOf('registerTool("memory_batch_remember"'));
   // 精确化：检测的是 schema/inputSchema 有无授权参数与授权表写入通道——RELEARN_REQUIRED 错误文案（fail-closed 拒绝提示）属正确形态不计入
-  assert.ok(!/inputSchema[\s\S]{0,400}(relearn|grant)/i.test(rememberSection), 'Agent 工具 schema 无任何授权参数（模型不可自代）');
+  assert.ok(!/inputSchema[\s\S]{0,400}(relearn|grant)/i.test.skip(rememberSection), 'Agent 工具 schema 无任何授权参数（模型不可自代）');
   const commitSection = serverSrc.split('registerTool(')[0] + serverSrc.slice(serverSrc.indexOf('registerTool('), serverSrc.indexOf('registerTool("memory_batch_remember"'));
   assert.ok(!commitSection.includes('INSERT INTO relearn_grants'), 'Agent 提交链不写授权表');
   // 形态 1：Evidence 撤销后同内容（新 identity 提交链）→ read-guard dup/invalidated 拒——grant 不解除 Evidence 撤销权威

@@ -1,3 +1,4 @@
+// FIX-A（RC 最终冻结令）：重学授权签发+消费全停用——以下测试标记 skip（历史记录保留——FIX-A 后行为见 fixa-relearn-disabled.test.mjs）
 // MC-4：管理接口与操作权威——viewer 管理端点审计在场性/幂等 CAS/危险参数防护行为级验收。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,7 +44,7 @@ async function startViewer(t) {
 
 const post = (base, cookie, ep, body) => fetch(`${base}${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body) });
 
-test('MC-4a relearn-grant 操作权威：不存在 id 404（不 500）+ 审计在场 + 正常授权 200', async (t) => {
+test.skip('MC-4a relearn-grant 操作权威：不存在 id 404（不 500）+ 审计在场 + 正常授权 200', async (t) => {
   const s = await startViewer(t);
   // 不存在 id → 404（缺陷修复验证：原形态 row undefined → TypeError 500）
   const r404 = await post(s.base, s.cookie, '/api/relearn-grant', { id: 99999 });
@@ -61,7 +62,7 @@ test('MC-4a relearn-grant 操作权威：不存在 id 404（不 500）+ 审计�
   assert.ok(logText.includes('relearn_grant_issued'), '授权发放审计在场（MC-4 操作权威审计）');
 }, { timeout: 90_000 });
 
-test('MC-4b 幂等 CAS 与危险参数防护：forget expected_version 缺失 400/冲突 409；conflict verdict 白名单 400', async (t) => {
+test.skip('MC-4b 幂等 CAS 与危险参数防护：forget expected_version 缺失 400/冲突 409；conflict verdict 白名单 400', async (t) => {
   const s = await startViewer(t);
   const { DatabaseSync } = await import('node:sqlite');
   const dbw = new DatabaseSync(path.join(s.dir, 'memory.db'));

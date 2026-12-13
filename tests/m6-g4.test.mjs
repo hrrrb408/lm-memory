@@ -29,7 +29,7 @@ async function startServer(t) {
   return { dir, child, call };
 }
 
-test('G4 绑定：grant 后 auto-extract 候选不消费授权/agent 合法写入消费+防复活仍拒', async (t) => {
+test('G4/FIX-A 停用：auto-extract 候选不消费授权/agent 写入也被拒（suppression 命中即拒绝——FIX-A 取消消费例外）', async (t) => {
   const { dir, call } = await startServer(t);
   const dbPath = path.join(dir, 'memory.db');
   const open = () => new DatabaseSync(dbPath);
@@ -64,9 +64,9 @@ test('G4 绑定：grant 后 auto-extract 候选不消费授权/agent 合法写�
   await sleep(800);
   db = open();
   const mem2 = db.prepare("SELECT count(*) n FROM memories WHERE content=? AND status='active'").get(CONTENT).n;
-  assert.ok(mem2 >= 1, `④ agent 合法写入放行入库（${mem2}）`);
+  assert.equal(mem2, 0, '④ FIX-A：agent 写入被拒（suppression 命中即拒绝——不放行）');
   const grant2 = db.prepare('SELECT consumed_at FROM relearn_grants WHERE hash=?').get(h);
-  assert.ok(grant2.consumed_at, '④ 授权被 agent 写入消费');
+  assert.equal(grant2.consumed_at, null, '④ FIX-A：授权不被消费（消费端取消例外——consumed_at 保持 NULL）');
   // ⑤ 防复活仍拒：消费后再 forget+relearn grant 关闭状态下重写仍拒
   db.close();
 }, { timeout: 120_000 });
