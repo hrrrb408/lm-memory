@@ -2284,8 +2284,8 @@ server.registerTool("memory_recall", {
     related = rel.map((n) => {
       const m = db.prepare("SELECT id, version, kind, updated_at, event_date, content, tags FROM memories WHERE id=? AND status='active' AND (? IS NULL OR kind=?)").get(n.id, kind ?? null, kind ?? null);
       if (!m || isReadBlocked(m.id)) return null; // III-B：图谱扩展不提供失效关联（含 null/失效安全）
-      return { id: m.id, v: m.version, kind: m.kind, date: dateOf(m), content: m.content, tags: m.tags, status: "active", graph: `${n.rel}(w=${n.weight}) via #${n.via}` };
-    }).filter(Boolean);
+      return { id: m.id, v: m.version, kind: m.kind, date: dateOf(m), content: m.content, tags: m.tags, status: "active", graph: `${n.rel}(w=${n.weight}) via #${n.via}`, _hopScore: (n.weight ?? 1) * 0.5 }; // M5（Phase 4）：hopScore=一跳衰减权重（aggregateRank 同源形态——related 内部排序依据）
+    }).filter(Boolean).sort((a, b) => b._hopScore - a._hopScore).map((r) => { delete r._hopScore; return r; }); // M5：related 按 hopScore 降序后剔除内部字段（交付面契约不变——POC-04 Pilot GO 形态接入）
   }
   const result = exactId !== undefined ? (expand ? { hits, related } : hits) : boundedRecall(hits, related, max_bytes, expand);
   const delivered = Array.isArray(result) ? result : result.hits;
