@@ -656,7 +656,12 @@ try {
       }
       backfillInvalidatedClosure(); // 外审收口令 FIX-2：快路径 reconcile——触发器安装前/外部直写撤销的存量闭包补登（幂等）
       audit("iiib_reconcile_done", {});
-      return true;
+      // M1（Phase 2）v6 身份迁移继续（下方统一处理）——不在此 return
+      if (schemaVersion === "6") {
+        const infoProv6 = db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name);
+        if (!infoProv6.includes("agent_scope")) throw new Error("m1 schema verify failed: provenance.agent_scope missing");
+        audit("m1_reconcile_done", {});
+      }
     }
     if (schemaVersion !== null && schemaVersion !== "1" && schemaVersion !== "2" && schemaVersion !== "3" && schemaVersion !== "4") {
       // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5" 分别由下方链式段处理）
@@ -774,8 +779,40 @@ try {
       if (!infoMem.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')").run();
       audit("iiib_migration_complete", {});
-      return true;
+      // M1（Phase 2）v6 身份迁移继续执行（不再 return——统一落入下方 v6 块）
+
+    // M1（Phase 2）v6：记忆库主身份迁移——memory_identity_id（库级 UUID，首启生成，随库走）+
+    // last_seen_host（安装指纹，双活检测锚）+ provenance.agent_scope（写入来源信息性记录）。
+    // 依据：POC-01 身份契约草案 §4 最小增量（单表两键+一列，无新表；anonymous-user-id 不作访问控制）。
+    { const curSv = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
+    if (curSv === "5" || curSv === "6") {
+      const schemaVersion = curSv; // M1：链式段后的当前权威值（入口快照在链式段中已被各步更新）
+      const hostFp = createHash("sha256").update(`${MEM_DIR}|${os.hostname()}`).digest("hex").slice(0, 32); // 安装指纹（MEM_DIR+hostname——跨机区分；非凭证）
+      const existingId = db.prepare("SELECT value FROM meta WHERE key='memory_identity_id'").get()?.value;
+      if (!existingId) {
+        db.prepare("INSERT INTO meta (key, value) VALUES ('memory_identity_id', ?)").run(crypto.randomUUID());
+        audit("m1_identity_created", {});
+      }
+      const infoProv = db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name);
+      if (!infoProv.includes("agent_scope")) db.exec("ALTER TABLE provenance ADD COLUMN agent_scope TEXT");
+      }
+      if (curSv !== "6") {
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')").run();
+        audit("m1_migration_complete", { from: schemaVersion });
+      }
+      // v6 快路径验证已在上方（schemaVersion === "6" 分支）——迁移后自然落入快路径
+    }
     }  })();
+  // M1（Phase 2）恒执行段：last_seen_host 每启动更新 + 双活检测（身份契约 §3——副本双活告警不自动合并；
+  // 独立于迁移链——sv=6 快路径 return 亦不跳过）
+  try {
+    const hostFpM1 = createHash("sha256").update(`${MEM_DIR}|${os.hostname()}`).digest("hex").slice(0, 32);
+    const prevHostM1 = db.prepare("SELECT value FROM meta WHERE key='last_seen_host'").get()?.value;
+    if (prevHostM1 && prevHostM1 !== hostFpM1) {
+      audit("m1_divergent_copy_warning", { prevHostPrefix: String(prevHostM1).slice(0, 8), curHostPrefix: hostFpM1.slice(0, 8), note: "同一 memory_identity_id 出现于不同安装指纹——疑似副本双活，不自动合并" });
+    }
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_host', ?)").run(hostFpM1);
+  } catch (e) { console.error("[memory] m1 host check:", e.message); }
   evidenceFoundation = createEvidenceFoundation(db); // 仅内部使用：不挂任何 MCP 工具（裁决 §四）
 } catch (e) {
   console.error("[memory] evidence foundation init FAILED, refusing normal startup:", e.message);
