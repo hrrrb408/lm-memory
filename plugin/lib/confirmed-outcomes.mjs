@@ -47,8 +47,10 @@ export function episodicCandidates(session) {
   if (events.length < 2) return [];
   const result = [];
   for (const entry of splitEpisodes(events, { sessionId: session.id })) {
-    const stamp = entry.text.match(/【turn (\d+)-/);
-    const capturedAt = Number.isSafeInteger(Number(stamp?.[1])) ? new Date(Number(stamp[1])).toISOString() : new Date().toISOString();
+    const start = events.find(e => e.type === 'turn/start' && e.data?.turn === entry.turns[0]);
+    const when = new Date(start?.time ?? start?.timestamp ?? start?.ts ?? NaN);
+    if (!Number.isFinite(when.getTime())) continue;
+    const capturedAt = when.toISOString();
     const eid = 'epi-' + createHash('sha256').update(JSON.stringify([session.id, entry.turns, entry.text])).digest('hex');
     result.push({ eid, sessionId: session.id, kind: 'episode', content: entry.text, capturedAt,
       tags: entry.tags, evidence: [{ message_index: entry.turns[0], text: entry.text.slice(0, 200) }] });
@@ -59,7 +61,25 @@ export function episodicCandidates(session) {
 // M3-G2（RC-CLOSE）：隐私过滤——optout 表达式与疑似凭据内容不进入情景候选（与 confirmedOutcomes 同源 guards）。
 
 export function episodicCandidatesFiltered(session) {
-  const raw = episodicCandidates(session);
+  // Check whole source turns before truncation. A discarded user turn also drops its reply.
+  const events = [...session.ownEvents()];
+  const blocked = new Set();
+  let turn;
+  for (const e of events) {
+    if (e.type === 'turn/start') turn = e.data?.turn;
+    if (e.type === 'turn/end') turn = undefined;
+    if (turn == null || !['user/message','assistant/message'].includes(e.type)) continue;
+    const text = textBlocks(e.data?.content ?? e.data?.message?.content).join(' ');
+    if ((e.type === 'user/message' && e.data?.source?.kind !== 'user') ||
+        e.data?.interrupted || OPTOUT_RE.test(text) || checkSecret(text)) blocked.add(turn);
+  }
+  const safe = events.filter(e => {
+    if (e.type === 'turn/start') turn = e.data?.turn;
+    const keep = !blocked.has(turn);
+    if (e.type === 'turn/end') turn = undefined;
+    return keep;
+  });
+  const raw = episodicCandidates({id:session.id, ownEvents:() => safe});
   return raw.filter((c) => {
     if (OPTOUT_RE.test(c.content)) return false; // 退出记忆内容不进候选
     if (checkSecret(c.content)) return false; // 疑似凭据不进候选（fail-closed）

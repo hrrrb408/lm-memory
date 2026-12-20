@@ -343,8 +343,6 @@ t("插件不再直接 spawn helper（统一走 server 登记+领取入口）", !
   const viewerPath = fileURLToPath(new URL("./viewer.mjs", import.meta.url));
   const port = 18999 + (process.pid % 500);
   const vch = spawn(process.execPath, [viewerPath, String(port)], { env: { ...process.env, LM_MEMORY_DIR: MEM_DIR }, detached: true, stdio: "ignore" });
-  await new Promise((r) => setTimeout(r, 400));
-  const viewerSession = (() => { try { return JSON.parse(fs.readFileSync(path.join(MEM_DIR, ".viewer-session"), "utf8")).token; } catch { return null; } })();
   vch.unref();
   await new Promise((r) => setTimeout(r, 1200));
   const viewerSession = (() => { try { return JSON.parse(fs.readFileSync(path.join(MEM_DIR, ".viewer-session"), "utf8")).token; } catch { return null; } })();

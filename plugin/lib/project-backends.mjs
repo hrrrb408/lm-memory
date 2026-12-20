@@ -58,7 +58,10 @@ export function createProjectBackends({ command, server, env, maxOpen = 8, idleM
       const listed = await client.listTools(undefined, { signal, timeout: 8000 });
       return { tools: listed.tools.filter((t) => SESSION_TOOL_NAMES.has(t.name)), ...(listed.nextCursor ? { nextCursor: listed.nextCursor } : {}) };
     }, signal),
-    call: (dir, name, args, signal) => use(dir, client => client.callTool({ name, arguments: args }, undefined, { signal, timeout: 60_000 }), signal),
+    call: async (dir, name, args, signal) => {
+      if (!SESSION_TOOL_NAMES.has(name)) throw new Error('Tool unavailable in project sessions');
+      return use(dir, client => client.callTool({ name, arguments: args }, undefined, { signal, timeout: 60_000 }), signal);
+    },
     close: async () => { closed = true; await Promise.all([...entries].map(([dir, entry]) => remove(dir, entry))); },
   };
 }

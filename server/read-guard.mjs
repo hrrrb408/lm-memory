@@ -67,3 +67,18 @@ export const BLOCKED_IDENTITY_IDS_SQL = `
     UNION SELECT r6.start FROM reach r6 WHERE r6.depth >= 128
   )
   SELECT i FROM blocked`;
+
+// Read-only clients can open a 0.19 database before the server upgrades it.
+// Never treat an incomplete authority schema as a legacy store.
+export function visibleMemorySql(db) {
+  const columns = db.prepare('PRAGMA table_info(memories)').all().map(c => c.name);
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
+  const version = tables.has('meta') ? db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value : null;
+  if (version != null && !/^[1-7]$/.test(version)) throw new Error('Unsupported memory schema');
+  const clauses = [];
+  if (columns.includes('invalidated')) clauses.push('m.invalidated = 0');
+  else if (Number(version) >= 5) throw new Error('Missing memory invalidation state');
+  if (tables.has('memory_evidence_deps') || Number(version) >= 4)
+    clauses.push('m.id NOT IN (' + BLOCKED_MEMORY_IDS_SQL + ')');
+  return clauses.join(' AND ') || '1';
+}

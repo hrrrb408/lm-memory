@@ -141,9 +141,7 @@ test('B2-01 旧代次写当前代次回执路径被拒（helper 端 assertOwner 
 }, { timeout: 30_000 });
 
 test('FIX-3 碰撞反例：sid="a|b"/rev="c" 与 sid="a"/rev="b|c" 结构化键不碰撞，两任务分别正确结算', async (t) => {
-  const dir = '/tmp/lm-fix3a-keep';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-fix3a-');
   await withServer(dir, {}, async (call) => {
     // 两任务的 jobKey 结构化编码不同（JSON 双段）——文件键与数据库处置值均无歧义
     const d = new DatabaseSync(path.join(dir, 'memory.db'));
@@ -176,9 +174,7 @@ test('FIX-C rev 前置持久化失败（定向 rename EIO）→ persist-failed �
   // 外审令重做（旧形态废弃）：旧测试把 jobFile 建成目录（JSON.parse 在派发前就抛异常，从未执行到前置
   // rename）且通知 rev 为空 + assert.ok(true) 无效断言。本版：真实普通 job 文件（可读取、无 rev、
   // 通知 rev 非空）+ 驱动器仅在目标 rename 调用点注入真实 EIO（fired-once）+ 全链无效断言清单。
-  const dir = '/tmp/lm-fixc-keep';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-fixc-');
   writeConfigSource(dir, { allowRemote: true }); // 穿过派发前置授权检查（否则到不了前置持久化）
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });

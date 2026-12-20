@@ -1497,7 +1497,7 @@ test('R7-B1b 行为级（长驻 backend × loopback stub）：双写失败跨进
   const log5 = await waitFor((x) => x.includes('"op":"job_dispatched"') && x.lastIndexOf('s-r7b1b-c') >= 0, 15000);
   assert.match(log5, /"op":"job_dispatched"/, '⑤ 恢复+明确授权后继承链路合法恢复');
   const recDeadline = Date.now() + 10000;
-  while (Date.now() < recDeadline && hits <= hitsAfterForward) await new Promise((r2) => setTimeout(r2, 200));
+  while (Date.now() < recDeadline && !hitLog.some(h => h.session === 'c')) await new Promise((r2) => setTimeout(r2, 200));
   assert.ok(hits > hitsAfterForward, `⑤ stub 重新收到外呼（恢复后新增 ${hits - hitsAfterForward} 次）`);
   assert.ok(hitLog.some((h) => h.session === 'c'), '⑤ 恢复后新增外呼属于新派发任务 c（合法链路恢复，归属可区分）');
 });

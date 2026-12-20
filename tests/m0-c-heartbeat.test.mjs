@@ -165,9 +165,7 @@ test('B1-08 时钟偏移心跳拒绝（新鲜度校验独立于 seq 单调——
 }, { timeout: 30_000 });
 
 test('B1-02R [BCR-4 真实链路] helper 死亡 → 真实 dispatchJob 10s 节拍接管 → 新代次执行结算 done（全程无复制 SQL）', async (t) => {
-  const dir = '/tmp/lm-b1r-keep';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-b1r-');
   // 1) 真实派发：job 文件 + 通知入队 → server ingestPendingJobs → dispatchJob → ledgerClaim epoch 1 → spawn helper
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
@@ -176,6 +174,7 @@ test('B1-02R [BCR-4 真实链路] helper 死亡 → 真实 dispatchJob 10s 节�
     let body = ''; req.on('data', (ch) => (body += ch));
     req.on('end', () => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B1-02R 接管后新代次候选 HBRLMARK"}]' : 'B1-02R 摘要成功' } }] })));
   });
+  t.after(() => { mock.closeAllConnections(); mock.close(); });
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mockPort = mock.address().port;
   const jobFile = path.join(jd, 's-hbr.json');
@@ -218,14 +217,11 @@ test('B1-02R [BCR-4 真实链路] helper 死亡 → 真实 dispatchJob 10s 节�
   const mem = d3.prepare("SELECT count(*) n FROM memories WHERE content LIKE '%HBRLMARK%'").get();
   d3.close();
   assert.equal(mem.n, 1, 'B1-02R：新代次候选恰好入库一次');
-  mock.close();
   }); // withServer
 }, { timeout: 220_000 });
 
 test('B1-06R [BCR-4 真实链路] 租约未过期时真实 dispatchJob → busy（ledgerClaim 原子拒绝）', async (t) => {
-  const dir = '/tmp/lm-b1r-keep2';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-b1r-');
   const jd = path.join(dir, 'extraction-jobs');
   fs.mkdirSync(jd, { recursive: true });
   const rev = '2026-12-06T01:10:00.000Z';

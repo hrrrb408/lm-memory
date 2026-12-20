@@ -25,9 +25,7 @@ const FULL = `CREATE TABLE IF NOT EXISTS extract_jobs (session_id TEXT NOT NULL,
 
 // 红灯 A：running epoch=1 owner=old lease_until="zz-invalid" + 无回执 → ledgerClaim 必须受控接管（epoch 增长且 owner 改变）
 test('RED-A ledgerClaim 非法租约受控接管', async (t) => {
-  const dir = '/tmp/lm-rl-a-keep';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-rl-a-');
   const d = new DatabaseSync(path.join(dir, 'memory.db'));
   d.exec(FULL);
   d.prepare("INSERT INTO extract_jobs (session_id, revision, status, attempts, owner, lease_epoch, lease_until, updated_at) VALUES ('s-a','r-a','running',1,'old',1,'zz-invalid',?)").run(new Date().toISOString());

@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 export const SETTINGS_VERSION = 1;
 // M0-A-R4 (P0-01)：YAML 授权事实源版本 —— 插件每次 apply 实时重写，子进程逐次实时读取确认。
 export const CONFIG_SOURCE_VERSION = 1;
-const BOOLEANS = ['projectMemory', 'confirmedOutcomes', 'allowRemote'];
+const BOOLEANS = ['projectMemory', 'confirmedOutcomes', 'allowRemote', 'episodicSplit'];
 const SESSION_ID = /^[\x21-\x7e]{1,160}$/;
 // M0-A (ADR-0001 §2)：授权来源枚举 —— grantedBy 标明 allowRemote:true 由谁授予。
 // user-settings = 设置页勾选；legacy-settings = 旧版文件显式 true（迁移期继续有效）；explicit-config = cordis YAML 显式 true。
@@ -266,7 +266,7 @@ export function mergeConfig(config, state) {
     return merged;
   }
   const merged = { ...config };
-  for (const key of BOOLEANS) merged[key] = state.settings[key];
+  for (const key of BOOLEANS) if (state.settings[key] !== undefined) merged[key] = state.settings[key];
   merged.taskRecall = state.settings.taskRecall.enabled
     ? { enabled: true, sessionIds: state.settings.taskRecall.sessionIds }
     : undefined;

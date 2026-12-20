@@ -10,6 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { DatabaseSync } from "node:sqlite";
+import { reconcileLegacy } from "./legacy-reconcile.mjs";
 import { BLOCKED_MEMORY_IDS_SQL } from "./read-guard.mjs";
 import { consumeInvalidations } from "./invalidation-consumer.mjs"; // III-C：pending_invalidations 消费器（异步清理——非即时安全权威）
 import { checkAndRepairIndexConsistency } from "./index-consistency.mjs"; // MC-2：派生索引一致性核查与修复 // III-B FIX-3：统一读侧权威阻断 SQL（Server/Viewer/Dream 单一事实源）
@@ -39,7 +40,7 @@ import { embeddingCacheKey, rrfScore, boundedRecall, boundedIndex } from "./reca
 import {passageWindows} from "./passages.mjs";
 import { sparseRank } from "./sparse-rank.mjs";
 import { withFileLock } from "./file-lock.mjs";
-import { checkSecret } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
+import { checkSecret, OPTOUT_RE } from "./guards.mjs"; // v0.15 敏感防线单一事实源（server/插件/helper 共用）
 import { childEnv } from "./child-env.mjs"; // M0-A (R2-3)：子进程环境白名单单一事实源
 import { resolveJobKeyEnv, resolveEndpointBinding } from "./llm-providers.mjs"; // M0-A：keyEnv 解析与 helper 同源；M0-A-R3：凭据-端点绑定
 // M0-A (T1/T5)：远程授权运行时判定（settings.json 实时 × remote-policy.json 事实源实时；LM_REMOTE_DISABLED 全局刹车优先）
@@ -657,7 +658,7 @@ try {
       backfillInvalidatedClosure(); // 外审收口令 FIX-2：快路径 reconcile——触发器安装前/外部直写撤销的存量闭包补登（幂等）
       audit("iiib_reconcile_done", {});
       // M1（Phase 2）v6 身份迁移继续（下方统一处理）——不在此 return
-      if (schemaVersion === "6") {
+      if (schemaVersion === "6" || schemaVersion === "7") {
         const infoProv6 = db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name);
         if (!infoProv6.includes("agent_scope")) throw new Error("m1 schema verify failed: provenance.agent_scope missing");
         audit("m1_reconcile_done", {});
@@ -672,7 +673,7 @@ try {
       // 未知版本倒退/未来版本：fail-closed（不猜测升级路径；"3"/"4"/"5"/"6" 分别由链式/快路径段处理）
       throw new Error(`iip1 migration unsupported schema_version: ${schemaVersion}`);
     }
-    if (schemaVersion !== "3") { // v3 迁移块跳过条件：已 v3（链式继续 v4）——null/1/2 执行
+    if (Number(schemaVersion) < 3) { // v3 迁移块跳过条件：已 v3（链式继续 v4）——null/1/2 执行
       audit("iip1_migration_start", { from: schemaVersion ?? "(none)" });
       // 步 1：停派发——迁移在启动同步序列内完成（顺序天然满足）；显式落审计。
       audit("iip1_migration_step1_dispatch_paused", {});
@@ -730,7 +731,7 @@ try {
       audit("iip1_migration_step5_complete", {});
       // 不 return——链式继续 v3→v4 段（一次启动收敛到 v4，v0.16.2「一次启动收敛」教训同款）
     }
-    { // v3 → v4（II-P3 mc0-19 P3-G3 + 外审 B.1）：memory_evidence_deps 最小依赖存储表 + extract_jobs.protocol 协议登记列（权威协议类型与实际任务登记绑定——G5-7 缺失判定的任务级权威锚）
+    if (Number(schemaVersion) < 4) { // v3 → v4（II-P3 mc0-19 P3-G3 + 外审 B.1）：memory_evidence_deps 最小依赖存储表 + extract_jobs.protocol 协议登记列（权威协议类型与实际任务登记绑定——G5-7 缺失判定的任务级权威锚）
       audit("iip3_migration_start", { from: "3" });
       // 先验证 v3 五表权威约束（P1-FIX-2 语义继承：入口直接为 '3' 的 malformed 库在此 fail-closed——
       // 不允许借 v4 迁移静默绕过 v3 结构校验；v2 链式升级路径重复验证幂等无害）。
@@ -767,8 +768,8 @@ try {
     // III-B v4 → v5：统一读侧权威——memories.invalidated 物化位 + 存量撤销补登 + 读侧 CTE 判定（外审 §三/§五）
     // 入口 '4' 与 '3'/v2 链式升上来的库都经过本段（一次启动收敛到 5，v0.16.2 教训同款）。
     // installDepAnchorTriggerV5 / backfillInvalidatedClosure 定义见上方前置区（快路径与迁移段同源）。
-    { // v4 → v5（III-B）：入口 "4" 或 v4 段刚升上来的库都到达（一次启动收敛到 5）
-      audit("iiib_migration_start", { from: String(schemaVersion) });
+    if (Number(schemaVersion) < 5) { // v4 → v5（III-B）：入口 "4" 或 v4 段刚升上来的库都到达（一次启动收敛到 5）
+      audit("iiib_migration_start", { from: "4" });
       verifyTables();
       verifyDepsTable();
       { // P3-FIX-2：v4 验证 protocol（快路径语义保留）
@@ -784,29 +785,18 @@ try {
       if (!infoMem.includes("invalidated")) throw new Error("iiib schema verify failed: memories.invalidated missing");
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')").run();
       audit("iiib_migration_complete", {});
-      // M1（Phase 2）v6 身份迁移继续执行（不再 return——统一落入下方 v6 块）
+    }
 
     // M1（Phase 2）v6：记忆库主身份迁移——memory_identity_id（库级 UUID，首启生成，随库走）+
     // last_seen_host（安装指纹，双活检测锚）+ provenance.agent_scope（写入来源信息性记录）。
     // 依据：POC-01 身份契约草案 §4 最小增量（单表两键+一列，无新表；anonymous-user-id 不作访问控制）。
-    { const curSv = (() => { try { return db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value ?? null; } catch { return null; } })();
-    if (curSv === "5" || curSv === "6") {
-      const schemaVersion = curSv; // M1：链式段后的当前权威值（入口快照在链式段中已被各步更新）
-      const hostFp = createHash("sha256").update(`${MEM_DIR}|${os.hostname()}`).digest("hex").slice(0, 32); // 安装指纹（MEM_DIR+hostname——跨机区分；非凭证）
-      const existingId = db.prepare("SELECT value FROM meta WHERE key='memory_identity_id'").get()?.value;
-      if (!existingId) {
-        db.prepare("INSERT INTO meta (key, value) VALUES ('memory_identity_id', ?)").run(crypto.randomUUID());
-        audit("m1_identity_created", {});
-      }
-      const provTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='provenance'").get();
-      const infoProv = provTable ? db.prepare("PRAGMA table_info(provenance)").all().map((c) => c.name) : [];
-      if (provTable && !infoProv.includes("agent_scope")) db.exec("ALTER TABLE provenance ADD COLUMN agent_scope TEXT"); // 表不存在时跳过（半建库——建表 DDL 已含列）
-      }
-      if (curSv !== "6") {
-        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')").run();
-        audit("m1_migration_complete", { from: schemaVersion });
-      }
-      // v6 快路径验证已在上方（schemaVersion === "6" 分支）——迁移后自然落入快路径
+    if (Number(schemaVersion) < 6) {
+      const created = db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('memory_identity_id', ?)").run(crypto.randomUUID());
+      if (created.changes) audit("m1_identity_created", {});
+      const infoProv = db.prepare("PRAGMA table_info(provenance)").all();
+      if (!infoProv.some(col => col.name === "agent_scope")) db.exec("ALTER TABLE provenance ADD COLUMN agent_scope TEXT");
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')").run();
+      audit("m1_migration_complete", { from: "5" });
     }
     // M6（Phase 5）v7：窗口感知 grace 迁移——expires_at/expires_source/expires_confidence 三列
     // （POC-03 07-mechanism-design §2.1：L0-L3 来源分级；零回归保证：expires_at IS NULL → 现行公式不变）
@@ -821,7 +811,7 @@ try {
         audit("m6_migration_complete", { from: "6" });
       }
     }
-    }  })();
+  })();
   // M1（Phase 2）恒执行段：last_seen_host 每启动更新 + 双活检测（身份契约 §3——副本双活告警不自动合并；
   // 独立于迁移链——sv=6 快路径 return 亦不跳过）
   try {
@@ -881,6 +871,8 @@ function ledgerClaim(sessionId, revision, owner) { // M0-B B-B 原子领取：�
 // 语义：行级 forget 同时登记内容级（suppression）与来源级（revocation）撤销——同来源任务的迟到产物
 // （含不同文本转述）保守拒绝（IB-M0C-8：入口快速检查 + commitMemoryTx 事务内最终复检，双检查同权威）。
 const sourceRevocationKey = (sid, rev) => `revocation:${encodeJobKey(String(sid), String(rev))}`;
+const legacyStats = reconcileLegacy(db, sourceRevocationKey, contentHash);
+if (Object.values(legacyStats).some(Boolean)) audit('legacy_reconciled', legacyStats);
 function isSourceRevoked(sid, rev) { // 入口快速路径（事务外，非安全判据——权威判据=commitMemoryTx 事务内复检）
   return !!db.prepare("SELECT value FROM meta WHERE key=?").get(sourceRevocationKey(sid, rev));
 }
@@ -1506,6 +1498,13 @@ function commitMemoryTx({ kind, content, tags = "", source = "agent", createdAt,
   let depsToPersist = null; // P3-G3：II-P3 复检通过的权威依赖边（manifest 全集）——与记忆行同事务原子持久化
   db.exec("BEGIN IMMEDIATE");
   try {
+    if (source === 'local-confirmation' || source === 'local-episode') {
+      if (isSourceRevoked(sessionId, revision) ||
+          db.prepare('SELECT 1 FROM meta WHERE key IN (?,?)').get(dedupeKey, 'legacy-1:cand:' + dedupeKey.slice(6))) {
+        db.exec('COMMIT');
+        return { ok:false, reason:'already_processed' };
+      }
+    }
     // MC-1A（IB-M0C-8 事务内最终提交边界）：来源撤销权威复检——先于一切内容检查与副作用。
     // 覆盖「遗忘前启动、遗忘后返回」全窗口：checkJobFence 只见账本行态，撤销权威独立于行态
     //（同撤销来源不得经新 epoch / 行态恢复获得学习资格）。fencedReject 零持久化 + 终态标记防重放。
@@ -1826,6 +1825,23 @@ function ingestPendingEpisodes() {
   if (r.read) audit("ingest_pending", r);
   return r.ok;
 }
+// Only the local capture plugin writes this queue. Worker output always goes through ingestCandidates.
+function ingestLocalRecords() {
+  return consumeQueueFile(path.join(MEM_DIR, 'pending-local.jsonl'), rec => {
+    if (!/^session-[a-f\d-]{36}$/.test(rec?.sessionId) || !Number.isFinite(Date.parse(rec.capturedAt)) ||
+        typeof rec.content !== 'string' || OPTOUT_RE.test(rec.content) || checkSecret(rec.content)) return true;
+    const episode = rec.kind === 'episode';
+    const quote = rec.kind === 'fact' ? '确认结论：' : '确认修复：';
+    if (episode ? !/^epi-[a-f0-9]{64}$/.test(rec.eid) :
+        (!['fact','procedure'].includes(rec.kind) || !/^confirmed-[a-f0-9]{64}$/.test(rec.eid) ||
+         !rec.evidence?.[0]?.text?.startsWith(quote) || rec.evidence[0].text.slice(quote.length).trim() !== rec.content)) return true;
+    commitMemoryTx({ kind:rec.kind, content:rec.content, tags:rec.tags,
+      source:episode ? 'local-episode' : 'local-confirmation', createdAt:rec.capturedAt,
+      eventDate:rec.eventDate ?? new Date(rec.capturedAt).toLocaleDateString('sv'),
+      evidence:rec.evidence, sessionId:rec.sessionId, revision:rec.capturedAt, dedupeKey:'local:' + rec.eid });
+    return true;
+  }).ok;
+}
 function ingestCandidates() {
   const hashLegacy = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
   const r = consumeQueueFile(CANDIDATES_PATH, (rec) => {
@@ -1840,7 +1856,9 @@ function ingestCandidates() {
     const LEGACY_CANDIDATES = path.join(MEM_DIR, "extraction-jobs", "quarantine", "pending-memories.jsonl");
     const quarantine = (why) => { // R-1：不直通、不可逆拒绝会楔死结算 → 隔离区保留可审计数据
       // 嵌套锁声明：本 handler 已在 consumeQueueFile 的队列锁内（同进程串行），直接同步 append 不会再引入嵌套 BEGIN
-      try { fs.mkdirSync(path.dirname(LEGACY_CANDIDATES), { recursive: true }); fs.appendFileSync(LEGACY_CANDIDATES, JSON.stringify(rec) + "\n"); } catch (e) { console.error("[memory] candidate quarantine write failed:", e.message); }
+      // Let consumeQueueLocked retain the original line if quarantine is unavailable.
+      fs.mkdirSync(path.dirname(LEGACY_CANDIDATES), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(LEGACY_CANDIDATES, JSON.stringify(rec) + "\n", { mode: 0o600 });
       audit(why, { eid: rec.eid, sessionId: rec.sessionId });
     };
     if (!Number.isInteger(rec.epoch)) { // R-1：无 epoch 的旧自动候选不得正常直通
@@ -2004,6 +2022,7 @@ function sweepTerminalJobs() {
 function ingestAll() { // 先消化自动采集与提炼候选，保证刚结束的会话可被检索；有新增则刷新派生视图
   let n = 0;
   try { n += ingestPendingEpisodes(); } catch (e) { console.error("[memory] ingest episodes failed:", e.message); }
+  try { n += ingestLocalRecords(); } catch (e) { console.error("[memory] ingest local records failed:", e.message); }
   try { n += ingestCandidates(); } catch (e) { console.error("[memory] ingest candidates failed:", e.message); }
   try { ingestPendingJobs(); } catch (e) { console.error("[memory] ingest jobs failed:", e.message); } // v0.16.2 首次派发入口
   try { flushOutbox(); } catch {}
@@ -2371,6 +2390,24 @@ server.registerTool("memory_correct", {
   try {
     const fresh = db.prepare("SELECT version,status FROM memories WHERE id=?").get(id);
     if (fresh?.status !== "active" || fresh.version !== expected_version) throw new Error("VERSION_CONFLICT: refresh memory before correcting");
+    if (isReadBlocked(id)) {
+      db.exec('ROLLBACK');
+      return ok('SOURCE_INVALIDATED: 该记忆的必要来源已失效。');
+    }
+    const nextHash = contentHash(content);
+    if (db.prepare('SELECT 1 FROM suppression WHERE hash=?').get(nextHash)) {
+      db.exec('ROLLBACK');
+      return ok('RELEARN_REQUIRED: 该内容已被抑制，不能用于修正。');
+    }
+    if (nextHash === contentHash(row.content)) {
+      db.exec('ROLLBACK');
+      return ok(`UNCHANGED: id=${id} v${row.version} 正文未改变。`);
+    }
+    const duplicate = db.prepare("SELECT id FROM memories WHERE id<>? AND kind=? AND status='active' AND content=?").get(id,row.kind,content.trim());
+    if (duplicate) {
+      db.exec('ROLLBACK');
+      return ok('EXISTS: 已有相同内容，原记录未改变。');
+    }
     const prior = validityOf(id);
     if (effective_from && (!prior || effective_from <= prior.starts || effective_from > localDate())) {
       db.exec('ROLLBACK');
@@ -2412,6 +2449,7 @@ server.registerTool("memory_correct", {
       db.prepare("INSERT OR REPLACE INTO memory_evidence_deps (memory_id, evidence_identity, job_id, epoch, manifest_hash, registered_at) VALUES (?,?,?,?,?,?)")
         .run(newIdNum, d.evidence_identity, d.job_id, d.epoch, d.manifest_hash, now());
     }
+    db.prepare('INSERT INTO legacy_source_deps SELECT ?,revocation_key FROM legacy_source_deps WHERE memory_id=?').run(newIdNum,id);
     const oldProvIIIa = db.prepare("SELECT session_id, revision, evidence FROM provenance WHERE memory_id=?").get(id);
     if (oldProvIIIa) db.prepare("INSERT OR IGNORE INTO provenance (memory_id, session_id, revision, evidence) VALUES (?,?,?,?)").run(newIdNum, oldProvIIIa.session_id, oldProvIIIa.revision, oldProvIIIa.evidence);
 
@@ -2694,6 +2732,21 @@ void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取
     try {
       const jobsDir = path.join(MEM_DIR, "extraction-jobs");
       if (!fs.existsSync(jobsDir)) return;
+      // A fenced worker with no lease cannot still own its legacy task.
+      // Preserve the file and attempts. Only a subsequent authorised claim may run it.
+      if (label === "startup" && !resolveRuntimePolicy(MEM_DIR, "extract").allowed) {
+        const pause = db.prepare(`UPDATE extract_jobs SET status='pending', owner=NULL,
+          last_note='legacy-paused-remote-disabled', updated_at=?
+          WHERE session_id=? AND revision=? AND status='running' AND legacy_fenced=1
+          AND lease_epoch=0 AND lease_until IS NULL AND protocol IS NULL`);
+        for (const file of fs.readdirSync(jobsDir,{withFileTypes:true})) {
+          if (!file.isFile() || !file.name.endsWith('.json')) continue;
+          let job;
+          try { job=JSON.parse(fs.readFileSync(path.join(jobsDir,file.name),'utf8')); } catch { continue; }
+          if (!job?.sessionId || !job.rev || isSourceRevoked(job.sessionId,job.rev)) continue;
+          if (pause.run(now(),job.sessionId,job.rev).changes) audit('legacy_job_paused',{count:1});
+        }
+      }
       if (process.env.LM_REMOTE_DISABLED === "1") { // 系统级禁外发：孤儿任务保留不外呼，不删除（恢复远程后可再跑）
         const n = fs.readdirSync(jobsDir).filter((f) => f.endsWith(".json")).length;
         if (n) audit("orphan_jobs_preserved_remote_disabled", { count: n });
@@ -2724,6 +2777,8 @@ void (async () => { // 提炼任务恢复器：登记遗留 job → 原子领取
   setInterval(() => { try { settleLedger(); } catch {} void respawnOldJobs("interval"); }, 30 * 60 * 1000).unref(); // 每 30 分钟：结算回执 + 回收
   setInterval(() => { try { void respawnOldJobs("lease-tick"); } catch (e) { console.error("[memory] lease-tick respawn:", e.message); } }, 10_000).unref(); // BCR-4：自动接管调度与 5min 租约协调（孤儿过期即 10s 级接管；mtime 120s 窗 + slice(0,3) 资源/并发约束保留；异常外抛可见）
 })();
+// Upgrade legacy snapshots before accepting reads, including stores without a freshness key.
+if (fs.existsSync(CURRENT_MD)) regenerateCurrentMd();
 await server.connect(transport);
 audit("server_started", { db: DB_PATH, pid: process.pid });
 process.on("exit", (code) => audit("server_exit", { code }));

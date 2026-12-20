@@ -1,73 +1,79 @@
-// One-shot, opt-in copy of the existing global memory library into the
-// project-mode personal store. Public MCP writes only: no schema copying, no
-// direct SQLite edits, no deletion of the source. Re-running is safe because
-// the target store drops identical content.
-//
-// Usage: node scripts/migrate-to-personal.mjs [--memory-dir DIR] [--dry-run]
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+// Offline, one-time migration. Publish only a complete, verified database.
+// A personal store is independent. Never merge or overwrite an existing library.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { backupMemory } from '../server/backup.mjs';
+import { visibleMemorySql } from '../server/read-guard.mjs';
 
-const argv = process.argv.slice(2);
-const argValue = name => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
-const dryRun = argv.includes('--dry-run');
-const memoryDir = path.resolve(argValue('--memory-dir')
-  ?? process.env.LM_MEMORY_DIR
-  ?? path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'memory'));
-const source = path.join(memoryDir, 'memory.db');
-const target = path.join(memoryDir, 'personal-v1');
+const args = process.argv.slice(2);
+const index = args.indexOf('--memory-dir');
+if (index >= 0 && (!args[index+1] || args[index+1].startsWith('--'))) throw Error('Missing --memory-dir value');
+const base = path.resolve(index >= 0 ? args[index+1] : process.env.LM_MEMORY_DIR ??
+  path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'memory'));
+const source = path.join(base,'memory.db');
+const directory = path.join(base,'personal-v1');
+const destination = path.join(directory,'memory.db');
+const marker = 'personal_import_snapshot_v1';
+const has = (db,name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+const count = db => db.prepare(`SELECT count(*) n FROM memories m WHERE status='active'
+  AND ${visibleMemorySql(db)} ${has(db,'validity') ? 'AND NOT EXISTS (SELECT 1 FROM validity v WHERE v.memory_id=m.id AND v.ends IS NOT NULL)' : ''}`).get().n;
 
-if (!fs.existsSync(source)) {
-  console.error(`no legacy database at ${source}`);
-  process.exit(2);
+if (!fs.lstatSync(source).isFile()) throw Error('Expected a regular source database');
+if (args.includes('--dry-run')) {
+  const db = new DatabaseSync(source,{readOnly:true});
+  try { console.log('active rows to copy:',count(db)); } finally { db.close(); }
+  console.log('dry run: nothing written');
+  process.exit(0);
 }
-
-const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-const legacy = new DatabaseSync(source, { readOnly: true });
-const rows = legacy.prepare(`SELECT id,kind,content,tags,event_date,pinned FROM memories
-  WHERE status='active' ORDER BY id`).all();
-legacy.close();
-
-console.log(`source: ${source}`);
-console.log(`target: ${target}`);
-console.log(`active rows to copy: ${rows.length}`);
-if (dryRun) { console.log('dry run: nothing written'); process.exit(0); }
-
-fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-const client = new Client({ name: 'lm-memory-migrate', version: '1' });
-await client.connect(new StdioClientTransport({
-  command: process.execPath,
-  args: [fileURLToPath(new URL('../server/memory-server.mjs', import.meta.url))],
-  env: { ...process.env, LM_MEMORY_DIR: target, LM_EMBED: '0' },
-  stderr: 'ignore',
-}));
-
-let copied = 0, existing = 0, refused = 0;
-const failures = [];
-for (const row of rows) {
-  const args = { content: row.content, kind: row.kind, tags: row.tags ?? '' };
-  if (/^\d{4}-\d{2}-\d{2}$/.test(row.event_date ?? '')) args.event_date = row.event_date;
-  let text;
+process.umask(0o077);
+const stage = fs.mkdtempSync(path.join(base,'.personal-import-'));
+try {
+  const copy = path.join(stage,'memory.db');
+  await backupMemory(source,copy);
+  const digest = createHash('sha256').update(fs.readFileSync(copy)).digest('hex');
+  const db = new DatabaseSync(copy);
+  let n;
   try {
-    text = (await client.callTool({ name: 'memory_remember', arguments: args }, undefined, { timeout: 30_000 }))
-      .content?.[0]?.text ?? '';
-  } catch (error) { failures.push({ id: row.id, error: String(error.message).slice(0, 120) }); continue; }
-  const id = Number(/id=(\d+)/.exec(text)?.[1]);
-  if (text.startsWith('OK:') && id) {
-    copied++;
-    if (row.pinned) await client.callTool({ name: 'memory_pin', arguments: { id, action: 'pin' } });
-  } else if (text.startsWith('EXISTS')) existing++;
-  else if (text.startsWith('REFUSED')) refused++;
-  else failures.push({ id: row.id, error: text.slice(0, 120) });
-}
-await client.close();
-
-console.log(`copied ${copied}, already present ${existing}, refused ${refused}, failed ${failures.length}`);
-if (failures.length) {
-  for (const failure of failures.slice(0, 10)) console.error(`  legacy #${failure.id}: ${failure.error}`);
-  process.exitCode = 1;
-}
-console.log('source database untouched; delete it yourself only after checking the target store');
+    n = count(db);
+    console.log('active rows to copy:',n);
+    db.exec('PRAGMA secure_delete=ON; BEGIN IMMEDIATE');
+    // Keep historical IDs, revision chains, usage, vectors, provenance and
+    // suppression. Drop inaccessible records and their derived data together.
+    db.exec(`CREATE TEMP TABLE excluded AS SELECT m.id FROM memories m
+      WHERE NOT (${visibleMemorySql(db)}) ${has(db,'validity') ? "OR (m.status='active' AND EXISTS (SELECT 1 FROM validity v WHERE v.memory_id=m.id AND v.ends IS NOT NULL))" : ''}`);
+    for (const table of ['provenance','validity','corroboration','memory_evidence_deps','passage_vectors','legacy_source_deps']) {
+      if (has(db,table)) db.exec(`DELETE FROM ${table} WHERE memory_id IN (SELECT id FROM excluded)`);
+    }
+    if (has(db,'edges')) db.exec('DELETE FROM edges WHERE src IN (SELECT id FROM excluded) OR dst IN (SELECT id FROM excluded)');
+    db.exec(`UPDATE memories SET supersedes=NULL WHERE supersedes IN (SELECT id FROM excluded);
+      DELETE FROM memories WHERE id IN (SELECT id FROM excluded);
+      CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      DELETE FROM meta WHERE key IN ('profile','last_seen_host','view_freshness_fp');`);
+    if (has(db,'outbox')) db.exec('DELETE FROM outbox');
+    if (has(db,'relearn_grants')) db.exec('DELETE FROM relearn_grants');
+    if (has(db,'extract_jobs')) db.exec("UPDATE extract_jobs SET status='failed',last_note='personal-import-no-worker',owner=NULL WHERE status IN ('pending','running')");
+    db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('memory_identity_id',?),(?,?)").run(randomUUID(),marker,digest);
+    if (has(db,'memories_fts')) db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild'); INSERT INTO memories_fts(memories_fts,rank) VALUES('integrity-check',1)");
+    db.exec('COMMIT; PRAGMA wal_checkpoint(TRUNCATE)');
+    if (count(db)!==n || db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok' ||
+        db.prepare('PRAGMA foreign_key_check').get()) throw Error('Personal database verification failed');
+  } finally { db.close(); }
+  if (!fs.existsSync(directory)) fs.mkdirSync(directory,{mode:0o700});
+  if (!fs.lstatSync(directory).isDirectory()) throw Error('Refusing linked personal directory');
+  if (fs.existsSync(destination)) {
+    if (!fs.lstatSync(destination).isFile()) throw Error('Refusing linked personal database');
+    const prior = new DatabaseSync(destination,{readOnly:true});
+    try {
+      if (!has(prior,'meta') || prior.prepare('SELECT value FROM meta WHERE key=?').get(marker)?.value!==digest)
+        throw Error('Existing personal database or changed source. Refusing to merge or overwrite.');
+    } finally { prior.close(); }
+    console.log(`copied 0, already present ${n} (snapshot already imported); destination unchanged`);
+  } else {
+    if (fs.readdirSync(directory).length) throw Error('Personal directory not empty; refusing to mix stores');
+    fs.linkSync(copy,destination);
+    console.log(`copied ${n}, already present 0, refused 0, failed 0`);
+  }
+} finally { fs.rmSync(stage,{recursive:true,force:true}); }

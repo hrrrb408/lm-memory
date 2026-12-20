@@ -3,7 +3,7 @@
   <img src="docs/banner.svg" alt="lm-memory — local-first long-term memory for agents">
 </picture>
 
-Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一个本地管理页。单用户，SQLite + FTS5 + 本地双语嵌入（56MB）。存储和嵌入都在本机；提炼和摘要会调用你配置的远程 LLM，`allowRemote: false` 可以全部关掉。
+Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一个本地管理页。单用户，SQLite + FTS5 + 本地双语嵌入（56MB）。存储和嵌入都在本机；远程调用默认关闭。显式授权后，提炼和摘要可调用配置的远程 LLM。
 
 这个项目被外部评审反复锤过十一轮（2026-11-17 起，5 分到 6.5 分再到逐轮收口），所以 README 里对可靠性、隐私、评测的描述都以故障注入测试和验收记录为准，不写做不到的事。
 
@@ -17,7 +17,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 |---|---|
 | 统一提交入口 | MCP、采集卡、提炼候选三条写入路径走同一个事务函数 `commitMemoryTx`：凭据拦截 → 查重 → 事务 → 嵌入 → 索引 → 图谱 → 热流。提炼进程没有任何写库权限 |
 | 持久 outbox | 内容变更和事件写在同一个 SQLite 事务里，事件写失败内容一起回滚。热流至少一次投递，每条事件带 `eid`，消费端去重 |
-| 提炼任务状态机 | 派发、领取（owner + 10 分钟租约）、回执、结算全部落库。LLM 失败、截断输出、缺 key 都会保留任务重跑，超 5 次归档到 `extraction-jobs/failed/`。「有没有漏记」可以查表 |
+| 提炼任务状态机 | 派发、领取（owner + 5 分钟租约）、回执、结算全部落库。LLM 失败、截断输出、缺 key 都会保留任务重跑，超 5 次归档到 `extraction-jobs/failed/`。「有没有漏记」可以查表 |
 | 使用反馈续租 | 召回命中只算曝光，`memory_feedback useful=true` 才续租。错误记忆没法靠反复出现在检索结果里给自己延寿 |
 | 来源回查 | 自动条目保存脱敏后的输入窗口和消息序号，`memory_source` 可以查到这条记忆来自哪句话 |
 | 同会话纠正 | 提炼输出可以带 `supersedes_id` 加逐字引文取代旧主张，引文对不上就不落库 |
@@ -33,7 +33,7 @@ Agent 长期记忆：一个 MCP server、一个可选的 DSH 采集插件、一�
 |---|---|
 | `memory_remember` | 写入。可显式传 `event_date`；凭据模式直接拒绝 |
 | `memory_recall` | 词法+语义融合检索；`expand: true` 附图谱一跳扩展；零命中会提示休眠馆 |
-| `memory_correct` | 修正，需 `expected_version`；新版本继承置顶和事件锚 |
+| `memory_correct` | 修正需 `expected_version`。相同正文返回 `UNCHANGED`，已抑制正文返回 `RELEARN_REQUIRED`，两者都不新建版本。新版本继承置顶和事件锚 |
 | `memory_forget` | 默认逻辑删除；`hard: true` 按 id 物理删除任意状态的行（只删该行）；休眠条目可删 |
 | `memory_list` | 按种类列出最近记忆 |
 | `memory_pin` | 置顶 / 取消置顶 / 唤醒休眠 |
@@ -157,25 +157,27 @@ claude mcp add lm_memory -s user -- node /path/to/lm-memory/server/memory-server
 
 ### DSH
 
-## 2.0 RC 安装
+## 2.0 安装与升级
 
-2.0.0-rc.1 安装包 `dsh-lm-memory-2.0.0-rc.1.tgz`（SHA256 见 docs/eval-report-2.0-rc.md）。管理页双凭证鉴权与 11 个记忆工具行为同下；限定擦除与重学授权经管理页操作。
+全局 MCP 提供 11 个记忆工具。项目模式对个人库、项目库各开放 10 个，排除冲突裁决。新版默认不继承隐式外发许可，旧版明确授权仍按配置读取。
 
-正式版 `0.19.8`（GitHub Release 附安装包；npm 同名版本同步发布）。先核对 DSH 版本满足 `>=0.2.2-rc.3 <0.3.0`；在隔离环境打开 **插件 → 添加插件**，输入 `file:` 加下载到的 `dsh-lm-memory-0.19.8.tgz` 绝对路径（Windows 例：`file:C:/LM-Test/dsh-lm-memory-0.19.8.tgz`），按宿主提示重启。包只包含插件；安装依赖可能需要联网，且插件仍需要独立 Node.js ≥22.16。不要因此同意不明构建脚本或版本兼容豁免。
+本分支为 `2.0.1`，本地修订请用 `npm pack` 重新打包。先核对 DSH 版本满足 `>=0.2.2-rc.3 <0.3.0`；在隔离环境打开 **插件 → 添加插件**，输入 `file:` 加新生成的 `dsh-lm-memory-2.0.1.tgz` 绝对路径（Windows 例：`file:C:/LM-Test/dsh-lm-memory-2.0.1.tgz`），按宿主提示重启。包只包含插件；安装依赖可能需要联网，且插件仍需要独立 Node.js ≥22.16。不要因此同意不明构建脚本或版本兼容豁免。
 
-0.19.8 的默认行为与 0.17.3 相同：按 Git 仓库隔离的项目记忆、用户确认结论/修复经验、事实有效日期、任务候选提示，全部需要显式开启，默认关闭，说明与限制见 `docs/project-memory.md`。相对 0.19.7：项目 server 转发 `LM_EMBED_CACHE`（嵌入模型缓存可跨项目库共享）；阶段 B 验收器修复假阳性并重跑（见 `docs/acceptance/`）。
+2.0 中，按 Git 仓库隔离的项目记忆、用户确认结论/修复经验、事实有效日期、任务候选提示，全部需要显式开启，默认关闭，说明与限制见 `docs/project-memory.md`。项目 server 转发 `LM_EMBED_CACHE`（嵌入模型缓存可跨项目库共享）；阶段 B 验收器修复假阳性并重跑（见 `docs/acceptance/`）。
 
-以下是已发布稳定版示例。profile 的 `package.json` 加依赖（建议用 tag 固定版本）：
+以下示例固定到 2.0.1 发布标签。profile 的 `package.json` 加依赖（建议用 tag 固定版本）：
 
 ```json
-"dsh-lm-memory": "github:hrrrb408/lm-memory#v0.17.3"
+"dsh-lm-memory": "github:hrrrb408/lm-memory#v2.0.1"
 ```
 
-`dsh.profile.bundles` 加 `"dsh-lm-memory"`，`pnpm install` 后重启 DSH。数据目录和安装位置无关，升级不动数据。
+`dsh.profile.bundles` 加 `"dsh-lm-memory"`，`pnpm install` 后重启 DSH。数据目录和安装位置无关。首次启动会写入数据库并升级表结构。
 
 GUI 找不到可用 Node 时，将 `DSH_NODE` 设为符合上面版本要求的 Node 可执行文件绝对路径，再重启 DSH。新版启动逻辑在找不到可用 Node 时会跳过 MCP/viewer 启动并记录诊断，不会因此阻止宿主启动。
 
 新版设置面板从 DSH 宿主读取 `viewer` 指定的本机端口（默认 `7640`），不会猜端口。若旧版 viewer 仍占用端口且无法确认进程归属，插件不会结束它；请手动停止自己启动的旧 viewer，再重启 DSH。
+
+从 0.19.9 升级前，先停掉旧宿主、Viewer 和所有记忆服务，离线备份整个数据目录（含 SQLite 日志、设置和队列）。在副本上验证后再切换。回滚时停止新版进程，将升级前备份恢复到空目录，用 0.19.9 指向该目录。不要让旧程序直接打开升级后的库。回滚后不会包含升级以来的新写入。
 
 旧库（v0.16 表结构、hit_count 续租）启动时自动迁移：CHECK 约束重建，追加 `used_count/last_used_at` 列。旧曝光计数保留为统计，续租从零按使用反馈重新累计。
 
@@ -186,7 +188,7 @@ llm:
   model: glm-5.3        # 默认跟随会话模型，显式指定即接管
   # baseURL: ""         # 换供应商才需要（OpenAI 兼容）
   # apiKeyEnv: ZAI_CODING_CN_API_KEY
-allowRemote: true       # false = 系统级禁外发
+allowRemote: false      # 如需远端提炼，请先核对授权范围
 memoryDir: ""           # 自定义数据目录，队列/标记/任务路径跟随
 refresh: true           # false = 关闭变更热流注入
 extract: true           # false = 关闭自动提炼
@@ -213,7 +215,7 @@ allowRemote: true        # 允许项目模式投递提炼作业（默认不外�
 
 开启后工具分成 `mcp__lm_personal__memory_*`（个人通用）和 `mcp__lm_project__memory_*`（当前仓库），编号各自独立；会话首次使用时绑定，之后不可改绑；未绑定会话、子代理、非 Git 目录一律拒绝，不回退旧全局库。项目模式不启动旧 MCP、旧采集和 Viewer。
 
-旧库不会自动迁移，个人库从空开始。需要带走历史时手动跑一次（只复制、不删除原库，可重复执行）：
+同一目录原地升级无需运行迁移脚本。要把全局库迁入项目模式的个人库，请先停止写入并备份整个数据目录，在首次打开个人库前运行下列命令。目标必须为空。脚本使用 SQLite 在线备份复制数据库和已提交的 WAL，保留原编号、历史版本、休眠与逻辑删除状态、使用反馈、来源、抑制记录和向量。已失效或来源异常的条目不会进入新库。个人库有独立身份，后续修改和撤销不会跨库同步。原库保留。
 
 ```bash
 # 从仓库检出运行
@@ -226,7 +228,7 @@ node node_modules/dsh-lm-memory/scripts/migrate-to-personal.mjs --dry-run
 
 细节与已验收边界见[项目记忆](docs/project-memory.md)。
 
-key 从环境变量或 `~/.dsh/.credentials.yaml` 同名条目读取。没有 key 时自动提炼跳过但任务保留，重试 5 次后归档到 `extraction-jobs/failed/`，检索和手动写入不受影响。内置 provider 映射：zai-coding-cn、deepseek-official、deepseek-api-key、agnes。
+key 只从显式指定的环境变量读取。没有 key 时自动提炼跳过但任务保留，重试 5 次后归档到 `extraction-jobs/failed/`，检索和手动写入不受影响。内置 provider 映射：zai-coding-cn、deepseek-official、deepseek-api-key、agnes。
 
 ### 使用反馈约定
 
@@ -276,17 +278,16 @@ node scripts/conflict-dryrun.mjs        # 冲突扫描（只读）
 
 MIT
 
-## 2.0 Release Candidate 新能力
+## 2.0 功能与限制
 
 2.0 在 v0.19.9 的可靠性基础上补齐了记忆的**权威与生命周期**闭环（详见 [Release Notes](docs/release-notes-2.0-rc.md) 与 [SECURITY.md](SECURITY.md)）：
 
 | 能力 | 说明 |
 |---|---|
-| 来源权威（Evidence） | 每条记忆与来源证据原子绑定。证据被撤销后，派生记忆在任何读取路径**立即不可提供**——不依赖后台清理，深链/环/缺失全部 fail-closed |
-| 遗忘闭环 | 内容级防复活（同内容重写终态拒绝）+ 任务级来源撤销 + **可信重学授权**（用户在管理页显式授权可重新学习被遗忘内容，Agent 无法自代授权） |
-| 限定物理擦除 | 管理页按会话或单条物理删除（双保险确认）；防复活约束保留，撤销权威不受影响 |
-| 情景记忆 | 按宿主事件边界把长会话切分为情景条目（纯规则，零 LLM 成本）——评测中召回显著优于整段切分 |
+| 来源与撤销 | 新版提炼任务绑定来源证据。能和旧任务账本精确匹配的历史来源按会话与任务版本关联，不补造消息级身份。旧提炼候选缺少任务代次时保留在 `extraction-jobs/quarantine/`，不会自动入库。 |
+| 遗忘 | 支持内容抑制与任务来源撤销。重学授权及批量 Purge 已停用。 |
+| 情景记忆 | 项目模式可显式设置 `episodicSplit: true` 试用，默认关闭。与 `confirmedOutcomes` 独立。 |
 | 记忆库主身份 | 库级 UUID 随库文件走：换目录、恢复备份后身份连续；副本双活有告警不自动合并 |
 | 窗口感知休眠 | 用户显式声明的有效期（`expires_at`）优先于类型宽限期；未声明走原公式（零行为变化） |
 | 多证据聚合检索 | 召回命中的关联记忆按一跳衰减权重排序返回（携带关联路径证据）；已撤销/失效/被取代记忆不参与联想 |
-| 管理页安全 | 会话+宿主双凭证鉴权、OPTIONS 严格预检、限定擦除双保险确认——安全模型详见 SECURITY.md |
+| 管理页安全 | 会话+宿主双凭证鉴权、OPTIONS 严格预检——安全模型详见 SECURITY.md |
