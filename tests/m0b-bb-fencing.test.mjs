@@ -420,3 +420,23 @@ test('P0-02b [外审最终反例] 错误 owner 走 superseded-replay 与 invalid
     assert.equal(marks.filter((m) => m.value === '1').length, 0, '零 legacy 1 值标记（统一入口收口）');
   });
 });
+
+test('legacy candidate survives a failed quarantine write and retries without activation', async t => {
+  const dir = temp(t, 'lm-legacy-retry-');
+  await withServer(dir, async call => {
+    const file = path.join(dir, 'pending-memories.jsonl');
+    const blocked = path.join(dir, 'extraction-jobs', 'quarantine');
+    const record = { eid:'legacy-retry', kind:'fact', content:'legacy-retry-marker', sessionId:'old' };
+    fs.mkdirSync(path.dirname(blocked), {recursive:true});
+    fs.writeFileSync(blocked, 'fixture');
+    fs.writeFileSync(file, JSON.stringify(record) + '\n');
+    await call('memory_recall', {query:'legacy-retry-marker'});
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), record);
+    fs.unlinkSync(blocked);
+    await call('memory_recall', {query:'legacy-retry-marker'});
+    const recovered = path.join(blocked, path.basename(file));
+    assert.deepEqual(JSON.parse(fs.readFileSync(recovered, 'utf8')), record);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(recovered).mode & 0o077, 0);
+    assert.equal(snapshot(dir).activeByContent(record.content), 0);
+  });
+});

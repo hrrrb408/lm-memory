@@ -17,6 +17,7 @@ test('SEC-FIX-1 原子替换：预置 0644 凭证文件，启动重写期间高�
   const sessionFile = path.join(dir, '.viewer-session');
   const OLD = JSON.stringify({ port: 9999, token: 'old-token-simulated-legacy-wide-permission', hostToken: 'old-host-simulated', url: 'http://127.0.0.1:9999/' });
   fs.writeFileSync(sessionFile, OLD, { mode: 0o644 }); // 预置 0644 旧凭证（外审问题形态）
+  fs.chmodSync(sessionFile, 0o644); // 仅模拟旧文件，避免严格 umask 改变测试前提
   assert.equal(fs.statSync(sessionFile).mode & 0o777, 0o644, '预置 0644 前提成立');
 
   const child = spawn(process.execPath, [VIEWER, '0'], { env: { ...process.env, LM_MEMORY_DIR: dir, LM_EMBED: '0' }, stdio: ['ignore', 'ignore', 'ignore'] });

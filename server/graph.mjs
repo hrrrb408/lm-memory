@@ -1,3 +1,4 @@
+import { visibleMemorySql } from './read-guard.mjs';
 // graph.mjs — 记忆图谱边表构建（v0.12）
 // 思路对齐 Mem0 Graph Memory（2026，native co-occurrence graph）：不声明类型化关系，
 // 用三类确定性信号建边——similar（嵌入余弦）/ co_tag（低频标签共现）/ ref（正文引用）。
@@ -23,7 +24,7 @@ const REF_RE = [/#(\d+)/g, /记忆\s*(\d+)/g, /id=(\d+)/g];
 
 export function rebuildEdges(db, { simThreshold = 0.82, tagDfMax = 20, maxDeg = 32 } = {}) {
   const rows = db
-    .prepare("SELECT id, kind, tags, content, emb FROM memories WHERE status='active'")
+    .prepare(`SELECT id, kind, tags, content, emb FROM memories m WHERE status='active' AND ${visibleMemorySql(db)}`)
     .all();
   const active = new Set(rows.map((r) => r.id));
   const pairs = new Map(); // "a-b|rel" -> weight

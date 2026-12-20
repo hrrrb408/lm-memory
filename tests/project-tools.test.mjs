@@ -29,7 +29,9 @@ test('scoped tools use only the Host session, with distinct project and personal
     return () => registered.delete(def.name);
   }}}, scope, backends, lifetime.signal);
   const call = (level, tool, session, args) => registered.get(`mcp__lm_${level}__memory_${tool}`).execute(args, { agent: { session }, signal: new AbortController().signal });
-  assert.equal(registered.size, 22); // 11 工具 × personal/project 双 scope（M0-B R-4 加 memory_resolve_conflict 后为 11）
+  assert.equal(registered.size, 20);
+  for (const scopeName of ['personal','project'])
+    assert.equal(registered.has(`mcp__lm_${scopeName}__memory_resolve_conflict`), false);
   assert.match(await call('project','remember',a,{ kind:'fact',content:'Alpha private test marker LMX_A012', project: B }), /id=1/);
   assert.match(await call('project','remember',b,{ kind:'fact',content:'Beta private test marker LMX_B012', project: A }), /id=1/);
   assert.match(await call('personal','remember',a,{ kind:'preference',content:'Personal shared marker LMX_U012' }), /id=1/);

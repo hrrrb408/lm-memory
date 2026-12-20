@@ -20,6 +20,7 @@
         # 以下是默认关闭的候选能力，需要时取消对应注释（细节见 docs/project-memory.md）：
         # projectMemory: true      # 按 Git 仓库隔离的项目记忆；开启后不再启动旧 MCP/旧采集/Viewer
         # projectEmbed: true       # 配合 projectMemory：项目库启用本地嵌入（默认关闭，语义召回/相似度依赖它）
+        # episodicSplit: true      # 实验性项目情景分段，独立于确认结论，默认关闭
         # confirmedOutcomes: true  # 配合 projectMemory：允许用「确认结论：/确认修复：」把上一轮助手原句存为项目事实/经验
         # allowRemote: true        # M0-A: 显式授权入口（grantedBy: explicit-config）——legacy 与 project 两模式统一默认禁止（fail-closed）：
         #                          # 不写或写 false 时所有远程出口（提炼/复核/画像/嵌入下载）一律禁发，settings.json 缺失/损坏/读取异常同样按禁止处理；

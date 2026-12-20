@@ -1,3 +1,4 @@
+import { visibleMemorySql } from '../../server/read-guard.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { checkSecret, OPTOUT_RE } from '../../server/guards.mjs';
 
@@ -12,7 +13,7 @@ function lookup({ dbPath, terms }) {
     const match = `content : (${terms.map(t => `"${t}"`).join(' AND ')})`;
     const rows = db.prepare(`SELECT m.id, m.content FROM memories_fts
       JOIN memories m ON m.id = memories_fts.rowid
-      WHERE memories_fts MATCH ? AND m.status='active'
+      WHERE memories_fts MATCH ? AND m.status='active' AND ${visibleMemorySql(db)}
       AND m.kind IN ('fact','preference','procedure') LIMIT 2`).all(match);
     if (rows.length !== 1) return null;
     const [{ id, content }] = rows;

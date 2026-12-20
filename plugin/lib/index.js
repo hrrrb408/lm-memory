@@ -13,7 +13,7 @@ import { childEnv } from "../../server/child-env.mjs"; // M0-A (R2-3)：子进�
 import { createTaskRecallHook } from "./task-recall.mjs";
 import { createProjectRouter, registerScopedTools } from './project-tools.mjs';
 import { createProjectBackends } from './project-backends.mjs';
-import { confirmedOutcomes, episodicCandidates, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
+import { confirmedOutcomes, episodicCandidatesFiltered, isOutcomeConfirmation } from './confirmed-outcomes.mjs';
 import { authorizedRemotePaths, configSourcePath, mergeConfig, migrateLegacyGrant, mutateSettingsTx, policyWriteFailureActive, readSettings, REMOTE_PATHS, resolveRemotePolicy, revocationUnconfirmedActive, saveSettings, SETTINGS_VERSION, settingsPath, writeConfigSource } from './settings.mjs';
 import { filterTextsForLLM, filterEvidenceForLLM } from "../../server/guards.mjs"; // v0.15 外发前脱敏/剔除（与 server/helper 同源）+ II-P2 身份化条目过滤
 import { encodeEvidenceIdentity, evidenceContentHash } from "../../server/evidence-foundation.mjs"; // II-P2 P2-G1：身份编码与原文哈希单一事实源（纯函数，无 db 依赖）
@@ -403,20 +403,17 @@ function dispatchExtraction(session, texts, config, dir, evidenceInputs = null) 
 function capture(session, config, store = legacyCapture) {
   if (!store) return;
   try {
-    if (config?.projectMemory === true && config.confirmedOutcomes === true) {
-      for (const outcome of confirmedOutcomes(session)) {
-        // Stable event identity is deduped by the existing transactional consumer.
-        if (store.confirmed.has(outcome.eid)) continue;
-        appendQueue(path.join(store.dir, 'pending-memories.jsonl'), outcome);
+    if (config?.projectMemory === true) {
+      // Host-local records have no extraction lease. Never mix them with worker output.
+      const local = [
+        ...(config.confirmedOutcomes === true ? confirmedOutcomes(session) : []),
+        ...(config.episodicSplit === true ? episodicCandidatesFiltered(session) : []),
+      ];
+      for (const record of local) {
+        if (store.confirmed.has(record.eid)) continue;
+        appendQueue(path.join(store.dir, 'pending-local.jsonl'), record);
         if (store.confirmed.size >= 2048) store.confirmed.clear();
-        store.confirmed.add(outcome.eid);
-      }
-      // M3（Phase 3）：情景记忆候选——同通道同一事务性消费端去重（B2v 宿主信号切分管线）
-      for (const epi of episodicCandidates(session)) {
-        if (store.confirmed.has(epi.eid)) continue;
-        appendQueue(path.join(store.dir, 'pending-memories.jsonl'), epi);
-        if (store.confirmed.size >= 2048) store.confirmed.clear();
-        store.confirmed.add(epi.eid);
+        store.confirmed.add(record.eid);
       }
     }
     const cwd0 = session.header?.cwd ?? session.meta?.cwd ?? "";

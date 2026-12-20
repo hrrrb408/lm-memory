@@ -101,8 +101,9 @@ test('FX-A Current 读入口新鲜度：撤销后仅经读取入口（无新写�
   await dispatchTask(t, dir, { sid, texts: ['FX-A 撤销过期窗口输入'], tag: 'FXA-a' });
   const mem = await waitForMem(dir, '替身结果');
   assert.ok(mem, '基线记忆在场');
-  const cm0 = await waitForFile(path.join(dir, 'current.md'), '替身结果');
-  assert.ok(cm0.includes('#'), 'FIX-B：current.md 导航形态（指针行在场——前提形态：入口已驱动重建）');
+  const pointer = `- #${mem.id} [`;
+  const cm0 = await waitForFile(path.join(dir, 'current.md'), pointer);
+  assert.ok(cm0.includes(pointer), 'FIX-B：current.md 导航形态（指针行在场——前提形态：入口已驱动重建）');
   // 撤销（直写权威位）——之后不发生任何新写入/视图重建驱动
   const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
   fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), sid);
@@ -112,6 +113,7 @@ test('FX-A Current 读入口新鲜度：撤销后仅经读取入口（无新写�
   const txt = rpcText(r);
   assert.ok(DENY_MARKS.some((k) => txt.includes(k)) || !txt.includes('替身结果'), '读入口响应不含失效内容（RPC 成功确认）');
   const cm = fs.readFileSync(path.join(dir, 'current.md'), 'utf8');
+  assert.ok(!cm.includes(pointer), '撤销后必须移除对应编号');
   assert.ok(!cm.includes('替身结果'), 'Current.md 读入口新鲜度：撤销后经读取入口即收敛，不再提供旧内容（外审红绿灯1）');
 }, { timeout: 120_000 });
 

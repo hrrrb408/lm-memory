@@ -33,6 +33,7 @@ test('FIX-B idxLine 无原文泄漏：短记忆+长记忆均不在导航文件',
   assert.ok(!cur.includes('ABC123'), '短记忆原文不在导航文件');
   assert.ok(!cur.includes('XYZ789'), '长记忆原文不在导航文件');
   // 导航文件含 id 指针
-  assert.ok(cur.includes('#'), '导航文件含 id 指针');
+  assert.match(cur, /^- #1 \[/m);
+  assert.match(cur, /^- #2 \[/m);
   assert.ok(cur.includes('['), '导航文件含日期指针');
 }, { timeout: 60_000 });

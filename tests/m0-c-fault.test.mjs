@@ -159,9 +159,7 @@ test('B4-03 SIGKILL server（候选消费中）→ 重启恢复：队列不丢�
 }, { timeout: 40_000 });
 
 test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出证据）→ 真实 10s 节拍接管 → 新代次结算 done', async (t) => {
-  const dir = '/tmp/lm-bc4r-keep';
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = temp(t, 'lm-bc4r-');
   fs.rmSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true, force: true }); // 清旧心跳残留（拒旧 pid 文件）
   fs.mkdirSync(path.join(dir, 'extraction-jobs', 'heartbeat'), { recursive: true });
   writeConfigSource(dir, { allowRemote: true }); // 与 e2e 同源：settings 事实源显式授权 extract
@@ -174,11 +172,13 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
     let body = ''; req.on('data', (ch) => (body += ch));
     req.on('end', () => setTimeout(() => res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: body.includes('提炼') ? '[{"kind":"fact","content":"B4-03R 接管后新代次候选 HBRLR"}]' : 'B4-03R 摘要成功' } }] })), 6000)); // 6s 延迟：helper 活跃窗口拉长（心跳第一跳 ~1s 即写 pid，SIGKILL 打在活进程上）
   });
+  t.after(() => { mock.closeAllConnections(); mock.close(); });
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mockPort = mock.address().port;
   fs.writeFileSync(path.join(jd, 's-f43r.json'), JSON.stringify({ sessionId: 's-f43r', rev, date: '2026-12-06', texts: ['B4-03R SIGKILL 真实接管验证 HBRLR'], llm: { model: 'mock', baseURL: `http://127.0.0.1:${mockPort}/v1`, apiKeyEnv: 'LM_TEST_KEY' } })); // mock LLM：接管后新 helper 成功执行 → 回执 → settle 最终 done（裁决④）
   fs.writeFileSync(path.join(dir, 'pending-jobs.jsonl'), JSON.stringify({ sessionId: 's-f43r', rev, jobFile: 's-f43r.json' }) + '\n');
   const main = await connect(dir, { LM_TEST_KEY: 'test' }); // 常驻 server：消费通知/派发/接管（全程存活，含 SIGKILL helper 后）
+  t.after(() => main.c.close());
   // 1) 首次派发（10s 节拍）→ claim epoch 1 → helper spawn → 心跳文件带 pid
   let hbPid = null;
   const hbDirW = path.join(dir, 'extraction-jobs', 'heartbeat');
@@ -251,8 +251,6 @@ test('B4-03R [BCR-4 真实 SIGKILL] helper 进程死亡（记录 PID 与退出�
   }
   assert.ok(fin, 'B4-03R：接管后新 helper 成功执行 → settle 最终 done（裁决④）');
   assert.ok(fin.lease_epoch >= 2, `B4-03R：自动接管新代次（epoch=${fin.lease_epoch}，存活 server 全程未重启）`);
-  mock.close();
-  await main.c.close();
 }, { timeout: 400_000 }); // BCR-4：mock 6s 延迟后总时长适配（SIGKILL+接管+mock 响应+结算）
 
 test('B3-05b [BCR-2 真实中断中间态] 列已加但迁移步 4 未跑（schema_version=1）→ 启动续跑完成步 4/5', async (t) => {

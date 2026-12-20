@@ -210,15 +210,12 @@ test('RB-5 Current.md 物化视图：撤销后重新生成不含失效内容（B
   const fdb = new DatabaseSync(path.join(dir, 'memory.db'));
   fdb.prepare('UPDATE evidence SET revoked=1, revoked_at=? WHERE session_id=?').run(new Date().toISOString(), sid);
   fdb.close();
-  await rpc(child, 'tools/call', { name: 'memory_remember', arguments: { kind: 'fact', content: 'RB-5 撤销后新增正常记忆（驱动重建）' } });
-  const dR = Date.now() + 20000;
-  let cm = '';
-  while (Date.now() < dR) {
-    try { cm = fs.readFileSync(path.join(dir, 'current.md'), 'utf8'); } catch {}
-    if (cm.includes('RB-5 撤销后新增正常记忆')) break;
-    await sleep(500);
-  }
-  assert.ok(cm.includes('#'), 'FIX-B：导航形态（合法记忆指针行在场——正常提供不误伤）');
+  const write = await rpc(child, 'tools/call', { name: 'memory_remember', arguments: { kind: 'fact', content: 'RB-5 撤销后新增正常记忆（驱动重建）' } });
+  const newId = /^OK: id=(\d+)/.exec(write?.result?.content?.[0]?.text)?.[1];
+  assert.ok(newId, '正常写入返回新编号');
+  const cm = fs.readFileSync(path.join(dir, 'current.md'), 'utf8');
+  assert.ok(cm.includes(`- #${newId} [`), '新编号可见');
+  assert.ok(!cm.includes(`- #${mem.id} [`), '失效编号已移除');
   assert.ok(!cm.includes('替身结果'), 'Current.md 不返回已失效内容（B-G5.10）');
 }, { timeout: 120_000 });
 

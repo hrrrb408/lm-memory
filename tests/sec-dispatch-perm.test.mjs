@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync, spawnSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import apply from '../plugin/lib/index.js';
 
@@ -42,15 +42,15 @@ test('SEC-FIX-2 dispatchExtraction 首次落盘：Server 未消费前 job 文件
   // SEC-FIX-2：dispatchExtraction 位于插件采集链（scoped 项目记忆模式）——走真实 startProjectTools
   // 全链（router/bind/capture/dispatch）而非复刻内部逻辑。
   const config = { memoryDir: path.join(root, 'memory'), allowRemote: true, extract: true, projectMemory: true, projectEmbed: false, viewer: null };
-  try { apply(ctx, config); } catch (e) { console.error('[dbg] apply throw:', e.message, e.stack?.split('\n')[1] ?? ''); }
-  console.error('[dbg] events:', Object.keys(handlers).join(','));
+  apply(ctx, config);
   const sessionId = `session-${randomUUID()}`;
   const session = {
     id: sessionId,
     header: { id: sessionId, isSeeded: false, createdAt: Date.now(), cwd: repo },
     ownEvents: () => [
-      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'SEC-FIX-2 首条用户输入（虚构文本）' }] }, time: '2026-12-12T10:00:00Z' },
-      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'SEC-FIX-2 第二条用户输入（虚构文本）' }] }, time: '2026-12-12T10:00:30Z' },
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'unanchored-fixture' }] } },
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'SEC-FIX-2 首条用户输入（虚构文本）' }] }, time: '2026-12-12T10:00:00Z' },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'SEC-FIX-2 第二条用户输入（虚构文本）' }] }, time: '2026-12-12T10:00:30Z' },
     ],
   };
   // 真实链路：agent/pre-step 注册会话 → workspace/session-stop → finish → capture → dispatchExtraction 落盘
@@ -66,5 +66,7 @@ test('SEC-FIX-2 dispatchExtraction 首次落盘：Server 未消费前 job 文件
   const mode = st.mode & 0o777;
   assert.equal(mode, 0o600, `首次落盘 job 文件 0600（实际 ${mode.toString(8)}）——Server 未消费任务时直接检查`);
   const job = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
+  assert.deepEqual(job.evidenceInputs.map(e => e.seq), [1, 2]);
+  assert.doesNotMatch(JSON.stringify(job), /unanchored-fixture/);
   assert.equal(job.texts?.length, 2, 'texts=2（外审实验同口径）');
 });

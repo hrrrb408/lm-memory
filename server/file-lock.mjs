@@ -13,4 +13,4 @@ export function withFileLock(file, fn, timeoutMs = 2000) {
     catch (e) { lock.exec('ROLLBACK'); throw e; }
   } finally { lock.close(); }
 }
-export const appendQueue = (file, record) => withFileLock(file, () => fs.appendFileSync(file, JSON.stringify(record)+'\n'));
+export const appendQueue = (file, record) => withFileLock(file, () => fs.appendFileSync(file, JSON.stringify(record)+'\n', { mode: 0o600 }));
